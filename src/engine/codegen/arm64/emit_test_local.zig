@@ -579,3 +579,46 @@ test "compile: ADR-0018 — slot 9 = last reg (X23), slot 10 = first spill" {
     };
     try testing.expectEqual(regalloc.Slot{ .spill = 0 }, alloc_spill.slot(0, .gpr));
 }
+
+test "compile: func_offset_mod_16 aligns SIMD constant pool relative to linked block" {
+    const simd_const = std.mem.toBytes([2]f64{ std.math.pi, std.math.e });
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{.v128} };
+    for ([_]u4{ 4, 12 }) |off_mod_16| {
+        var f = ZirFunc.init(0, sig, &.{});
+        defer f.deinit(testing.allocator);
+        f.simd_consts = try testing.allocator.dupe([16]u8, &.{simd_const});
+        try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+        try f.instrs.append(testing.allocator, .{ .op = .end });
+        f.liveness = .{ .ranges = &[_]zir.LiveRange{.{ .def_pc = 0, .last_use_pc = 1 }} };
+
+        const slots = [_]u16{0};
+        const shapes = [_]regalloc.ShapeTag{.v128};
+        const alloc: regalloc.Allocation = .{
+            .slots = &slots,
+            .n_slots = 1,
+            .shape_tags = &shapes,
+            .func_offset_mod_16 = off_mod_16,
+        };
+        const out = try compile(testing.allocator, &f, alloc, &.{sig}, &.{sig}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+        defer deinit(testing.allocator, out);
+
+        const pool_byte = std.mem.find(u8, out.bytes, &simd_const) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 0), (@as(usize, off_mod_16) + pool_byte) % 16);
+
+        // Verify the emitted LDR Q literal instruction points at pool_byte.
+        var found_ldr = false;
+        var p: usize = 0;
+        while (p + 4 <= pool_byte) : (p += 4) {
+            const w = std.mem.readInt(u32, out.bytes[p..][0..4], .little);
+            if ((w & 0xFF000000) == 0x9C000000) {
+                const imm19: i19 = @bitCast(@as(u19, @truncate(w >> 5)));
+                const target = @as(isize, @intCast(p)) + @as(isize, imm19) * 4;
+                if (target == @as(isize, @intCast(pool_byte))) {
+                    found_ldr = true;
+                    break;
+                }
+            }
+        }
+        try testing.expect(found_ldr);
+    }
+}

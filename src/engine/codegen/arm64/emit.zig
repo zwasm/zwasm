@@ -2098,8 +2098,8 @@ pub fn compile(
                         dbg.print("codegen", "arm64/emit: simd_const_fixups present but both simd_consts and extra_consts are empty\n", .{});
                         return Error.AllocationMissing;
                     }
-                    // Pad to 16-byte alignment.
-                    while (buf.items.len % 16 != 0) try buf.append(allocator, 0);
+                    // Pad to 16-byte alignment in the linked JitBlock.
+                    while ((@as(usize, alloc.func_offset_mod_16) + buf.items.len) % 16 != 0) try buf.append(allocator, 0);
                     const pool_byte: u32 = @intCast(buf.items.len);
                     if (func.simd_consts) |consts| {
                         for (consts) |c| try buf.appendSlice(allocator, &c);

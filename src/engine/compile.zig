@@ -1212,6 +1212,7 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
     const results = try allocator.alloc(compile_func.FuncResult, defined_func_typeidx.len);
     errdefer allocator.free(results);
     var compiled: usize = 0;
+    var func_offset_mod_16: u4 = 0;
     errdefer for (results[0..compiled]) |*r| compile_func.deinitFuncResult(allocator, r);
     for (codes.items, 0..) |code, i| {
         // Defined function K's wasm-space index = num_imports + K.
@@ -1290,6 +1291,7 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
             uses_type_subtyping,
             bounds_elided,
             table_idx_types,
+            func_offset_mod_16,
         ) catch |err| {
             dbg.print("codegen", "compileWasm: func[{d}] params={d} results={d} → {s}\n", .{
                 wasm_idx,
@@ -1299,6 +1301,7 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
             });
             return err;
         };
+        func_offset_mod_16 = @intCast((@as(usize, func_offset_mod_16) + results[i].out.bytes.len) % 16);
         compiled += 1;
     }
 

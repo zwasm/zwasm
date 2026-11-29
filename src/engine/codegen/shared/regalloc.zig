@@ -126,6 +126,11 @@ pub const Allocation = struct {
     /// dedicated `CompileOpts` struct.
     /// Default preserves all existing callsites' behaviour.
     result_abi: result_abi_mod.ResultAbi = .register_write,
+    /// Byte offset modulo 16 of this function's start inside the linked
+    /// `JitBlock`, so per-function SIMD constant-pool padding lands on a
+    /// true 16-byte boundary. Threaded via Allocation alongside `result_abi`
+    /// (deferred to a future `CompileOpts` struct).
+    func_offset_mod_16: u4 = 0,
     /// `slots[v]` is the dense physical slot id assigned to
     /// vreg `v`. Length matches `func.liveness.?.ranges.len`.
     /// Slot ids are 0..n_slots-1 (no holes).
