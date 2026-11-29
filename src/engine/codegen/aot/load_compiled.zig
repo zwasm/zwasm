@@ -495,6 +495,61 @@ test "v0.5 round-trip: produce → deserialize → fromCompiled → invoke == fr
     try testing.expectEqual(fresh_r, aot_r);
 }
 
+const simd_align_const = std.mem.toBytes([2]f64{ std.math.pi, std.math.e });
+
+fn expectFunc1SimdConstPoolAligned(module: linker.JitModule) !void {
+    const func1_off = module.func_offsets[1];
+    // Precondition: func 0's emitted size leaves func 1 non-16-byte aligned.
+    try testing.expect(func1_off % 16 != 0);
+
+    const func1_bytes = module.block.bytes[func1_off..][0..module.codeMap().entries[1].len];
+    const rel = std.mem.find(u8, func1_bytes, &simd_align_const) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(&func1_bytes[rel]) % 16);
+}
+
+test "v0.5 round-trip: func 1 SIMD constant pool stays 16-byte aligned when func 0 length % 16 != 0" {
+    const e_bits: u64 = @bitCast(@as(f64, std.math.e));
+    const expected_lane3: u32 = @truncate(e_bits >> 32);
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // type: [0] = () -> (i32)
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        // func: [0]=type0, [1]=type0
+        0x03, 0x03, 0x02, 0x00, 0x00,
+        // export: "f" -> func 1
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01,
+        // code: 2 funcs
+        0x0a, 0x1e, 0x02,
+        // func 0: i32.const 42; end
+        0x04, 0x00, 0x41, 0x2a, 0x0b,
+        // func 1: v128.const <pi, e>; i32x4.extract_lane 3; end
+        0x17, 0x00,
+        0xfd, 0x0c,
+    } ++ simd_align_const ++ [_]u8{
+        0xfd, 0x1b, 0x03,
+        0x0b,
+    };
+
+    // Fresh JIT path.
+    var fresh = try runner.JitInstance.init(testing.allocator, &bytes);
+    defer fresh.deinit(testing.allocator);
+    try expectFunc1SimdConstPoolAligned(fresh.compiled.module);
+    const fresh_r = try fresh.invoke(testing.allocator, "f", &.{});
+    try testing.expectEqual(@as(?u64, expected_lane3), fresh_r);
+
+    // AOT path: produce → deserialize → fromCompiled → invoke.
+    const cwasm = try produce.produceFromCompiledWasm(testing.allocator, &fresh.compiled, &bytes);
+    defer testing.allocator.free(cwasm);
+
+    const des = try deserializeToCompiledWasm(testing.allocator, cwasm);
+    var inst = try runner.JitInstance.fromCompiled(testing.allocator, des.compiled, des.wasm_bytes);
+    defer inst.deinit(testing.allocator);
+    try expectFunc1SimdConstPoolAligned(inst.compiled.module);
+    const aot_r = try inst.invoke(testing.allocator, "f", &.{});
+    try testing.expectEqual(fresh_r, aot_r);
+}
+
 // readFuncLayout over artifacts produceCwasm builds from three hand-made
 // funcs: fn0 [0, 6) + 2 bytes of padding, fn1 [8, 12), fn2 [12, 17).
 const serialise = @import("serialise.zig");
