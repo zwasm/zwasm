@@ -25,6 +25,8 @@
 //! engine falls back to the interpreter for a module the JIT declines.
 //! A garbage collection marks a long chain of GC objects without recursing on
 //! the native stack, on every engine.
+//! A `throw` of a tag with more than 16 payload values is declined by the JIT
+//! (`UnsupportedOp`, exit 1); the 16-value form is caught and returns 42.
 //!
 //! Usage: `zig build test-cli-usage` /
 //!        `zwasm-cli-usage <zwasm-cli> <module.wasm> <argv_echo.wasm>
@@ -41,7 +43,7 @@
 //!         <gc_root_ordinary.wasm> <gc_root_auto.wasm> <gc_mark_deep.wasm> <gc_array_new_f32.wasm>
 //!         <gc_array_new_f64.wasm> <gc_array_fill_f32.wasm>
 //!         <gc_array_fill_f64.wasm> <gc_fp_array_with_simd.wasm>
-//!         <gc_struct_array_fixed_fp.wasm> <gc_fp_largeframe.wasm>`
+//!         <gc_struct_array_fixed_fp.wasm> <gc_fp_largeframe.wasm> <throw16.wasm> <throw17.wasm>`
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -122,7 +124,9 @@ const AF64 = "<gc_array_fill_f64>";
 const SI = "<gc_fp_array_with_simd>";
 const SA = "<gc_struct_array_fixed_fp>";
 const LF = "<gc_fp_largeframe>";
-const placeholders = [_][]const u8{ M, E, S, D, V, P, F, T, L, R, Q, U, I, B, O, C, A, G, W, K, N, Y, Z, H, X, GS, GA, GO, GU, GD, AN32, AN64, AF32, AF64, SI, SA, LF };
+const T6 = "<throw16>";
+const T7 = "<throw17>";
+const placeholders = [_][]const u8{ M, E, S, D, V, P, F, T, L, R, Q, U, I, B, O, C, A, G, W, K, N, Y, Z, H, X, GS, GA, GO, GU, GD, AN32, AN64, AF32, AF64, SI, SA, LF, T6, T7 };
 
 const all_engines = [_][]const []const u8{ &.{ "--engine", "interp" }, &.{ "--engine", "jit" }, &.{} };
 /// The interpreter traps on some loops with params (#244).
@@ -344,6 +348,14 @@ const rows = [_]Row{
     .{ .args = &.{ "run", "--engine", "interp", "--invoke", "new", X }, .exit = 1, .stderr = .{ .has = "the interpreter does not execute `v128.const`" } },
     .{ .args = &.{ "run", "--engine", "jit", "--invoke", "new", X }, .exit = 1, .stderr = .{ .has = "the JIT does not compile `array.new` with a v128 element" } },
     .{ .args = &.{ "run", "--invoke", "new", X }, .exit = 1, .stderr = .{ .has = "the JIT does not compile `array.new` with a v128 element" } },
+    // A `throw` of a tag with more than 16 payload values is one past the JIT's
+    // `Exception.payload[16]`. On `--engine jit` the 16-value form compiles and
+    // runs (the throw is caught, `go` returns 42); the 17-value form declines
+    // (`UnsupportedOp`, exit 1). The `auto` / `interp` outcome of the 17-value
+    // form is #781's wrong trap and is left unpinned — it would have to flip
+    // when #781 is fixed.
+    .{ .args = &.{ "run", "--engine", "jit", "--invoke", "go", T6 }, .exit = 0, .stdout = .{ .is = "42\n" } },
+    .{ .args = &.{ "run", "--engine", "jit", "--invoke", "go", T7 }, .exit = 1, .stderr = .{ .has = "UnsupportedOp" } },
     // array.new / array.fill of an f32 / f64 element: the JIT reads the init /
     // fill value from the floating-point register and fills every slot with it,
     // so every engine — the explicit JIT included — returns the value, not the
