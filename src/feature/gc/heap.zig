@@ -106,6 +106,15 @@ pub const Heap = struct {
     /// deployment for larger heaps.
     pub const max_size: u32 = std.math.maxInt(u32);
 
+    /// Largest offset an allocation may end at: `max_size` rounded DOWN to a
+    /// page — the greatest page-aligned value a u32 can name. `growTo` rounds
+    /// an allocation's `end` UP to `page_size`, so an `end` in
+    /// `(max_alloc_end, max_size]` would overflow that page round (a
+    /// ReleaseSafe panic / ReleaseFast wrap instead of `OutOfHeap`).
+    /// `allocate` caps `end` here so every downstream size computation stays
+    /// in u32. ADR-0115 §5.
+    pub const max_alloc_end: u32 = std.mem.alignBackward(u32, max_size, page_size);
+
     /// Default growth budget between collections (§15.1 chunk 1c /
     /// ADR-0146). 1 MiB is a first-cut β policy; a build-option /
     /// adaptive sizing is a later optimisation, not load-bearing.
@@ -168,9 +177,10 @@ pub const Heap = struct {
         if (self.popFreeSlot(size)) |off| return off;
         // Align the cursor up to min_align before allocating.
         const aligned = std.mem.alignForward(u32, self.cursor, min_align);
-        // Range check against 4 GiB cap with overflow protection.
+        // Range-check with overflow protection; the ceiling is max_alloc_end,
+        // not max_size (see its doc comment).
         const end_widened = @addWithOverflow(aligned, size);
-        if (end_widened[1] != 0 or end_widened[0] > max_size) {
+        if (end_widened[1] != 0 or end_widened[0] > max_alloc_end) {
             return Error.OutOfHeap;
         }
         const end = end_widened[0];
@@ -181,6 +191,8 @@ pub const Heap = struct {
     }
 
     fn growTo(self: *Heap, min_bytes: u32) Error!void {
+        // allocate caps min_bytes at max_alloc_end, so this page round is in u32.
+        std.debug.assert(min_bytes <= max_alloc_end);
         // Round up to next page_size boundary.
         const new_len_u32 = std.mem.alignForward(u32, min_bytes, page_size);
         const new_len: usize = @intCast(new_len_u32);
@@ -319,6 +331,35 @@ test "Heap.allocate: returns OutOfHeap when size > 4 GiB cap" {
     defer h.deinit();
     // Past the 4 GiB cap.
     try testing.expectError(Heap.Error.OutOfHeap, h.allocate(Heap.max_size));
+}
+
+test "Heap.max_alloc_end: largest page-aligned u32; its page round never overflows (cap-arithmetic control)" {
+    // The cap is max_size rounded down to a page.
+    try testing.expectEqual(Heap.max_size - (Heap.max_size % Heap.page_size), Heap.max_alloc_end);
+    // Rounding the max end up to a page stays in u32 — the property the cap
+    // guard relies on.
+    try testing.expectEqual(Heap.max_alloc_end, std.mem.alignForward(u32, Heap.max_alloc_end, Heap.page_size));
+    // One byte past it would need a page u32 cannot name (positive control
+    // that the guard boundary is meaningful, not dead).
+    try testing.expectEqual(@as(u1, 1), @addWithOverflow(Heap.max_alloc_end + 1, Heap.page_size - 1)[1]);
+}
+
+test "Heap.allocate: an end past max_alloc_end traps OutOfHeap, never a page-round overflow" {
+    var h = Heap.init(testing.allocator, testing.allocator);
+    defer h.deinit();
+    // Park the cursor just below the cap WITHOUT growing the slab. The alloc
+    // is rejected by the cap check before growTo, so this costs no memory —
+    // the bug was arithmetic at the cap, not a real 4 GiB allocation. cursor
+    // is a former `end`, so a value this large is a legal state.
+    h.cursor = Heap.max_alloc_end - 16; // 0xFFFF_EFF0
+    // end = 0xFFFF_EFF0 + 0x1000 = 0xFFFF_FFF0, in (max_alloc_end, max_size]:
+    // the old code passed the `<= max_size` test, then overflowed growTo's
+    // alignForward(end, page_size) — ReleaseSafe panic / ReleaseFast wrap. It
+    // must trap OutOfHeap instead.
+    try testing.expectError(Heap.Error.OutOfHeap, h.allocate(Heap.page_size));
+    // The cap check fired before any grow — the slab is untouched.
+    try testing.expectEqual(@as(usize, 0), h.bytes.len);
+    try testing.expectEqual(@as(u32, Heap.max_alloc_end - 16), h.cursor);
 }
 
 test "Heap.deinit: explicit free returns bytes to parent" {
