@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704).
+// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652).
 //! WASI **Preview 2** trampolines + classifier + component orchestration —
 //! ADR-0207 (b). The substrate (`WasiP2Ctx`, engines, straddle helpers)
 //! lives in `component_wasi_ctx.zig`; the 0.3 layer in
@@ -63,7 +63,7 @@ const Memory = ctx_mod.Memory;
 const FilestatResult = ctx_mod.FilestatResult;
 const ctxMemory = ctx_mod.ctxMemory;
 const ctxIo = ctx_mod.ctxIo;
-const ctxRequireNetwork = ctx_mod.ctxRequireNetwork;
+const ctxNetwork = ctx_mod.ctxNetwork;
 const ctxTcpSocket = ctx_mod.ctxTcpSocket;
 const ctxUdpSocket = ctx_mod.ctxUdpSocket;
 const descriptorFilestat = ctx_mod.descriptorFilestat;
@@ -710,6 +710,39 @@ test "without the network grant, 0.2 create-tcp-socket and start-listen answer a
     try p2TcpStartListen(&caller, tcp, 16);
     try testing.expectEqual(@as(u8, 1), try mem.read(u8, 16));
     try testing.expectEqual(@backingInt(p2sock.ErrorCode.access_denied), try mem.read(u8, 17));
+}
+
+test "with the network grant and no Host.io, 0.2 start-connect and start-bind fail to the embedder, not the guest" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    const mem = try ctx.memory();
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+
+    // create-tcp-socket reads no io, so it succeeds.
+    try p2CreateTcpSocket(&caller, 0, 0);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 0));
+    const tcp = try mem.read(u32, 4);
+    const net = try p2InstanceNetwork(&caller);
+    try mem.write(@as(u32, 16), @as(u8, 0xAA));
+    try testing.expectError(error.NoHostIo, p2TcpStartConnect(&caller, tcp, net, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 16));
+    try testing.expectError(error.NoHostIo, p2TcpStartBind(&caller, tcp, net, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 16));
+    const sock = try ctxTcpSocket(&ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, tcp));
+    try testing.expectEqual(p2sock.TcpState.unbound, sock.state);
 }
 
 test "0.2 descriptor.write / write-via-stream: an offset past the i64 range is invalid / closed" {
@@ -1559,10 +1592,10 @@ fn p2InstanceNetwork(caller: *Caller) WasiP2Error!u32 {
 fn p2CreateTcpSocket(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
-    ctxRequireNetwork(ctx) catch |e| return writeSockErr(mem, retptr, 4, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSockErr(mem, retptr, 4, e);
     const fam: p2sock.AddressFamily = if (family == 0) .ipv4 else .ipv6;
     const idx: u32 = @intCast(ctx.tcp_sockets.items.len);
-    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(fam)) catch return WasiP2Error.OutOfMemory;
+    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(nio, fam)) catch return WasiP2Error.OutOfMemory;
     const handle = try ctx.resources.new(WasiP2Ctx.TCP_SOCKET_RT, idx);
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 4, handle);
@@ -1571,6 +1604,8 @@ fn p2CreateTcpSocket(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void
 /// Decode the flattened `ip-socket-address` variant (disc + 11 joined flat
 /// params; ipv4 uses p0..p4, ipv6 all 11) into a host `IpAddress`.
 fn writeSockErr(mem: Memory, retptr: u32, off: u32, e: anyerror) WasiP2Error!void {
+    // A host without `io` is the embedder's fault, not an error-code.
+    if (e == error.NoHostIo) return WasiP2Error.NoHostIo;
     try mem.write(retptr, @as(u8, 1));
     try mem.write(retptr + off, @backingInt(p2sock.errorToCode(e)));
 }
@@ -1589,10 +1624,10 @@ fn p2TcpStartBind(caller: *Caller, self: u32, network: u32, disc: u32, p0: u32, 
     const mem = try ctxMemory(caller);
     _ = try ctx.resources.rep(WasiP2Ctx.NETWORK_RT, network);
     const sock = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self));
-    ctxRequireNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSockUnitResult(mem, retptr, error.InvalidArgument);
-    sock.startBind(try ctxIo(ctx), addr) catch |e| return writeSockUnitResult(mem, retptr, e);
+    sock.startBind(nio, addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     try writeSockUnitResult(mem, retptr, null);
 }
 
@@ -1611,10 +1646,10 @@ fn p2TcpStartConnect(caller: *Caller, self: u32, network: u32, disc: u32, p0: u3
     const mem = try ctxMemory(caller);
     _ = try ctx.resources.rep(WasiP2Ctx.NETWORK_RT, network);
     const sock = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self));
-    ctxRequireNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSockUnitResult(mem, retptr, error.InvalidArgument);
-    sock.startConnect(try ctxIo(ctx), addr) catch |e| return writeSockUnitResult(mem, retptr, e);
+    sock.startConnect(nio, addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     try writeSockUnitResult(mem, retptr, null);
 }
 
@@ -1669,8 +1704,8 @@ fn p2TcpStartListen(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self));
-    ctxRequireNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
-    sock.startListen(try ctxIo(ctx)) catch |e| return writeSockUnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
+    sock.startListen(nio) catch |e| return writeSockUnitResult(mem, retptr, e);
     try writeSockUnitResult(mem, retptr, null);
 }
 

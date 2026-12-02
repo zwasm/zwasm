@@ -107,6 +107,18 @@ pub const PendingPreopen = struct {
 const STDIO_READ_RIGHTS: p1.Rights = p1.RIGHTS_FD_READ | p1.RIGHTS_POLL_FD_READWRITE;
 const STDIO_WRITE_RIGHTS: p1.Rights = p1.RIGHTS_FD_WRITE | p1.RIGHTS_POLL_FD_READWRITE;
 
+/// The network grant as a value, built by `Host.network` after its check. A
+/// struct literal also compiles and skips the check; nothing guards that.
+/// Holds the host rather than a copy of its `io`, so a stored value reads the
+/// `io` current at use.
+pub const NetworkIo = struct {
+    host: *const Host,
+
+    pub fn io(self: NetworkIo) error{NoHostIo}!std.Io {
+        return self.host.io orelse error.NoHostIo;
+    }
+};
+
 pub const Host = struct {
     alloc: Allocator,
     args: [][]const u8 = &.{},
@@ -170,7 +182,8 @@ pub const Host = struct {
     stdin_pos: usize = 0,
     /// Lets a component reach the host's network (`--allow-network`). Off, the
     /// sockets and HTTP hosts answer socket creation, bind / connect / listen /
-    /// send, name lookup and HTTP send with access-denied (`ctxRequireNetwork`).
+    /// send, name lookup and HTTP send with access-denied: the sockets ops
+    /// through `network`, the HTTP send through `ctxRequireNetwork`.
     allow_network: bool = false,
     /// `std.Io` value used for filesystem syscalls (`path_open`,
     /// future `fd_read` / `fd_write` over file fds). Set by the
@@ -178,6 +191,14 @@ pub const Host = struct {
     /// io context; tests pass `std.testing.io`. When null, fs
     /// syscalls return `Errno.nosys`.
     io: ?std.Io = null,
+
+    /// The only reader of `allow_network` for sockets and name lookup: the
+    /// `p2_sockets.zig` functions that open a socket or reach the OS take the
+    /// `NetworkIo` this returns.
+    pub fn network(self: *const Host) error{AccessDenied}!NetworkIo {
+        if (!self.allow_network) return error.AccessDenied;
+        return .{ .host = self };
+    }
 
     /// Construct a Host with stdio fds 0 / 1 / 2 pre-populated.
     /// Callers grow `args` / `envs` / `preopens` via the
@@ -349,6 +370,16 @@ test "Host.init: stdio fds pre-populated at 0/1/2 with default rights" {
     // that polls stdin/stdout/stderr is the ordinary case, not a privilege.
     try testing.expectEqual(p1.RIGHTS_FD_READ | p1.RIGHTS_POLL_FD_READWRITE, h.fd_table.items[0].rights_base);
     try testing.expectEqual(p1.RIGHTS_FD_WRITE | p1.RIGHTS_POLL_FD_READWRITE, h.fd_table.items[1].rights_base);
+}
+
+test "Host.network: refused without the grant, and the value reads the host's current io" {
+    var h: Host = .{ .alloc = testing.allocator };
+    try testing.expectError(error.AccessDenied, h.network());
+    h.allow_network = true;
+    const nio = try h.network();
+    try testing.expectError(error.NoHostIo, nio.io());
+    h.io = testing.io;
+    try testing.expectEqual(testing.io.userdata, (try nio.io()).userdata);
 }
 
 test "Host.translateFd: stdio resolves; out-of-range returns null" {
