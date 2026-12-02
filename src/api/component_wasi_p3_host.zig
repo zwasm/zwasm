@@ -28,7 +28,7 @@ const Memory = ctx_mod.Memory;
 const FilestatResult = ctx_mod.FilestatResult;
 const ctxMemory = ctx_mod.ctxMemory;
 const ctxIo = ctx_mod.ctxIo;
-const ctxRequireNetwork = ctx_mod.ctxRequireNetwork;
+const ctxNetwork = ctx_mod.ctxNetwork;
 const ctxTcpSocket = ctx_mod.ctxTcpSocket;
 const ctxUdpSocket = ctx_mod.ctxUdpSocket;
 const descriptorFilestat = ctx_mod.descriptorFilestat;
@@ -831,6 +831,8 @@ test "D-444 II: sockErrToFs3Code — every 0.3 error-code ordinal, incl. the cat
 /// at `payload_off` (the error-code variant: disc u8, `other`'s
 /// option<string> at +4 → none).
 fn writeSock3Err(mem: Memory, retptr: u32, payload_off: u32, e: anyerror) WasiP2Error!void {
+    // A host without `io` is the embedder's fault, not an error-code.
+    if (e == error.NoHostIo) return WasiP2Error.NoHostIo;
     try mem.write(retptr, @as(u8, 1));
     try mem.write(retptr + payload_off, sockErrToFs3Code(e));
     try mem.write(retptr + payload_off + 4, @as(u8, 0));
@@ -869,10 +871,10 @@ fn sock3IsAnyAddr(addr: std.Io.net.IpAddress) bool {
 fn sock3TcpCreate(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
-    ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
     if (family > 1) return writeSock3Err(mem, retptr, 4, error.InvalidArgument);
     const idx: u32 = @intCast(ctx.tcp_sockets.items.len);
-    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(@fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
+    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(nio, @fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
     const handle = try ctx.resources.new(WasiP2Ctx.TCP_SOCKET_RT, idx);
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 4, handle);
@@ -888,15 +890,14 @@ fn sock3TcpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3TcpSelf(ctx, self);
-    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    const io = try ctxIo(ctx);
-    sock.startBind(io, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    sock.startBind(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.finishBind() catch |e| return writeSock3UnitResult(mem, retptr, e);
-    sock.bindNow(io) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    sock.bindNow(nio) catch |e| return writeSock3UnitResult(mem, retptr, e);
     try writeSock3UnitResult(mem, retptr, null);
 }
 
@@ -918,19 +919,18 @@ fn sock3TcpConnect(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
         return SUBTASK_RETURNED;
     }
     const sock = try sock3TcpSelf(ctx, self);
-    ctxRequireNetwork(ctx) catch |e| {
+    const nio = ctxNetwork(ctx) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
-    const io = try ctxIo(ctx);
     // Explicitly bound (the 0.3 `bind` → `connect` transition) takes the
     // raw bound-connect composition; everything else the std connect.
     if (sock.state == .bound) {
-        sock.connectFromBound(io, addr) catch |e| {
+        sock.connectFromBound(nio, addr) catch |e| {
             try writeSock3UnitResult(mem, retptr, e);
             return SUBTASK_RETURNED;
         };
-    } else sock.startConnect(io, addr) catch |e| {
+    } else sock.startConnect(nio, addr) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
@@ -981,9 +981,8 @@ fn sock3TcpListen(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const rep = try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self);
     {
         const sock = try ctxTcpSocket(ctx, rep);
-        ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
-        const io = try ctxIo(ctx);
-        sock.listenNow(io) catch |e| return writeSock3Err(mem, retptr, 4, e);
+        const nio = ctxNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
+        sock.listenNow(nio) catch |e| return writeSock3Err(mem, retptr, 4, e);
     }
     const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
     try ctx.host_accept_streams.put(ctx.alloc, (try ctx.streams.get(pair.readable)).shared, rep);
@@ -1288,10 +1287,10 @@ fn sock3TcpSndbufSet(caller: *Caller, self: u32, value_raw: i64, retptr: u32) Wa
 fn sock3UdpCreate(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
-    ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
     if (family > 1) return writeSock3Err(mem, retptr, 4, error.InvalidArgument);
     const idx: u32 = @intCast(ctx.udp_sockets.items.len);
-    ctx.udp_sockets.append(ctx.alloc, p2sock.UdpSocket.create(@fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
+    ctx.udp_sockets.append(ctx.alloc, p2sock.UdpSocket.create(nio, @fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
     const handle = try ctx.resources.new(WasiP2Ctx.UDP_SOCKET3_RT, idx);
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 4, handle);
@@ -1305,12 +1304,12 @@ fn sock3UdpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3UdpSelf(ctx, self);
-    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    sock.bind(try ctxIo(ctx), addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    sock.bind(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     try writeSock3UnitResult(mem, retptr, null);
 }
 
@@ -1318,14 +1317,14 @@ fn sock3UdpConnect(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: 
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3UdpSelf(ctx, self);
-    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsAnyAddr(addr) or sock3IsV4MappedV6(addr) or switch (addr) {
         .ip4 => |a| a.port == 0,
         .ip6 => |a| a.port == 0,
     }) return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    sock.connect(try ctxIo(ctx), addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
+    sock.connect(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     try writeSock3UnitResult(mem, retptr, null);
 }
 
@@ -1361,7 +1360,7 @@ fn sock3UdpSend(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
     const data_len = try mem.read(u32, argsptr + 8);
     const has_remote = (try mem.read(u8, argsptr + 12)) != 0;
     const sock = try sock3UdpSelf(ctx, self);
-    ctxRequireNetwork(ctx) catch |e| {
+    const nio = ctxNetwork(ctx) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
@@ -1401,7 +1400,7 @@ fn sock3UdpSend(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
         };
     }
     const bytes = try mem.sliceAt(data_ptr, data_len);
-    sock.sendTo(try ctxIo(ctx), dest, bytes) catch |e| {
+    sock.sendTo(nio, dest, bytes) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
@@ -1548,12 +1547,13 @@ fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: 
     const name = try mem.sliceAt(name_ptr, name_len);
     var addrs: [32]std.Io.net.IpAddress = undefined;
     const n = blk: {
-        ctxRequireNetwork(ctx) catch |e| break :blk e;
-        break :blk p2sock.resolveAddresses(try ctxIo(ctx), name, &addrs);
+        const nio = ctxNetwork(ctx) catch |e| break :blk e;
+        break :blk p2sock.resolveAddresses(nio, name, &addrs);
     } catch |e| {
         // ip-name-lookup has its OWN error-code variant (ordinals per its
         // WIT declaration order; `other(option<string>)` = 5, none).
         const code: u8 = switch (e) {
+            error.NoHostIo => return WasiP2Error.NoHostIo,
             error.AccessDenied => 0,
             error.InvalidName => 1,
             error.NameUnresolvable => 2,
@@ -1873,4 +1873,42 @@ test "without the network grant, each 0.3 op that reaches the network answers ac
 
     try sock3TcpBind(&caller, tcp, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64);
     try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
+}
+
+test "with the network grant and no Host.io, 0.3 tcp.connect, tcp.bind and resolve-addresses fail to the embedder, not the guest" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    const mem = try ctx.memory();
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+
+    // [static]tcp-socket.create reads no io, so it succeeds.
+    try sock3TcpCreate(&caller, 0, 0);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 0));
+    const tcp = try mem.read(u32, 4);
+    // Spilled connect args: self@0, ip-socket-address variant@4 (port@8, octets@10).
+    try mem.write(@as(u32, 512), tcp);
+    try mem.write(@as(u32, 520), @as(u16, 9));
+    for ([_]u8{ 127, 0, 0, 1 }, 0..) |b, i| try mem.write(@as(u32, @intCast(522 + i)), b);
+    try mem.write(@as(u32, 64), @as(u8, 0xAA));
+    try testing.expectError(error.NoHostIo, sock3TcpConnect(&caller, 512, 64));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
+    try testing.expectError(error.NoHostIo, sock3TcpBind(&caller, tcp, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
+    try testing.expectEqual(p2sock.TcpState.unbound, (try sock3TcpSelf(&ctx, tcp)).state);
+    @memcpy(mem.slice()[640..649], "127.0.0.1");
+    try testing.expectError(error.NoHostIo, sock3ResolveAddresses(&caller, 640, 9, 64));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
 }

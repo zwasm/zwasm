@@ -38,6 +38,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const net = std.Io.net;
+const host_mod = @import("host.zig");
+const NetworkIo = host_mod.NetworkIo;
 
 /// `wasi:sockets/network` `error-code` — spec-pinned ordinals 0–20
 /// (sockets.wit `enum error-code` declaration order).
@@ -211,8 +213,10 @@ pub const TcpSocket = struct {
     rx_taken: bool = false,
 
     /// `tcp-create-socket.create-tcp-socket` — records the family; the OS
-    /// socket is created by the first connect/listen.
-    pub fn create(family: AddressFamily) TcpSocket {
+    /// socket is created by the first connect/listen. Takes the grant it does
+    /// not use, so a caller has to hold one.
+    pub fn create(nio: NetworkIo, family: AddressFamily) TcpSocket {
+        _ = nio;
         return .{ .family = family };
     }
 
@@ -226,8 +230,10 @@ pub const TcpSocket = struct {
 
     /// `tcp.start-bind`. Validates + stores the address; the OS bind is
     /// deferred to start-listen (Phase-2 DIVERGENCE, module docstring).
-    pub fn startBind(self: *TcpSocket, io: std.Io, addr: net.IpAddress) !void {
-        _ = io;
+    pub fn startBind(self: *TcpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
+        // No io is used here; a host without one still fails before the
+        // state changes, as every other opener does.
+        _ = try nio.io();
         if (self.state != .unbound) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         self.bound_addr = addr;
@@ -243,7 +249,8 @@ pub const TcpSocket = struct {
     /// `tcp.start-listen`. The OS socket+bind+listen executes here
     /// (`netListenIp` is atomic in the pinned stdlib); failures are cached
     /// for finish-listen (the spec's two-phase contract).
-    pub fn startListen(self: *TcpSocket, io: std.Io) !void {
+    pub fn startListen(self: *TcpSocket, nio: NetworkIo) !void {
+        const io = try nio.io();
         if (self.state != .bound) return error.InvalidState;
         const addr = self.bound_addr.?; // .bound implies a stored address
         self.state = .listen_started;
@@ -268,7 +275,8 @@ pub const TcpSocket = struct {
     /// path defers to listen). Implemented as an immediate listen-capable
     /// socket held in the `.bound` state; `listenNow` is then a pure state
     /// transition.
-    pub fn bindNow(self: *TcpSocket, io: std.Io) !void {
+    pub fn bindNow(self: *TcpSocket, nio: NetworkIo) !void {
+        const io = try nio.io();
         if (self.state != .bound) return error.InvalidState;
         const addr = self.bound_addr.?;
         self.server = listenReuseAddr(io, addr, self.backlog orelse default_backlog) catch |err| {
@@ -280,16 +288,18 @@ pub const TcpSocket = struct {
 
     /// WASI-0.3 `listen` on a `bindNow`-bound socket (or an unbound one via
     /// an implicit any-address bind).
-    pub fn listenNow(self: *TcpSocket, io: std.Io) !void {
+    pub fn listenNow(self: *TcpSocket, nio: NetworkIo) !void {
+        // As in `startBind`: a host without io fails before the state changes.
+        _ = try nio.io();
         if (self.state == .listening) return error.AlreadyListening;
         if (self.state == .unbound) {
             const any: net.IpAddress = switch (self.family) {
                 .ipv4 => .{ .ip4 = net.Ip4Address.parse("0.0.0.0", 0) catch unreachable },
                 .ipv6 => .{ .ip6 = net.Ip6Address.parse("::", 0) catch unreachable },
             };
-            try self.startBind(io, any);
+            try self.startBind(nio, any);
             try self.finishBind();
-            try self.bindNow(io);
+            try self.bindNow(nio);
         }
         if (self.state != .bound or self.server == null) return error.InvalidState;
         self.state = .listening;
@@ -349,7 +359,8 @@ pub const TcpSocket = struct {
     /// Connecting FROM an explicitly bound socket is `connectFromBound`
     /// (the WASI-0.3 path) — the 0.2 deferred-bind path stays truthful
     /// not-supported.
-    pub fn startConnect(self: *TcpSocket, io: std.Io, addr: net.IpAddress) !void {
+    pub fn startConnect(self: *TcpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
+        const io = try nio.io();
         if (self.state == .bound or self.state == .bind_started) return error.OptionUnsupported;
         if (self.state != .unbound) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
@@ -386,7 +397,8 @@ pub const TcpSocket = struct {
     /// POSIX (`rawBoundConnect`), the own AFD bind+connect on windows
     /// (`winBoundConnect`; the just-released port rebinds under the
     /// windows default semantics without a reuse option).
-    pub fn connectFromBound(self: *TcpSocket, io: std.Io, addr: net.IpAddress) !void {
+    pub fn connectFromBound(self: *TcpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
+        const io = try nio.io();
         if (self.state != .bound or self.server == null) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         const local = self.bound_addr.?; // bindNow resolved it
@@ -472,7 +484,9 @@ pub const UdpSocket = struct {
     opt_rcvbuf: u64 = 64 * 1024,
     opt_sndbuf: u64 = 64 * 1024,
 
-    pub fn create(family: AddressFamily) UdpSocket {
+    /// Records the family, like `TcpSocket.create`.
+    pub fn create(nio: NetworkIo, family: AddressFamily) UdpSocket {
+        _ = nio;
         return .{ .family = family };
     }
 
@@ -481,7 +495,8 @@ pub const UdpSocket = struct {
         self.socket = null;
     }
 
-    pub fn bind(self: *UdpSocket, io: std.Io, addr: net.IpAddress) !void {
+    pub fn bind(self: *UdpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
+        const io = try nio.io();
         if (self.socket != null) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         if (builtin.os.tag == .windows) {
@@ -497,7 +512,8 @@ pub const UdpSocket = struct {
     }
 
     /// The WIT's implicit bind (send-to on an unbound socket).
-    pub fn ensureBound(self: *UdpSocket, io: std.Io) !void {
+    pub fn ensureBound(self: *UdpSocket, nio: NetworkIo) !void {
+        const io = try nio.io();
         if (self.socket != null) return;
         var any: net.IpAddress = switch (self.family) {
             .ipv4 => .{ .ip4 = net.Ip4Address.parse("0.0.0.0", 0) catch unreachable },
@@ -512,13 +528,14 @@ pub const UdpSocket = struct {
         self.bound_addr = any;
     }
 
-    pub fn connect(self: *UdpSocket, io: std.Io, addr: net.IpAddress) !void {
+    pub fn connect(self: *UdpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
+        const io = try nio.io();
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         if (builtin.os.tag == .windows) {
             // AFD dgram connect on the (implicitly) bound handle. The stdlib
             // connect path is unusable here: it sets SO_REUSE_UNICASTPORT,
             // which AFD rejects with INVALID_PARAMETER on datagram sockets.
-            try self.ensureBound(io);
+            try self.ensureBound(nio);
             try winAfdConnect(self.socket.?.handle, addr);
             // The connect rewrites the local endpoint to the route source
             // (the same getsockname truth the POSIX path observes) — the
@@ -560,7 +577,8 @@ pub const UdpSocket = struct {
         self.remote = null;
     }
 
-    pub fn sendTo(self: *UdpSocket, io: std.Io, dest: net.IpAddress, bytes: []const u8) !void {
+    pub fn sendTo(self: *UdpSocket, nio: NetworkIo, dest: net.IpAddress, bytes: []const u8) !void {
+        const io = try nio.io();
         // The UDP length field is 16-bit including its 8-byte header, so a
         // payload over 65507 (v4, incl. the 20-byte IP header) / 65527 (v6)
         // can never be sent — pre-checked because the windows AFD status for
@@ -575,7 +593,7 @@ pub const UdpSocket = struct {
             _ = try netWrite(io, self.socket.?.handle, &data);
             return;
         }
-        try self.ensureBound(io);
+        try self.ensureBound(nio);
         try self.socket.?.send(io, &dest, bytes);
     }
 
@@ -665,7 +683,8 @@ pub const ResolveError = error{
 /// name-unresolvable ("never succeeds with 0 results"). Completes eagerly
 /// (async-eager, ADR-0205 D5) — resolver latency blocks the runtime, the
 /// same class as the documented http-send eager path.
-pub fn resolveAddresses(io: std.Io, name: []const u8, out: []net.IpAddress) (ResolveError || error{Canceled})!usize {
+pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) (ResolveError || error{ Canceled, NoHostIo })!usize {
+    const io = try nio.io();
     if (net.IpAddress.parse(name, 0)) |a| {
         out[0] = a;
         return 1;
@@ -1053,10 +1072,17 @@ fn winUdpBind(family: AddressFamily, addr: net.IpAddress) !net.Socket {
 // ============================================================
 const testing = std.testing;
 
+/// A host holding the grant, for the tests' `NetworkIo` mints.
+fn grantedHost(io: std.Io) host_mod.Host {
+    return .{ .alloc = testing.allocator, .allow_network = true, .io = io };
+}
+
 test "tcp client lifecycle: create → connect → echo against a loopback listener" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
     // In-test loopback listener on an ephemeral port (the impl-3 e2e host
     // echo server's seed).
@@ -1065,9 +1091,9 @@ test "tcp client lifecycle: create → connect → echo against a loopback liste
     defer server.deinit(io);
     const port = server.socket.address.getPort();
 
-    var client = TcpSocket.create(.ipv4);
+    var client = TcpSocket.create(nio, .ipv4);
     defer client.deinit(io);
-    try client.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try client.finishConnect();
     try testing.expectEqual(TcpState.connected, client.state);
 
@@ -1098,8 +1124,10 @@ test "tcp state machine: invalid transitions are rejected" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
-    var sock = TcpSocket.create(.ipv4);
+    var sock = TcpSocket.create(nio, .ipv4);
     defer sock.deinit(io);
     // finish before start → not-in-progress.
     try testing.expectError(error.NotInProgress, sock.finishBind());
@@ -1110,14 +1138,14 @@ test "tcp state machine: invalid transitions are rejected" {
     try testing.expectError(error.InvalidState, sock.send(io, "x"));
     try testing.expectError(error.InvalidState, sock.ready(POLL_IN));
     // family mismatch → invalid-argument.
-    try testing.expectError(error.InvalidArgument, sock.startConnect(io, .{ .ip6 = net.Ip6Address.loopback(1) }));
+    try testing.expectError(error.InvalidArgument, sock.startConnect(nio, .{ .ip6 = net.Ip6Address.loopback(1) }));
     // bind twice → invalid-state on the second start-bind.
-    try sock.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
-    try testing.expectError(error.InvalidState, sock.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) }));
+    try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try testing.expectError(error.InvalidState, sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) }));
     try sock.finishBind();
     try testing.expectEqual(TcpState.bound, sock.state);
     // bound → connect is Phase-2 scope (std.Io.net has no bound connect).
-    try testing.expectError(error.OptionUnsupported, sock.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(1) }));
+    try testing.expectError(error.OptionUnsupported, sock.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(1) }));
 }
 
 test "tcp connect to a closed port surfaces connection-refused at finish-connect" {
@@ -1132,6 +1160,8 @@ test "tcp connect to a closed port surfaces connection-refused at finish-connect
         var threaded: std.Io.Threaded = .init(testing.allocator, .{});
         defer threaded.deinit();
         const io = threaded.io();
+        const host = grantedHost(io);
+        const nio = try host.network();
 
         // Grab an ephemeral port, then close the listener so nothing accepts.
         const listen_addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(0) };
@@ -1139,9 +1169,9 @@ test "tcp connect to a closed port surfaces connection-refused at finish-connect
         const port = server.socket.address.getPort();
         server.deinit(io);
 
-        var sock = TcpSocket.create(.ipv4);
+        var sock = TcpSocket.create(nio, .ipv4);
         defer sock.deinit(io);
-        try sock.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+        try sock.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
         try testing.expectError(error.ConnectionRefused, sock.finishConnect());
     }
     try testing.expectEqual(ErrorCode.connection_refused, errorToCode(error.ConnectionRefused));
@@ -1151,16 +1181,18 @@ test "tcp listener lifecycle: bind → listen → accept → echo (ADR-0180 Phas
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
-    var listener = TcpSocket.create(.ipv4);
+    var listener = TcpSocket.create(nio, .ipv4);
     defer listener.deinit(io);
     try listener.setListenBacklog(8);
-    try listener.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try listener.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try listener.finishBind();
     // bound (pre-listen): local-address reports the REQUESTED port (0 —
     // the deferred-bind DIVERGENCE; resolution happens at listen).
     try testing.expectEqual(@as(u16, 0), (try listener.localAddress()).getPort());
-    try listener.startListen(io);
+    try listener.startListen(nio);
     try listener.finishListen();
     try testing.expectEqual(TcpState.listening, listener.state);
 
@@ -1174,9 +1206,9 @@ test "tcp listener lifecycle: bind → listen → accept → echo (ADR-0180 Phas
     try testing.expectError(error.WouldBlock, listener.accept(io));
 
     // A client connects (kernel backlog completes the handshake).
-    var client = TcpSocket.create(.ipv4);
+    var client = TcpSocket.create(nio, .ipv4);
     defer client.deinit(io);
-    try client.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try client.finishConnect();
 
     var attempts: u32 = 0;
@@ -1202,18 +1234,20 @@ test "tcp connected endpoints: local-address is OS-resolved, remote-address is t
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
-    var listener = TcpSocket.create(.ipv4);
+    var listener = TcpSocket.create(nio, .ipv4);
     defer listener.deinit(io);
-    try listener.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try listener.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try listener.finishBind();
-    try listener.startListen(io);
+    try listener.startListen(nio);
     try listener.finishListen();
     const srv_port = (try listener.localAddress()).getPort();
 
-    var client = TcpSocket.create(.ipv4);
+    var client = TcpSocket.create(nio, .ipv4);
     defer client.deinit(io);
-    try client.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
     try client.finishConnect();
 
     // Client local endpoint: the OS-resolved ephemeral port (the pinned
@@ -1241,27 +1275,29 @@ test "tcp bind honors the spec's SO_REUSEADDR contract: TIME_WAIT rebind ok, act
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
     // Establish a connection whose server side actively closes, leaving the
     // listener port's (P, client-port) pair in TIME_WAIT.
-    var listener = TcpSocket.create(.ipv4);
-    try listener.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    var listener = TcpSocket.create(nio, .ipv4);
+    try listener.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try listener.finishBind();
-    try listener.bindNow(io);
-    try listener.listenNow(io);
+    try listener.bindNow(nio);
+    try listener.listenNow(nio);
     const port = (try listener.localAddress()).getPort();
 
     // While the listener is live: a second bind to the same port must be
     // address-in-use (the REUSEADDR contract must NOT leak SO_REUSEPORT,
     // which would let this bind succeed).
-    var squatter = TcpSocket.create(.ipv4);
+    var squatter = TcpSocket.create(nio, .ipv4);
     defer squatter.deinit(io);
-    try squatter.startBind(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try squatter.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try squatter.finishBind();
-    try testing.expectError(error.AddressInUse, squatter.bindNow(io));
+    try testing.expectError(error.AddressInUse, squatter.bindNow(nio));
 
-    var client = TcpSocket.create(.ipv4);
-    try client.startConnect(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+    var client = TcpSocket.create(nio, .ipv4);
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try client.finishConnect();
     var attempts: u32 = 0;
     while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1) {
@@ -1275,12 +1311,12 @@ test "tcp bind honors the spec's SO_REUSEADDR contract: TIME_WAIT rebind ok, act
 
     // Immediate rebind of P must succeed per the sockets WIT implementors
     // note (implicit SO_REUSEADDR: bind is not affected by TIME_WAIT).
-    var rebind = TcpSocket.create(.ipv4);
+    var rebind = TcpSocket.create(nio, .ipv4);
     defer rebind.deinit(io);
-    try rebind.startBind(io, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try rebind.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try rebind.finishBind();
-    try rebind.bindNow(io);
-    try rebind.listenNow(io);
+    try rebind.bindNow(nio);
+    try rebind.listenNow(nio);
     try testing.expectEqual(port, (try rebind.localAddress()).getPort());
 }
 
@@ -1288,24 +1324,26 @@ test "tcp connect from an explicitly bound socket preserves the bound port" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
-    var listener = TcpSocket.create(.ipv4);
+    var listener = TcpSocket.create(nio, .ipv4);
     defer listener.deinit(io);
-    try listener.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try listener.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try listener.finishBind();
-    try listener.bindNow(io);
-    try listener.listenNow(io);
+    try listener.bindNow(nio);
+    try listener.listenNow(nio);
     const srv_port = (try listener.localAddress()).getPort();
 
-    var client = TcpSocket.create(.ipv4);
+    var client = TcpSocket.create(nio, .ipv4);
     defer client.deinit(io);
-    try client.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try client.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try client.finishBind();
-    try client.bindNow(io);
+    try client.bindNow(nio);
     const bound_port = (try client.localAddress()).getPort();
     try testing.expect(bound_port != 0);
 
-    try client.connectFromBound(io, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
+    try client.connectFromBound(nio, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
     try client.finishConnect();
     try testing.expectEqual(TcpState.connected, client.state);
     // The bound port survives the connect (the raw composition re-binds it).
@@ -1327,31 +1365,50 @@ test "tcp connect from an explicitly bound socket preserves the bound port" {
     try testing.expectEqualStrings("ping", buf[0..got]);
 }
 
+test "tcp listenNow on a bound socket fails without the host's io, before the state changes" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var host = grantedHost(io);
+    const nio = try host.network();
+
+    var sock = TcpSocket.create(nio, .ipv4);
+    defer sock.deinit(io);
+    try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try sock.finishBind();
+    try sock.bindNow(nio);
+    host.io = null;
+    try testing.expectError(error.NoHostIo, sock.listenNow(nio));
+    try testing.expectEqual(TcpState.bound, sock.state);
+}
+
 test "tcp listener state machine: invalid transitions are rejected" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
 
-    var sock = TcpSocket.create(.ipv4);
+    var sock = TcpSocket.create(nio, .ipv4);
     defer sock.deinit(io);
     // listen before bound / finish before start / accept before listening.
-    try testing.expectError(error.InvalidState, sock.startListen(io));
+    try testing.expectError(error.InvalidState, sock.startListen(nio));
     try testing.expectError(error.NotInProgress, sock.finishListen());
     try testing.expectError(error.InvalidState, sock.accept(io));
     try testing.expectError(error.InvalidState, sock.localAddress());
     // backlog 0 is invalid-argument per spec.
     try testing.expectError(error.InvalidArgument, sock.setListenBacklog(0));
 
-    try sock.startBind(io, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try sock.finishBind();
-    try sock.startListen(io);
+    try sock.startListen(nio);
     try sock.finishListen();
     // live listener: backlog update is truthful not-supported.
     try testing.expectError(error.OptionUnsupported, sock.setListenBacklog(4));
     // connected-client local-address: the OS-resolved ephemeral endpoint.
-    var client = TcpSocket.create(.ipv4);
+    var client = TcpSocket.create(nio, .ipv4);
     defer client.deinit(io);
-    try client.startConnect(io, .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) });
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) });
     try client.finishConnect();
     try testing.expect((try client.localAddress()).getPort() != 0);
 }
@@ -1360,22 +1417,24 @@ test "resolve-addresses core: literals parse locally, invalid names reject, loca
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
     var out: [8]net.IpAddress = undefined;
 
     // IP literals: parsed locally, returned as-is (the WIT fast path).
-    try testing.expectEqual(@as(usize, 1), try resolveAddresses(io, "192.0.2.7", &out));
+    try testing.expectEqual(@as(usize, 1), try resolveAddresses(nio, "192.0.2.7", &out));
     try testing.expectEqual(@as(u8, 192), out[0].ip4.bytes[0]);
-    try testing.expectEqual(@as(usize, 1), try resolveAddresses(io, "::1", &out));
+    try testing.expectEqual(@as(usize, 1), try resolveAddresses(nio, "::1", &out));
     try testing.expectEqual(@as(u8, 1), out[0].ip6.bytes[15]);
 
     // Syntactically invalid → invalid-argument class.
-    try testing.expectError(error.InvalidName, resolveAddresses(io, "bad name!", &out));
+    try testing.expectError(error.InvalidName, resolveAddresses(nio, "bad name!", &out));
 
     // Real resolution via the hosts file (deterministic on POSIX runners;
     // the windows resolver path is exercised by the same core through the
     // stdlib but "localhost" hosts-file behavior there is not pinned).
     if (builtin.os.tag != .windows) {
-        const n = try resolveAddresses(io, "localhost", &out);
+        const n = try resolveAddresses(nio, "localhost", &out);
         try testing.expect(n >= 1);
         for (out[0..n]) |a| switch (a) {
             .ip4 => |v| try testing.expectEqual(@as(u8, 127), v.bytes[0]),

@@ -686,11 +686,16 @@ pub fn ctxIo(ctx: *WasiP2Ctx) WasiP2Error!std.Io {
     return ctx.host.io orelse WasiP2Error.NoHostIo;
 }
 
-/// The network grant, checked by socket creation and by every sockets / HTTP
-/// op that reaches the host's network. `instance-network` stays ungated: its
-/// WIT result has no error arm.
+/// The network grant as a bare check, for the HTTP sends. `instance-network`
+/// stays ungated: its WIT result has no error arm.
 pub fn ctxRequireNetwork(ctx: *WasiP2Ctx) error{AccessDenied}!void {
     if (!ctx.host.allow_network) return error.AccessDenied;
+}
+
+/// The grant as a value: the sockets ops mint it here and hand it to the
+/// `p2_sockets.zig` function that reaches the OS.
+pub fn ctxNetwork(ctx: *WasiP2Ctx) error{AccessDenied}!wasi_host.NetworkIo {
+    return ctx.host.network();
 }
 
 /// The `wasi:http` tables both generations index (a fields handle is the
