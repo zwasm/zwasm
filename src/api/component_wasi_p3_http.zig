@@ -22,7 +22,7 @@ const WasiP2Error = ctx_mod.WasiP2Error;
 const Memory = ctx_mod.Memory;
 const PendingClientSend = ctx_mod.PendingClientSend;
 const ctxMemory = ctx_mod.ctxMemory;
-const ctxRequireNetwork = ctx_mod.ctxRequireNetwork;
+const ctxNetwork = ctx_mod.ctxNetwork;
 const ctxHttpFields = ctx_mod.ctxHttpFields;
 const ctxHttpFieldsSelf = ctx_mod.ctxHttpFieldsSelf;
 const ctxMintHttpFields = ctx_mod.ctxMintHttpFields;
@@ -729,7 +729,7 @@ pub fn http3ClientSend(caller: *Caller, request: u32, retptr: u32) WasiP2Error!u
         .subtask_state = .started,
     });
     const pcs = ctx.alloc.create(PendingClientSend) catch return WasiP2Error.OutOfMemory;
-    pcs.* = .{ .req_rep = rep, .retptr = retptr, .subtask = h, .granted = if (ctxRequireNetwork(ctx)) |_| true else |_| false };
+    pcs.* = .{ .req_rep = rep, .retptr = retptr, .subtask = h, .granted = if (ctxNetwork(ctx)) |nio| nio else |_| null };
     ctx.pending_client_sends.append(ctx.alloc, pcs) catch {
         ctx.alloc.destroy(pcs);
         return WasiP2Error.OutOfMemory;
@@ -833,7 +833,7 @@ fn http3PerformSend(self: *WasiP2Ctx, pcs: *PendingClientSend) WasiP2Error!void 
     // Denied or refused here rather than at `client.send`, so the parked body
     // stream drains and releases as on any failed exchange.
     // `HTTP-request-denied` = 15, `HTTP-protocol-error` = 35.
-    if (!pcs.granted) return fail.code(self, mem, pcs, req, 15);
+    const nio = pcs.granted orelse return fail.code(self, mem, pcs, req, 15);
     if (!ctx_mod.httpSendable(req)) return fail.code(self, mem, pcs, req, 35);
     const trailers: ?*const p3http.HttpFields = switch (pcs.trailers) {
         .none => null,
@@ -841,7 +841,7 @@ fn http3PerformSend(self: *WasiP2Ctx, pcs: *PendingClientSend) WasiP2Error!void 
         // The request is aborted, as wasmtime does: no exchange.
         .err => |code| return fail.code(self, mem, pcs, req, code),
     };
-    const ex = ctx_mod.httpExchange(self, req, pcs.body.items, trailers) catch |e| switch (e) {
+    const ex = ctx_mod.httpExchange(self, nio, req, pcs.body.items, trailers) catch |e| switch (e) {
         // `internal-error(none)` / `HTTP-response-content-coding(none)`.
         error.HttpFailed => return fail.code(self, mem, pcs, req, 38),
         error.HttpResponseContentCoding => return fail.code(self, mem, pcs, req, 32),
@@ -1541,4 +1541,47 @@ test "a 0.3 response std would decode reaches the guest undecoded, one std canno
         const shared_id = (try ctx.streams.get(resp.contents_stream.?)).shared;
         try testing.expectEqualStrings("hi", ctx.host_body_bytes.get(shared_id).?.data);
     }
+}
+
+test "a 0.3 send parked with the grant is sent when the grant is revoked before its exchange" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    const mem = try ctx.memory();
+    const ep = try RawEndpoint.start(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+    _ = try http3ClientSend(rig.caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 128);
+    rig.host.allow_network = false;
+    _ = try pollPendingClientSends(ctx);
+    ep.stop();
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 128));
+    try testing.expect(std.mem.startsWith(u8, ep.request(), "GET / HTTP/1.1\r\n"));
+}
+
+test "with the grant and no Host.io, a 0.3 client.send parks and its exchange fails to the embedder" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:9", .{}) });
+    try mem.write(@as(u32, 0), @as(u8, 0xAA));
+    _ = try http3ClientSend(&caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 0);
+    try testing.expectError(error.NoHostIo, pollPendingClientSends(&ctx));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 0));
 }

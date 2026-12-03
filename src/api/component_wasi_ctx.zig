@@ -81,8 +81,9 @@ pub const PendingClientSend = struct {
     req_rep: u32,
     retptr: u32,
     subtask: u32,
-    /// The network grant when `client.send` was called; the exchange runs later.
-    granted: bool,
+    /// The grant minted at `client.send`, null when it was refused; the
+    /// exchange runs later with this value and does not mint again.
+    granted: ?wasi_host.NetworkIo,
     body: std.ArrayList(u8) = .empty,
     body_shared: ?u32 = null,
     /// What the guest wrote to the request's trailers future, once taken:
@@ -686,14 +687,9 @@ pub fn ctxIo(ctx: *WasiP2Ctx) WasiP2Error!std.Io {
     return ctx.host.io orelse WasiP2Error.NoHostIo;
 }
 
-/// The network grant as a bare check, for the HTTP sends. `instance-network`
-/// stays ungated: its WIT result has no error arm.
-pub fn ctxRequireNetwork(ctx: *WasiP2Ctx) error{AccessDenied}!void {
-    if (!ctx.host.allow_network) return error.AccessDenied;
-}
-
-/// The grant as a value: the sockets ops mint it here and hand it to the
-/// `p2_sockets.zig` function that reaches the OS.
+/// The network grant as a value: the sockets and HTTP ops mint it here and
+/// hand it to the function that reaches the OS. `instance-network` stays
+/// ungated: its WIT result has no error arm.
 pub fn ctxNetwork(ctx: *WasiP2Ctx) error{AccessDenied}!wasi_host.NetworkIo {
     return ctx.host.network();
 }
@@ -833,7 +829,9 @@ pub fn sweepHttpTables(ctx: *WasiP2Ctx) Allocator.Error!void {
         try st.free.out_bodies.append(a, @intCast(i));
     };
     for (st.futures.items, 0..) |*f, i| if (!futures.isSet(i)) {
-        f.* = .{ .req_rep = no_rep };
+        // The old `nio` stays until `addSlot` overwrites the slot; `get`
+        // fails on the `no_rep` request before it sends with it.
+        f.* = .{ .req_rep = no_rep, .nio = f.nio };
         try st.free.futures.append(a, @intCast(i));
     };
     for (st.in_bodies.items, 0..) |*b, i| if (!in_bodies.isSet(i)) {
@@ -892,16 +890,16 @@ fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
 
 /// The blocking HTTP exchange both `wasi:http` generations send through:
 /// `std.http.Client` over `http://` + the request's authority and path.
-/// The caller checks the network grant and `httpSendable` and maps each
-/// refusal to its own `error-code`; a request `httpSendable` refuses fails
-/// here too, before a connection opens. `error.HttpResponseContentCoding` is
+/// The caller mints the network grant and checks `httpSendable`, and maps
+/// each refusal to its own `error-code`; a request `httpSendable` refuses
+/// fails here too, before a connection opens. `error.HttpResponseContentCoding` is
 /// a response whose `content-encoding` std's parser does not know, and
 /// `error.HttpFailed` every other failure, which the guest sees as
 /// `internal-error`. `trailers` sends the body chunked with that trailer
 /// section.
-pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding })!HttpExchange {
+pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding })!HttpExchange {
     if (!httpSendable(req)) return error.HttpFailed;
-    const io = try ctxIo(ctx);
+    const io = try nio.io();
     const authority = req.authority orelse return error.HttpFailed;
     const path = req.path_with_query orelse "/";
     const url = ctx.alloc.print("http://{s}{s}", .{ authority, path }) catch return WasiP2Error.OutOfMemory;

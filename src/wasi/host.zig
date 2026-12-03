@@ -181,9 +181,9 @@ pub const Host = struct {
     stdin_inherit: bool = false,
     stdin_pos: usize = 0,
     /// Lets a component reach the host's network (`--allow-network`). Off, the
-    /// sockets and HTTP hosts answer socket creation, bind / connect / listen /
-    /// send, name lookup and HTTP send with access-denied: the sockets ops
-    /// through `network`, the HTTP send through `ctxRequireNetwork`.
+    /// sockets hosts answer socket creation, bind / connect / listen, UDP send
+    /// and name lookup with access-denied, and the HTTP hosts a send with
+    /// HTTP-request-denied, through `network`.
     allow_network: bool = false,
     /// `std.Io` value used for filesystem syscalls (`path_open`,
     /// future `fd_read` / `fd_write` over file fds). Set by the
@@ -192,9 +192,9 @@ pub const Host = struct {
     /// syscalls return `Errno.nosys`.
     io: ?std.Io = null,
 
-    /// The only reader of `allow_network` for sockets and name lookup: the
-    /// `p2_sockets.zig` functions that open a socket or reach the OS take the
-    /// `NetworkIo` this returns.
+    /// The only reader of `allow_network`: the `p2_sockets.zig` functions that
+    /// open a socket or reach the OS, and `httpExchange`, take the `NetworkIo`
+    /// this returns.
     pub fn network(self: *const Host) error{AccessDenied}!NetworkIo {
         if (!self.allow_network) return error.AccessDenied;
         return .{ .host = self };
