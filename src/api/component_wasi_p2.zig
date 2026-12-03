@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652).
+// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652). 2026-12-02 +95 for the test that what was opened under the network grant keeps working once it is revoked (#652).
 //! WASI **Preview 2** trampolines + classifier + component orchestration —
 //! ADR-0207 (b). The substrate (`WasiP2Ctx`, engines, straddle helpers)
 //! lives in `component_wasi_ctx.zig`; the 0.3 layer in
@@ -710,6 +710,101 @@ test "without the network grant, 0.2 create-tcp-socket and start-listen answer a
     try p2TcpStartListen(&caller, tcp, 16);
     try testing.expectEqual(@as(u8, 1), try mem.read(u8, 16));
     try testing.expectEqual(@backingInt(p2sock.ErrorCode.access_denied), try mem.read(u8, 17));
+}
+
+test "after the network grant is revoked, what was opened while it held keeps working on 0.2, and socket drops on 0.2 and 0.3" {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    // Two pages of memory and a `cabi_realloc` that answers 1024, for read's list.
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00" ++
+        "\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f" ++
+        "\x03\x02\x01\x00" ++
+        "\x05\x03\x01\x00\x02" ++
+        "\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00" ++
+        "\x0a\x07\x01\x05\x00\x41\x80\x08\x0b");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    p3h.installP3Hooks(&ctx);
+    const mem = try ctx.memory();
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const sockOf = struct {
+        fn f(c: *WasiP2Ctx, handle: u32) !*p2sock.TcpSocket {
+            return ctxTcpSocket(c, try c.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, handle));
+        }
+    }.f;
+    const waitReadable = struct {
+        fn f(sock: *p2sock.TcpSocket, i: std.Io) !void {
+            var attempts: u32 = 0;
+            while (!(try sock.ready(p2sock.POLL_IN)) and attempts < 500) : (attempts += 1)
+                try i.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+        }
+    }.f;
+
+    // Under the grant: a listener on 127.0.0.1, a client connected to it, and
+    // a bound 0.3 UDP socket (0.2 UDP is a stub; the drop is shared).
+    const net = try p2InstanceNetwork(&caller);
+    try p2CreateTcpSocket(&caller, 0, 0);
+    const listener = try mem.read(u32, 4);
+    try p2TcpStartBind(&caller, listener, net, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16);
+    try p2TcpFinishBind(&caller, listener, 16);
+    try p2TcpStartListen(&caller, listener, 16);
+    try p2TcpFinishListen(&caller, listener, 16);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+    const port = (try (try sockOf(&ctx, listener)).localAddress()).getPort();
+    try p2CreateTcpSocket(&caller, 0, 0);
+    const client = try mem.read(u32, 4);
+    try p2TcpStartConnect(&caller, client, net, 0, port, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16);
+    try p2TcpFinishConnect(&caller, client, 32);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 32));
+    const client_out = try mem.read(u32, 40);
+    const udp_idx: u32 = @intCast(ctx.udp_sockets.items.len);
+    try ctx.udp_sockets.append(ctx.alloc, p2sock.UdpSocket.create(try host.network(), .ipv4));
+    try ctx.udp_sockets.items[udp_idx].bind(try host.network(), .{ .ip4 = std.Io.net.Ip4Address.loopback(0) });
+    const udp = try ctx.resources.new(WasiP2Ctx.UDP_SOCKET3_RT, udp_idx);
+
+    host.allow_network = false;
+
+    // accept
+    try waitReadable(try sockOf(&ctx, listener), io);
+    try p2TcpAccept(&caller, listener, 48);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 48));
+    const accepted = try mem.read(u32, 52);
+    const accepted_in = try mem.read(u32, 56);
+    // output-stream.write (client) and input-stream.read (accepted)
+    @memcpy(try mem.sliceAt(256, 4), "ping");
+    try p2OutStreamWrite(&caller, client_out, 256, 4, 64);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
+    try waitReadable(try sockOf(&ctx, accepted), io);
+    try p2InStreamRead(&caller, accepted_in, 16, 80);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 80));
+    try testing.expectEqualStrings("ping", try mem.sliceAt(try mem.read(u32, 84), try mem.read(u32, 88)));
+    // tcp.shutdown(send): the accepted side reads the close
+    try p2TcpShutdown(&caller, client, 1, 96);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 96));
+    try waitReadable(try sockOf(&ctx, accepted), io);
+    try p2InStreamRead(&caller, accepted_in, 16, 80);
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, &.{ try mem.read(u8, 80), try mem.read(u8, 84) }); // err(closed)
+    // [resource-drop]tcp-socket and [resource-drop]udp-socket close the OS sockets
+    const client_rep = try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, client);
+    try p2ResourceDrop(&caller, client);
+    try testing.expectEqual(p2sock.TcpState.closed, ctx.tcp_sockets.items[client_rep].state);
+    try p2ResourceDrop(&caller, udp);
+    try testing.expect(ctx.udp_sockets.items[udp_idx].socket == null);
 }
 
 test "with the network grant and no Host.io, 0.2 start-connect and start-bind fail to the embedder, not the guest" {
