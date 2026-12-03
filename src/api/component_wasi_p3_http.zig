@@ -729,7 +729,7 @@ pub fn http3ClientSend(caller: *Caller, request: u32, retptr: u32) WasiP2Error!u
         .subtask_state = .started,
     });
     const pcs = ctx.alloc.create(PendingClientSend) catch return WasiP2Error.OutOfMemory;
-    pcs.* = .{ .req_rep = rep, .retptr = retptr, .subtask = h, .granted = if (ctxNetwork(ctx)) |nio| nio else |_| null };
+    pcs.* = .{ .req_rep = rep, .retptr = retptr, .subtask = h, .granted = if (ctxNetwork(ctx)) |_| true else |_| false };
     ctx.pending_client_sends.append(ctx.alloc, pcs) catch {
         ctx.alloc.destroy(pcs);
         return WasiP2Error.OutOfMemory;
@@ -831,9 +831,11 @@ fn http3PerformSend(self: *WasiP2Ctx, pcs: *PendingClientSend) WasiP2Error!void 
         }
     };
     // Denied or refused here rather than at `client.send`, so the parked body
-    // stream drains and releases as on any failed exchange.
+    // stream drains and releases as on any failed exchange. The grant is
+    // checked again: one revoked since `client.send` refuses the send too.
     // `HTTP-request-denied` = 15, `HTTP-protocol-error` = 35.
-    const nio = pcs.granted orelse return fail.code(self, mem, pcs, req, 15);
+    if (!pcs.granted) return fail.code(self, mem, pcs, req, 15);
+    const nio = ctxNetwork(self) catch return fail.code(self, mem, pcs, req, 15);
     if (!ctx_mod.httpSendable(req)) return fail.code(self, mem, pcs, req, 35);
     const trailers: ?*const p3http.HttpFields = switch (pcs.trailers) {
         .none => null,
@@ -1543,7 +1545,7 @@ test "a 0.3 response std would decode reaches the guest undecoded, one std canno
     }
 }
 
-test "a 0.3 send parked with the grant is sent when the grant is revoked before its exchange" {
+test "a 0.3 send parked with the grant is refused when the grant is revoked before its exchange, and nothing is sent" {
     const testing = std.testing;
     const rig = try Http3Rig.create();
     defer rig.destroy();
@@ -1556,8 +1558,10 @@ test "a 0.3 send parked with the grant is sent when the grant is revoked before 
     rig.host.allow_network = false;
     _ = try pollPendingClientSends(ctx);
     ep.stop();
-    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 128));
-    try testing.expect(std.mem.startsWith(u8, ep.request(), "GET / HTTP/1.1\r\n"));
+    // err(HTTP-request-denied), as for a send made without the grant.
+    try testing.expectEqual(@as(u8, 1), try mem.read(u8, 128));
+    try testing.expectEqual(@as(u8, 15), try mem.read(u8, 136));
+    try testing.expectEqualStrings("", ep.request());
 }
 
 test "with the grant and no Host.io, a 0.3 client.send parks and its exchange fails to the embedder" {

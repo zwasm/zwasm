@@ -14,7 +14,6 @@ const Linker = linker_mod.Linker;
 const defineMapped = linker_mod.defineFuncCtxMapped;
 
 const ctx_mod = @import("component_wasi_ctx.zig");
-const NetworkIo = @import("../wasi/host.zig").NetworkIo;
 const WasiP2Ctx = ctx_mod.WasiP2Ctx;
 const WasiP2Error = ctx_mod.WasiP2Error;
 const Memory = ctx_mod.Memory;
@@ -48,9 +47,7 @@ pub const State = struct {
         stream_live: bool = false,
         finished: bool = false,
     };
-    /// `nio` is the grant `handle` minted; `get` sends with it and does not
-    /// mint again.
-    pub const FutureResponse = struct { req_rep: u32, nio: NetworkIo, taken: bool = false };
+    pub const FutureResponse = struct { req_rep: u32, taken: bool = false };
     /// Minted with its incoming-response (`resp_rep`); `consumed` once
     /// `consume` handed it out.
     pub const IncomingBody = struct {
@@ -271,7 +268,8 @@ pub fn bodyOutWrite(ctx: *WasiP2Ctx, mem: Memory, body_rep: u32, bytes: []const 
 
 /// `handle(request, option<request-options>) -> result<future-incoming-response,
 /// error-code>`: consumes both, checks the request can be sent and the grant,
-/// and mints the future. Nothing is sent yet (see `http2FutureResponseGet`).
+/// and mints the future. Nothing is sent yet (see `http2FutureResponseGet`,
+/// which checks the grant again).
 fn http2Handle(caller: *Caller, request: u32, opts_disc: u32, opts: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
@@ -283,17 +281,17 @@ fn http2Handle(caller: *Caller, request: u32, opts_disc: u32, opts: u32, retptr:
         _ = try ctx.resources.drop(WasiP2Ctx.HTTP_REQOPTS_RT, opts);
     }
     // The result's payload sits at +8 (error-code has u64 cases).
-    const nio = blk: {
-        const ordinal: u8 = if (req.authority == null or !ctx_mod.httpSendable(req))
-            EC_HTTP_REQUEST_URI_INVALID
-        else if (req.method == .other)
-            EC_HTTP_REQUEST_METHOD_INVALID
-        else if (ctx_mod.ctxNetwork(ctx)) |nio| break :blk nio else |_| EC_HTTP_REQUEST_DENIED;
+    const failed: ?u8 = if (req.authority == null or !ctx_mod.httpSendable(req))
+        EC_HTTP_REQUEST_URI_INVALID
+    else if (req.method == .other)
+        EC_HTTP_REQUEST_METHOD_INVALID
+    else if (ctx_mod.ctxNetwork(ctx)) |_| null else |_| EC_HTTP_REQUEST_DENIED;
+    if (failed) |ordinal| {
         try mem.write(retptr, @as(u8, 1));
         return writeErrorCode(ctx, mem, retptr + 8, ordinal, null);
-    };
+    }
     const st = &ctx.http2;
-    const idx = ctx_mod.addSlot(State.FutureResponse, ctx.alloc, &st.futures, &st.free.futures, .{ .req_rep = req_rep, .nio = nio }) catch return WasiP2Error.OutOfMemory;
+    const idx = ctx_mod.addSlot(State.FutureResponse, ctx.alloc, &st.futures, &st.free.futures, .{ .req_rep = req_rep }) catch return WasiP2Error.OutOfMemory;
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 8, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, idx));
 }
@@ -314,7 +312,8 @@ fn http2FutureSubscribe(caller: *Caller, self: u32) WasiP2Error!u32 {
 /// the whole response body is read: `handle` only checks and `subscribe` is
 /// always ready, so the first `get` is the only point where the request body
 /// is known to be complete. A body taken but not finished by then fails the
-/// request. Later `get`s answer `some(err)`.
+/// request, and so does a grant revoked since `handle`, with `handle`'s own
+/// HTTP-request-denied. Later `get`s answer `some(err)`.
 fn http2FutureResponseGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
@@ -325,11 +324,14 @@ fn http2FutureResponseGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!v
     fut.taken = true;
     try mem.write(retptr + 8, @as(u8, 0));
     const req_rep = fut.req_rep;
-    const nio = fut.nio;
     const req = try ctxHttpRequest(ctx, req_rep);
     var body: []u8 = &.{};
     // The request is spent whatever the outcome: its bytes go with it.
     defer releaseRequest(ctx, req_rep);
+    const nio = ctx_mod.ctxNetwork(ctx) catch {
+        try mem.write(retptr + 16, @as(u8, 1));
+        return writeErrorCode(ctx, mem, retptr + 24, EC_HTTP_REQUEST_DENIED, null);
+    };
     if (findOutBody(ctx, req_rep)) |b| {
         if (!b.finished) {
             try mem.write(retptr + 16, @as(u8, 1));
@@ -676,7 +678,7 @@ test "wasi:http@0.2: a response's trailer section is freed, since future-trailer
     const ep = try RawEndpoint.start(host.io.?, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npayload\r\n0\r\nx-checksum: abc123\r\n\r\n");
     defer ep.destroy();
     const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
-    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep, .nio = try host.network() });
+    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
     try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, 0), 0);
     ep.stop();
     const mem = try ctx.memory();
@@ -727,7 +729,7 @@ test "wasi:http@0.2: a 3xx reaches the guest as the response, and the host sends
         const ep = try RawEndpoint.start(io, response);
         defer ep.destroy();
         const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
-        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep, .nio = try host.network() });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
         try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
         ep.stop();
 
@@ -783,7 +785,7 @@ test "wasi:http@0.2: the request on the wire carries host and the guest's header
         var fields: p3http.HttpFields = .{};
         for (c.headers) |h| try fields.appendPair(ctx.alloc, h[0], h[1]);
         const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(fields), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
-        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep, .nio = try host.network() });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
         try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
         ep.stop();
 
@@ -830,7 +832,7 @@ test "wasi:http@0.2: a response std would decode reaches the guest undecoded, on
         const ep = try RawEndpoint.startHolding(io, response);
         defer ep.destroy();
         const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
-        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep, .nio = try host.network() });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
         // The payload's option disc, so a get that leaves it reads as some.
         try mem.write(32, @as(u8, 0xff));
         try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
@@ -887,7 +889,7 @@ test "wasi:http@0.2: a request with no scheme is refused at handle, and is not s
     try testing.expectEqualSlices(u8, &.{ 1, EC_HTTP_REQUEST_URI_INVALID }, &.{ try mem.read(u8, 0), try mem.read(u8, 8) });
 
     const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .authority = try ctx.alloc.print(authority, .{ep.port}) });
-    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep, .nio = try host.network() });
+    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
     try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, 0), 64);
     ep.stop();
     // some(ok(err(internal-error))), and nothing reached the endpoint.
@@ -895,7 +897,7 @@ test "wasi:http@0.2: a request with no scheme is refused at handle, and is not s
     try testing.expectEqualStrings("", ep.request());
 }
 
-test "wasi:http@0.2: a handle made with the grant is sent at get after the grant is revoked" {
+test "wasi:http@0.2: a handle made with the grant is refused at get once the grant is revoked, and nothing is sent" {
     const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -926,9 +928,10 @@ test "wasi:http@0.2: a handle made with the grant is sent at get after the grant
     host.allow_network = false;
     try http2FutureResponseGet(&caller, future, 64);
     ep.stop();
-    // some(ok(ok(response))), and the request reached the endpoint.
-    try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80) });
-    try testing.expect(std.mem.startsWith(u8, ep.request(), "GET / HTTP/1.1\r\n"));
+    // some(ok(err(HTTP-request-denied))), handle's own refusal, and nothing
+    // reached the endpoint.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 1, EC_HTTP_REQUEST_DENIED }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80), try mem.read(u8, 88) });
+    try testing.expectEqualStrings("", ep.request());
 }
 
 test "wasi:http@0.2: with the grant and no Host.io, handle succeeds and get fails to the embedder" {

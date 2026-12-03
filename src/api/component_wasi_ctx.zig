@@ -81,9 +81,10 @@ pub const PendingClientSend = struct {
     req_rep: u32,
     retptr: u32,
     subtask: u32,
-    /// The grant minted at `client.send`, null when it was refused; the
-    /// exchange runs later with this value and does not mint again.
-    granted: ?wasi_host.NetworkIo,
+    /// The network grant when `client.send` was called. The exchange runs
+    /// later and checks the grant again; this keeps a send made without the
+    /// grant refused when the grant arrives before the exchange.
+    granted: bool,
     body: std.ArrayList(u8) = .empty,
     body_shared: ?u32 = null,
     /// What the guest wrote to the request's trailers future, once taken:
@@ -829,9 +830,7 @@ pub fn sweepHttpTables(ctx: *WasiP2Ctx) Allocator.Error!void {
         try st.free.out_bodies.append(a, @intCast(i));
     };
     for (st.futures.items, 0..) |*f, i| if (!futures.isSet(i)) {
-        // The old `nio` stays until `addSlot` overwrites the slot; `get`
-        // fails on the `no_rep` request before it sends with it.
-        f.* = .{ .req_rep = no_rep, .nio = f.nio };
+        f.* = .{ .req_rep = no_rep };
         try st.free.futures.append(a, @intCast(i));
     };
     for (st.in_bodies.items, 0..) |*b, i| if (!in_bodies.isSet(i)) {
