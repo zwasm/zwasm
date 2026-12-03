@@ -115,7 +115,7 @@ default settings, we treat as a vulnerability unless
 | The C API, and `zwasm_instance_disable_fuel` / `zwasm_instance_clear_memory_pages_limit` | 5 | An instance starts unmetered until a `zwasm_instance_*` setter arms a limit; these two remove one. |
 | `--max-memory` / `zwasm_instance_set_memory_pages_limit` | 5 | Caps `memory.grow`, not the memory a module declares at instantiation (#489). |
 | `--dir`, `--env`, `zwasm_wasi_config_preopen_dir`, `zwasm_wasi_config_set_envs`, `zwasm_wasi_config_inherit_env` | 4 | Each is a grant: the guest reaches what it names. |
-| `--allow-network`, `Host.allow_network` (Zig API) | 4 | A grant: a component reaches any address the host can route, and listens on any port the host can bind. |
+| `--allow-network`, `Host.allow_network` (Zig API) | 4 | A grant: a component reaches any address the host can route, and listens on any port the host can bind. The grant is checked at each call; an HTTP request is checked again when it is sent. Without it, socket creation, bind, connect, listen, UDP send, name lookup and an HTTP request are refused; what was opened while it held keeps working: TCP send and receive, accept, UDP receive, shutdown and drop. |
 | `--engine` / `zwasm_instance_new_ex` | 3 | The interpreter and the JIT have different known isolation gaps (#536, #578). |
 | `--cache` | — | The cache directory holds native code (boundary 5). |
 | `zwasm serve --addr` off loopback | — | Any host that can reach the address drives the component (boundary 6). |

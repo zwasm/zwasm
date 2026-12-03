@@ -1912,3 +1912,103 @@ test "with the network grant and no Host.io, 0.3 tcp.connect, tcp.bind and resol
     try testing.expectError(error.NoHostIo, sock3ResolveAddresses(&caller, 640, 9, 64));
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
 }
+
+test "after the network grant is revoked, what was opened while it held keeps working on 0.3" {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    // Two pages of memory and a `cabi_realloc` that answers 1024, for UDP receive's buffer.
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00" ++
+        "\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f" ++
+        "\x03\x02\x01\x00" ++
+        "\x05\x03\x01\x00\x02" ++
+        "\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00" ++
+        "\x0a\x07\x01\x05\x00\x41\x80\x08\x0b");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    installP3Hooks(&ctx);
+    const mem = try ctx.memory();
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    var abc: ctx_mod.AsyncBuiltinCtx = .{ .ctx = &ctx, .type_index = 0 };
+    var copy_caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &abc };
+    const completed = struct {
+        fn n(rc: u32, want: u28) !void {
+            try testing.expectEqual((async_mod.ReturnCode{ .completed = want }).encode(), rc);
+        }
+    }.n;
+
+    // Under the grant: a listener on 127.0.0.1:0, a client connected to it,
+    // and two bound UDP sockets.
+    try sock3TcpCreate(&caller, 0, 0);
+    const listener = try mem.read(u32, 4);
+    try sock3TcpBind(&caller, listener, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+    const port = (try (try sock3TcpSelf(&ctx, listener)).localAddress()).getPort();
+    try sock3TcpListen(&caller, listener, 32);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 32));
+    const accepts = try mem.read(u32, 36);
+    try sock3TcpCreate(&caller, 0, 0);
+    const client = try mem.read(u32, 4);
+    try mem.write(@as(u32, 512), client);
+    try mem.write(@as(u32, 520), port);
+    for ([_]u8{ 127, 0, 0, 1 }, 0..) |b, i| try mem.write(@as(u32, @intCast(522 + i)), b);
+    _ = try sock3TcpConnect(&caller, 512, 48);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 48));
+    try sock3UdpCreate(&caller, 0, 0);
+    const udp_rx = try mem.read(u32, 4);
+    try sock3UdpBind(&caller, udp_rx, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
+    const udp_port = (try (try sock3UdpSelf(&ctx, udp_rx)).localAddress()).getPort();
+    try sock3UdpCreate(&caller, 0, 0);
+    const udp_tx = try mem.read(u32, 4);
+    try (try sock3UdpSelf(&ctx, udp_tx)).sendTo(try host.network(), .{ .ip4 = std.Io.net.Ip4Address.loopback(udp_port) }, "dgram");
+
+    host.allow_network = false;
+
+    // accept
+    var attempts: u32 = 0;
+    while (!(try (try sock3TcpSelf(&ctx, listener)).ready(p2sock.POLL_IN)) and attempts < 500) : (attempts += 1)
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    try completed(try ctx_mod.p2StreamFutureCopy(&copy_caller, accepts, 600, 1), 1);
+    const accepted = try mem.read(u32, 600);
+    // TCP send (client) and receive (accepted)
+    const tx = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
+    _ = try sock3TcpSend(&caller, client, tx.readable);
+    try sock3TcpReceive(&caller, accepted, 80);
+    const rx = try mem.read(u32, 80);
+    @memcpy(try mem.sliceAt(256, 4), "ping");
+    try completed(try ctx_mod.p2StreamFutureCopy(&copy_caller, tx.writable, 256, 4), 4);
+    attempts = 0;
+    while (!(try (try sock3TcpSelf(&ctx, accepted)).ready(p2sock.POLL_IN)) and attempts < 500) : (attempts += 1)
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    try completed(try ctx_mod.p2StreamFutureCopy(&copy_caller, rx, 300, 16), 4);
+    try testing.expectEqualStrings("ping", try mem.sliceAt(300, 4));
+    // shutdown: dropping the send stream shuts the client's write half, and
+    // the accepted side reads the FIN
+    try ctx_mod.p2StreamFutureDrop(&copy_caller, tx.writable);
+    attempts = 0;
+    while (!(try (try sock3TcpSelf(&ctx, accepted)).ready(p2sock.POLL_IN)) and attempts < 500) : (attempts += 1)
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    try testing.expectEqual((async_mod.ReturnCode{ .dropped = 0 }).encode(), try ctx_mod.p2StreamFutureCopy(&copy_caller, rx, 300, 16));
+    // UDP receive
+    attempts = 0;
+    while (!(try (try sock3UdpSelf(&ctx, udp_rx)).readyIn()) and attempts < 500) : (attempts += 1)
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    try testing.expectEqual(SUBTASK_RETURNED, try sock3UdpReceive(&caller, udp_rx, 96));
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 96));
+    try testing.expectEqualStrings("dgram", try mem.sliceAt(try mem.read(u32, 100), try mem.read(u32, 104)));
+}
