@@ -108,7 +108,10 @@ const P3CallbackCtx = struct {
             };
             return true;
         }
-        const nearest = (try self.wp2.fireDueTimers()) orelse return false;
+        // A timer that came due since the pass's poll is progress now.
+        const timers = try self.wp2.fireDueTimers();
+        if (timers.fired) return true;
+        const nearest = timers.nearest orelse return false;
         const now = try self.wp2.monotonicNowNs();
         if (nearest > now) {
             const io = self.wp2.host.io orelse return error.NoHostIo;
@@ -606,6 +609,37 @@ test "D-335 unit D-ζ2: stream.read with no writer returns BLOCKED (single-task)
     var built = try wasi_p2.buildWasiP2Component(&eng, testing.allocator, bytes, &host, .{});
     defer built.deinit();
     try driveAsyncMain(&built);
+}
+
+test "waitForTimer retries at once when a timer comes due between the pass and its own clock read" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    var wp2 = try wasi_p2.WasiP2Ctx.init(testing.allocator, &host);
+    defer wp2.deinit();
+    // Deadline 0 is due at any clock read, so `due` fires inside waitForTimer.
+    const due = try wp2.streams.add(.{ .kind = .subtask, .side = .readable, .elem_type = null, .subtask_state = .started, .deadline_ns = 0 });
+    const far_ns = (try wp2.monotonicNowNs()) + 60 * std.time.ns_per_s;
+    const far = try wp2.streams.add(.{ .kind = .subtask, .side = .readable, .elem_type = null, .subtask_state = .started, .deadline_ns = far_ns });
+    const set = try wp2.sets.add(async_mod.WaitableSet.init(testing.allocator));
+    try (try wp2.sets.get(set)).join(due);
+    var ctx: P3CallbackCtx = .{ .inst = undefined, .callback_name = "", .wp2 = &wp2 };
+
+    // With `far` still armed: no sleep until its deadline.
+    try testing.expect(try ctx.waitForTimer());
+    try testing.expectEqual(@as(?u64, far_ns), (try wp2.streams.get(far)).deadline_ns);
+    const ev = (try ctx.pollSet(set)).?;
+    try testing.expectEqual(async_mod.EventCode.subtask, ev.code);
+    try testing.expectEqual(due, ev.index);
+
+    // The last armed timer coming due is a retry too.
+    (try wp2.streams.get(far)).deadline_ns = 0;
+    try testing.expect(try ctx.waitForTimer());
+    try testing.expectEqual(async_mod.SubtaskState.returned, (try wp2.streams.get(far)).subtask_state);
+    // No timer armed: nothing to wait for.
+    try testing.expect(!try ctx.waitForTimer());
 }
 
 test "ADR-0195 char: a single task that WAITs on a peerless stream read traps AsyncDeadlock" {
