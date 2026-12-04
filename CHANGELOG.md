@@ -10,6 +10,70 @@ SemVer compatibility guarantees start at the first stable `v2.0.0` tag.
 
 ## [Unreleased]
 
+## [2.12.2] - 2026-12-04
+
+### Fixed
+
+- **A GC collection frees its temporary buffers when it returns.** Before, the
+  list of object starts each collection built could stay in the arena behind
+  the GC heap, so a GC guest held more host memory than its live heap needed:
+  657 MB against 319 MB at peak for 8 million live objects on the JIT (x86_64
+  Linux).
+
+### Security
+
+- **On arm64, importing another module's function with 518 or more `i32`
+  parameters is refused at instantiation.** Before, instantiating the importing
+  module aborted the process, whether or not it called the function. Measured
+  through the C API on aarch64 Linux; x86_64 instantiated the same modules.
+
+- **On the arm64 JIT, a function whose `i32` or `f32` parameter arrives on the
+  stack more than 16 KiB above the frame is declined to the interpreter.**
+  Before, the load of that parameter did not fit its encoding and the process
+  aborted when the module was instantiated, on `--engine jit` and on the
+  default engine. x86_64 was not affected.
+
+- **On the JIT, `array.new` and `array.fill` of an `f32` or `f64` element now
+  write the value they are given** (#783). Before, the JIT filled each element
+  from a general register, which an `f32` / `f64` value — held in a
+  floating-point register — never reaches, so the elements held other bits,
+  which on x86_64 included host addresses or bits of them. This was reachable
+  through `--engine jit`, the default engine, and the C API; the interpreter
+  was unaffected.
+  [GHSA-3vrq-86vg-4f72](https://github.com/zwasm/zwasm/security/advisories/GHSA-3vrq-86vg-4f72).
+
+- **A GC allocation that reaches the heap's 4 GiB cap no longer aborts the
+  process** (#787). The allocation that crossed the cap overflowed the heap's
+  size arithmetic. It now fails like any other allocation the heap refuses: a
+  trap while the guest runs, a failed instantiation in an initializer.
+
+- **On the interpreter, a garbage collection marks a value only when it is the
+  start of a GC object.** Before, an even integer in a local, an operand or a
+  global that fell inside the GC heap was marked as a reference, which changed a
+  field or a reference inside an object or aborted the process; a GC program
+  with over 1 MiB of heap could get a wrong value.
+  [GHSA-r97j-q8fv-gg5r](https://github.com/zwasm/zwasm/security/advisories/GHSA-r97j-q8fv-gg5r).
+
+- **A garbage collection marks a chain of GC objects of any length without
+  recursing on the native stack.** Before, the mark phase recursed once per
+  object, so a linked list of about 90,000 structs overflowed an 8 MiB stack at
+  the next collection and the process died on a fatal signal, on the
+  interpreter and on the JIT.
+
+- **On the JIT, a function that throws a tag with more than 16 parameters is
+  declined to the interpreter**, which traps `unreachable` on such a throw
+  rather than catching it (#781). Before, compiling the `throw` aborted the
+  process, on x86_64 and arm64, on `--engine jit`, the default engine and the
+  C API.
+
+- **On the x86_64 JIT, a call's arguments, the frame reserved for them and the
+  return buffer of a callee with three or more results follow one rule**.
+  Before, a call passing a `v128` with more arguments than fit in registers could
+  make it overlap a slot of the caller's frame (Linux) or another argument
+  (Windows): bits the guest chose became an address or a reference, or a wrong
+  value came back, on `--engine jit`, the default engine, the C API and a `.cwasm`.
+  [GHSA-592x-9xmj-r4cg](https://github.com/zwasm/zwasm/security/advisories/GHSA-592x-9xmj-r4cg).
+
 ## [2.12.1] - 2026-11-20
 
 ### Added
