@@ -517,10 +517,9 @@ pub const WasiP2Ctx = struct {
     }
 
     /// Resolve every due timer subtask against the clock now (ADR-0205 D2).
-    /// Returns the nearest still-future deadline (the scheduler's sleep bound).
     /// No armed timer → no clock read (hosts without `io` never need one).
-    pub fn fireDueTimers(self: *WasiP2Ctx) WasiP2Error!?u64 {
-        if (!self.streams.hasArmedTimer()) return null;
+    pub fn fireDueTimers(self: *WasiP2Ctx) WasiP2Error!async_mod.StreamFutureTable.FiredTimers {
+        if (!self.streams.hasArmedTimer()) return .{};
         return self.streams.fireDueTimers(try self.monotonicNowNs());
     }
 

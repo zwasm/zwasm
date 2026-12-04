@@ -363,12 +363,19 @@ pub const StreamFutureTable = struct {
         return false;
     }
 
+    pub const FiredTimers = struct {
+        /// At least one timer fired in this call (its event is now pending).
+        fired: bool = false,
+        /// The nearest still-future deadline, or null when no armed timer
+        /// remains — the scheduler's sleep bound.
+        nearest: ?u64 = null,
+    };
+
     /// Resolve every timer subtask whose deadline has passed at `now_ns`: mark
     /// it RETURNED and set its pending SUBTASK event (deliverable via its
-    /// waitable set). Returns the nearest still-future deadline, or null when
-    /// no armed timer remains — the scheduler's sleep bound.
-    pub fn fireDueTimers(self: *StreamFutureTable, now_ns: u64) ?u64 {
-        var nearest: ?u64 = null;
+    /// waitable set).
+    pub fn fireDueTimers(self: *StreamFutureTable, now_ns: u64) FiredTimers {
+        var res: FiredTimers = .{};
         for (self.slots.items, 0..) |*slot, i| {
             const end = &(slot.* orelse continue);
             if (end.kind != .subtask) continue;
@@ -377,11 +384,12 @@ pub const StreamFutureTable = struct {
                 end.deadline_ns = null;
                 end.subtask_state = .returned;
                 end.setPendingEvent(.{ .code = .subtask, .index = @intCast(i), .payload = @backingInt(SubtaskState.returned) });
-            } else if (nearest == null or dl < nearest.?) {
-                nearest = dl;
+                res.fired = true;
+            } else if (res.nearest == null or dl < res.nearest.?) {
+                res.nearest = dl;
             }
         }
-        return nearest;
+        return res;
     }
 };
 
@@ -1510,7 +1518,8 @@ test "ADR-0205 D2: timer subtask fires at its deadline + reports the nearest fut
     try testing.expect(table.hasArmedTimer());
 
     // now=500: `early` fires (RETURNED + pending SUBTASK event), `late` is the bound.
-    try testing.expectEqual(@as(?u64, 900), table.fireDueTimers(500));
+    try testing.expectEqual(StreamFutureTable.FiredTimers{ .fired = true, .nearest = 900 }, table.fireDueTimers(500));
+    try testing.expectEqual(StreamFutureTable.FiredTimers{ .fired = false, .nearest = 900 }, table.fireDueTimers(500));
     const e = try table.get(early);
     try testing.expectEqual(SubtaskState.returned, e.subtask_state);
     try testing.expectEqual(@as(?u64, null), e.deadline_ns);
@@ -1525,7 +1534,7 @@ test "ADR-0205 D2: timer subtask fires at its deadline + reports the nearest fut
     try testing.expectEqual(EventCode.subtask, ((try ws.poll(&table)).?).code);
 
     // now=900: the late timer fires too; nothing remains armed.
-    try testing.expectEqual(@as(?u64, null), table.fireDueTimers(900));
+    try testing.expectEqual(StreamFutureTable.FiredTimers{ .fired = true, .nearest = null }, table.fireDueTimers(900));
     try testing.expectEqual(SubtaskState.returned, (try table.get(late)).subtask_state);
     try testing.expect(!table.hasArmedTimer());
 }
