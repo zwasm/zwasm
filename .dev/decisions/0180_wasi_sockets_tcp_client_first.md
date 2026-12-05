@@ -124,3 +124,4 @@ ordinals) — a sibling of the D-307 filesystem errno map.
   in every `-Dwasi` build: a sync export reaches the 0.3 host in the default
   build. `instance-network` stays ungated, since its WIT result has no error
   arm. The grant is one bool; per-address policy is not decided.
+- **2026-12-05 (address check)**: per-address policy is decided in ADR-0238.
