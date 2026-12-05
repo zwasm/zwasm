@@ -961,3 +961,115 @@ test "wasi:http@0.2: with the grant and no Host.io, handle succeeds and get fail
     // The inner result was never written.
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 80));
 }
+
+test "wasi:http@0.2: the authority is looked up as its decoded, validated name: %00 and an IPv6 literal are refused, %2e reaches the address it spells (#712)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    // `null` wire: refused with internal-error, and nothing connects.
+    const Case = struct { authority: []const u8, wire: ?[]const u8 };
+    const cases = [_]Case{
+        // Decoded, "localhost\x00.example": a resolver given it reads "localhost".
+        .{ .authority = "localhost%00.example:{d}", .wire = null },
+        .{ .authority = "127%2e0%2e0%2e1:{d}", .wire = "GET / HTTP/1.1\r\nhost: 127%2e0%2e0%2e1:{d}\r\n\r\n" },
+        .{ .authority = "[::1]:{d}", .wire = null },
+    };
+    inline for (cases) |c| {
+        // A connect that reached either loopback is answered and counted.
+        const ep, const ep6 = try RawEndpoint.startPair(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        defer ep.destroy();
+        defer ep6.destroy();
+        var auth_buf: [64]u8 = undefined;
+        const authority = try ctx.alloc.dupe(u8, try std.mem.print(&auth_buf, c.authority, .{ep.port}));
+        const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = authority });
+        try http2Handle(&caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 0, 0, 0);
+        try http2FutureResponseGet(&caller, try mem.read(u32, 8), 64);
+        ep.stop();
+        ep6.stop();
+        try ep6.expectConnections("[::1]", 0);
+        const wire = c.wire orelse {
+            try testing.expectEqualSlices(u8, &.{ 1, 0, 1, EC_INTERNAL_ERROR }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80), try mem.read(u8, 88) });
+            try ep.expectConnections("127.0.0.1", 0);
+            continue;
+        };
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80) });
+        var want_buf: [128]u8 = undefined;
+        try testing.expectEqualStrings(try std.mem.print(&want_buf, wire, .{ep.port}), ep.request());
+    }
+}
+
+test "wasi:http@0.2: a send connects to one of the authority's addresses, not to each of them (#712)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    // Both loopbacks answer, a fresh pair per send (an endpoint answers only
+    // its first connection). Where `localhost` resolves to one family only,
+    // one connection per send is all there can be, and this pins nothing. A
+    // race over the addresses reaches the other one only some of the time,
+    // so the send is repeated.
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const sends = 20;
+    var eps: [sends][2]*RawEndpoint = undefined;
+    var started: usize = 0;
+    defer for (eps[0..started]) |pair| for (pair) |e| e.destroy();
+    for (&eps) |*pair| {
+        pair.* = RawEndpoint.startPair(io, ok) catch |e| {
+            std.debug.print("send {d}: startPair: {t}\n", .{ started, e });
+            return e;
+        };
+        started += 1;
+        const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("localhost:{d}", .{pair[0].port}) });
+        try http2Handle(&caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 0, 0, 0);
+        try http2FutureResponseGet(&caller, try mem.read(u32, 8), 64);
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80) });
+    }
+    // A connect to the other address would be accepted within this wait.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    var connections: u32 = 0;
+    for (eps) |pair| for (pair) |e| {
+        e.stop();
+        connections += e.connections;
+    };
+    if (connections != sends) for (eps, 0..) |pair, i| {
+        if (pair[0].connections + pair[1].connections != 1) std.debug.print("send {d}: 127.0.0.1 saw {d}, [::1] saw {d}\n", .{ i, pair[0].connections, pair[1].connections });
+    };
+    try testing.expectEqual(@as(u32, sends), connections);
+}
