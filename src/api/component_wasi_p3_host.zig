@@ -2103,6 +2103,8 @@ test "0.3 tcp connect answers invalid-argument for each address form wasi:socket
                 const h = try sock3New(sock3TcpCreate, caller, mem, addr);
                 try sock3CallFlat(sock3TcpBind, caller, h, addr, 16);
                 try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+                try sock3TcpListen(caller, h, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
                 ports[i] = (try (try sock3TcpSelf(ctx, h)).localAddress()).getPort();
             }
             var all_refused = true;
