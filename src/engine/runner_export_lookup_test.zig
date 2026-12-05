@@ -1,12 +1,8 @@
 //! By-name JIT invoke resolves the export from `CompiledWasm.exports`, built
 //! once at compile, never by re-parsing the module per call.
 //!
-//! Re-parsing made every `Instance.invoke` on the JIT cost time proportional
-//! to the module (two section walks + an export-section decode per call), so a
-//! trivial export on a 47 KB module paid ~5 us a call against ~0.5 us on the
-//! interpreter (cljw card CLJW-WASM-JIT-PERCALL-SCALES). The re-parse
-//! allocated; the table lookup does not, so a by-name invoke and signature
-//! lookup that succeed under a failing allocator pin the fix.
+//! The re-parse allocated; the table lookup does not, so a by-name invoke and
+//! signature lookup that succeed under a failing allocator pin the fix.
 
 const std = @import("std");
 const testing = std.testing;

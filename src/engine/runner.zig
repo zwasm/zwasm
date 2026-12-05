@@ -1325,13 +1325,9 @@ pub const JitInstance = struct {
 
     /// Func-space index of the exported function `name`. Served from
     /// `compiled.exports`, the name -> func idx table built once at compile
-    /// (or restored by the AOT loader), so a by-name invoke costs a scan of
-    /// the module's func exports and nothing proportional to the module.
-    /// Before this, every by-name JIT invoke ran `findExportFunc`, which
-    /// re-parses the whole section list and re-decodes the export section
-    /// (arena + name copies) per call, twice per facade `Instance.invoke`:
-    /// ~5 us per call on a 47 KB module against ~0.5 us on the interpreter.
-    /// A miss falls back to `findExportFunc` so the error kinds are unchanged
+    /// (or restored by the AOT loader), so a by-name invoke scans the module's
+    /// func exports and does nothing proportional to the module. A miss falls
+    /// back to `findExportFunc` so the error kinds are unchanged
     /// (`ExportIsNotFunction` for a non-func export, `ExportNotFound` else,
     /// and a func export the table omits still resolves).
     pub fn exportFuncIdx(self: *JitInstance, allocator: Allocator, name: []const u8) Error!u32 {
