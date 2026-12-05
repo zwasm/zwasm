@@ -154,6 +154,10 @@ pub fn compileOne(
     /// call_indirect emitters pick 32- vs 64-bit index widths per table.
     /// `&.{}` for modules without tables (emitters default to `.i32`).
     table_idx_types: []const zir.IdxType,
+    /// Byte offset modulo 16 of this function's start inside the linked
+    /// `JitBlock`, so per-function SIMD constant-pool padding aligns
+    /// against the linked block base rather than offset 0.
+    func_offset_mod_16: u4,
 ) Error!FuncResult {
     var func = ZirFunc.init(func_idx, sig, locals);
     errdefer func.deinit(allocator);
@@ -296,6 +300,7 @@ pub fn compileOne(
     // the Allocation before the emit pass reads it. `alloc` is
     // a local `var`; the mutation is scoped to this function.
     alloc.result_abi = result_abi;
+    alloc.func_offset_mod_16 = func_offset_mod_16;
     trace.passEnter(func_idx, .emit);
     const out = try emit.compile(allocator, &func, alloc, func_sigs, module_types, num_imports, globals_offsets, globals_valtypes, memory0_idx_type, tag_typeidxs, uses_type_subtyping, bounds_elided);
     errdefer emit.deinit(allocator, out);
@@ -337,7 +342,7 @@ test "compileOne: pass_diagnostics records all 6 passes when trace enabled" {
     // Pure instruction bytes: `i32.const 7` (0x41 0x07) + `end` (0x0B).
     const body = [_]u8{ 0x41, 0x07, 0x0B };
     const sig: FuncType = .{ .params = &.{}, .results = &.{.i32} };
-    var r = try compileOne(testing.allocator, 42, sig, &body, &.{}, &.{}, &.{sig}, 0, &.{}, &.{}, &.{}, .register_write, .i32, &.{}, &.{}, &.{}, &.{}, false, false, &.{});
+    var r = try compileOne(testing.allocator, 42, sig, &body, &.{}, &.{}, &.{sig}, 0, &.{}, &.{}, &.{}, .register_write, .i32, &.{}, &.{}, &.{}, &.{}, false, false, &.{}, 0);
     defer deinitFuncResult(testing.allocator, &r);
 
     // Per-function slot populated with 6 records, in pipeline order.
@@ -375,7 +380,7 @@ test "compileOne: tiny straight-line module — (func (result i32) i32.const 7 e
     const body = [_]u8{ 0x41, 0x07, 0x0B };
     const sig: FuncType = .{ .params = &.{}, .results = &.{.i32} };
 
-    var r = try compileOne(testing.allocator, 0, sig, &body, &.{}, &.{}, &.{sig}, 0, &.{}, &.{}, &.{}, .register_write, .i32, &.{}, &.{}, &.{}, &.{}, false, false, &.{});
+    var r = try compileOne(testing.allocator, 0, sig, &body, &.{}, &.{}, &.{sig}, 0, &.{}, &.{}, &.{}, .register_write, .i32, &.{}, &.{}, &.{}, &.{}, false, false, &.{}, 0);
     defer deinitFuncResult(testing.allocator, &r);
 
     const bodies = [_]linker.FuncBody{

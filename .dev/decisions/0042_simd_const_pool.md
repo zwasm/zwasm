@@ -68,7 +68,11 @@ Adopt **hybrid const-pool with post-emit fixup**:
 
 3. **Per-function const-pool**: at function emit close, the per-arch
    emit pass appends the unique 16-byte constants to the JIT byte
-   buffer immediately after the function body (16-byte aligned).
+   buffer immediately after the function body, padded to 16-byte
+   alignment relative to the linked `JitBlock` base rather than the
+   function's local buffer start (the module driver tracks each
+   function's start offset modulo 16 across defined functions and
+   threads it via `Allocation`).
 
 4. **Fixup pass**: after function emit, walk the fixup list and
    patch each LDR-literal's `imm19` field to the final PC-relative

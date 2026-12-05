@@ -1789,7 +1789,7 @@ fn emitEndInter(ctx: *ctx_mod.EmitCtx) Error!void {
     }
 
     if (ctx.simd_const_fixups.items.len > 0) {
-        while (ctx.buf.items.len % 16 != 0) try ctx.buf.append(ctx.allocator, 0);
+        while ((@as(usize, ctx.alloc.func_offset_mod_16) + ctx.buf.items.len) % 16 != 0) try ctx.buf.append(ctx.allocator, 0);
         const pool_byte: u32 = @intCast(ctx.buf.items.len);
         if (ctx.func.simd_consts) |sc| {
             for (sc) |c| try ctx.buf.appendSlice(ctx.allocator, &c);

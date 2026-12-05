@@ -2066,3 +2066,45 @@ test "compile: try_table reaches per-op emit with ExceptionTable.Builder wired" 
         compile(testing.allocator, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false),
     );
 }
+
+test "compile: func_offset_mod_16 aligns SIMD constant pool relative to linked block" {
+    const simd_const = std.mem.toBytes([2]f64{ std.math.pi, std.math.e });
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{.v128} };
+    for ([_]u4{ 4, 12 }) |off_mod_16| {
+        var f = ZirFunc.init(0, sig, &.{});
+        defer f.deinit(testing.allocator);
+        f.simd_consts = try testing.allocator.dupe([16]u8, &.{simd_const});
+        try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+        try f.instrs.append(testing.allocator, .{ .op = .end });
+        f.liveness = .{ .ranges = &[_]zir.LiveRange{.{ .def_pc = 0, .last_use_pc = 1 }} };
+
+        const slots = [_]u16{0};
+        const shapes = [_]regalloc.ShapeTag{.v128};
+        const alloc: regalloc.Allocation = .{
+            .slots = &slots,
+            .n_slots = 1,
+            .shape_tags = &shapes,
+            .func_offset_mod_16 = off_mod_16,
+        };
+        const out = try compile(testing.allocator, &f, alloc, &.{sig}, &.{sig}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+        defer deinit(testing.allocator, out);
+
+        const pool_byte = std.mem.find(u8, out.bytes, &simd_const) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 0), (@as(usize, off_mod_16) + pool_byte) % 16);
+
+        // Verify the emitted MOVUPS xmm, [RIP + disp32] points at pool_byte.
+        var found_movups = false;
+        var p: usize = 0;
+        while (p + 7 <= pool_byte) : (p += 1) {
+            if (out.bytes[p] == 0x0F and out.bytes[p + 1] == 0x10 and (out.bytes[p + 2] & 0xC7) == 0x05) {
+                const disp32 = std.mem.readInt(i32, out.bytes[p + 3 ..][0..4], .little);
+                const target = @as(isize, @intCast(p + 7)) + @as(isize, disp32);
+                if (target == @as(isize, @intCast(pool_byte))) {
+                    found_movups = true;
+                    break;
+                }
+            }
+        }
+        try testing.expect(found_movups);
+    }
+}
