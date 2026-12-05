@@ -1589,3 +1589,47 @@ test "with the grant and no Host.io, a 0.3 client.send parks and its exchange fa
     try testing.expectError(error.NoHostIo, pollPendingClientSends(&ctx));
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 0));
 }
+
+test "a 0.3 send looks the authority up as its decoded, validated name: %00 and an IPv6 literal are refused, %2e reaches the address it spells (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    const io = rig.host.io.?;
+    const mem = try ctx.memory();
+
+    // `null` wire: refused with internal-error, and nothing connects.
+    const Case = struct { authority: []const u8, wire: ?[]const u8 };
+    const cases = [_]Case{
+        // Decoded, "localhost\x00.example": a resolver given it reads "localhost".
+        .{ .authority = "localhost%00.example:{d}", .wire = null },
+        .{ .authority = "127%2e0%2e0%2e1:{d}", .wire = "GET / HTTP/1.1\r\nhost: 127%2e0%2e0%2e1:{d}\r\n\r\n" },
+        .{ .authority = "[::1]:{d}", .wire = null },
+    };
+    inline for (cases) |c| {
+        // A connect that reached either loopback is answered and counted.
+        const ep, const ep6 = try RawEndpoint.startPair(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        defer ep.destroy();
+        defer ep6.destroy();
+        const r = try rig.newRequest(ep.port);
+        const req = &ctx.http_requests.items[r.rep];
+        req.method = .get;
+        ctx.alloc.free(req.authority.?);
+        req.authority = try ctx.alloc.print(c.authority, .{ep.port});
+        try rig.lowerTrailers(.none);
+        try mem.write(144, @as(u8, 0xff));
+        try rig.send(r, "", 128);
+        ep.stop();
+        ep6.stop();
+        try ep6.expectConnections("[::1]", 0);
+        const wire = c.wire orelse {
+            // err(internal-error).
+            try testing.expectEqualSlices(u8, &.{ 1, 38, 0 }, &.{ try mem.read(u8, 128), try mem.read(u8, 136), try mem.read(u8, 144) });
+            try ep.expectConnections("127.0.0.1", 0);
+            continue;
+        };
+        try testing.expectEqual(@as(u8, 0), try mem.read(u8, 128));
+        var want_buf: [128]u8 = undefined;
+        try testing.expectEqualStrings(try std.mem.print(&want_buf, wire, .{ep.port}), ep.request());
+    }
+}

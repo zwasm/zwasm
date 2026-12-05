@@ -886,6 +886,115 @@ fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
     return false;
 }
 
+/// How long `httpExchange` waits on each address but the last before it
+/// tries the next one (#712): Go's floor per address, and still more than
+/// one lost SYN at the usual 1 s retransmission timeout.
+const http_connect_limit: std.Io.Duration = .fromSeconds(2);
+
+/// Every address `name` resolves to, in the resolver's order. The lookup is
+/// started with `async` into a 32-slot queue drained here, as std's
+/// `HostName.connect` does it: the glibc path queues every result.
+fn lookupAddresses(io: std.Io, name: std.Io.net.HostName, port: u16, alloc: std.mem.Allocator, out: *std.ArrayList(std.Io.net.IpAddress)) (std.Io.net.HostName.LookupError || error{OutOfMemory})!void {
+    var results: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+    var lookup = io.async(std.Io.net.HostName.lookup, .{ name, io, &queue, .{ .port = port } });
+    var oom = false;
+    while (queue.getOne(io)) |r| switch (r) {
+        // Drained to the end even past a failed append, so the lookup
+        // finishes and is awaited.
+        .address => |a| if (!oom) out.append(alloc, a) catch {
+            oom = true;
+        },
+        .canonical_name => {},
+    } else |e| switch (e) {
+        error.Closed => {},
+        error.Canceled => |c| {
+            try lookup.cancel(io);
+            return c;
+        },
+    }
+    try lookup.await(io);
+    if (oom) return error.OutOfMemory;
+}
+
+/// Connects `client` to the first of `addrs`, tried in order, that answers,
+/// as a connection to `name`. Every attempt but the last is given up after
+/// `limit`. When none answers, the last attempt's error.
+pub fn connectInOrder(client: *std.http.Client, io: std.Io, addrs: []const std.Io.net.IpAddress, name: std.Io.net.HostName, port: u16, limit: std.Io.Duration) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
+    var last: std.http.Client.ConnectTcpError = error.UnknownHostName;
+    for (addrs, 0..) |addr, i| {
+        // The address as a literal, without port or brackets. It is the one
+        // `HostName` built without `validate`, which refuses an IPv6 literal.
+        // An IPv6 scope id is not carried: std parses no `%scope` literal, so
+        // such an address is tried without it.
+        var lit_buf: [64]u8 = undefined;
+        const lit = switch (addr) {
+            .ip4 => |a| std.mem.print(&lit_buf, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }),
+            .ip6 => |a| std.mem.print(&lit_buf, "{f}", .{std.Io.net.Ip6Address.Unresolved{ .bytes = a.bytes, .interface_name = null }}),
+        } catch unreachable; // 45 bytes at most
+        // `proxied_host` only keys the pool (the connection is not marked
+        // proxied); the `host` header is written from the request's URI.
+        const opts: std.http.Client.ConnectTcpOptions = .{ .host = .{ .bytes = lit }, .port = port, .protocol = .plain, .proxied_host = name, .proxied_port = port };
+        const attempt = if (i + 1 == addrs.len) client.connectTcpOptions(opts) else connectWithin(client, io, opts, limit);
+        return attempt catch |e| switch (e) {
+            error.Canceled => |c| return c,
+            else => {
+                last = e;
+                continue;
+            },
+        };
+    }
+    return last;
+}
+
+/// `connectTcpOptions`, given up after `limit`. std's own `timeout` is not
+/// passed on by `connectTcpOptions`, and its POSIX and Windows connects
+/// panic on one, so the attempt is raced against a sleep and the loser is
+/// canceled; a connection the attempt opened anyway is closed.
+fn connectWithin(client: *std.http.Client, io: std.Io, opts: std.http.Client.ConnectTcpOptions, limit: std.Io.Duration) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
+    const Race = union(enum) {
+        connected: std.http.Client.ConnectTcpError!*std.http.Client.Connection,
+        expired: std.Io.Cancelable!void,
+    };
+    var results: [2]Race = undefined;
+    var race: std.Io.Select(Race) = .init(io, &results);
+    // Both sides take a thread: `async` may run the sleep inline, which would
+    // hold even an attempt that answers at once to the whole limit. With no
+    // thread to spare, the attempt runs unlimited, as std's own
+    // `HostName.connect` runs its attempts one by one there.
+    race.concurrent(.connected, std.http.Client.connectTcpOptions, .{ client, opts }) catch |e| switch (e) {
+        error.ConcurrencyUnavailable => return client.connectTcpOptions(opts),
+    };
+    race.concurrent(.expired, std.Io.sleep, .{ io, limit, .awake }) catch |e| switch (e) {
+        error.ConcurrencyUnavailable => {
+            // Unlimited: the race ends when the attempt does.
+        },
+    };
+    const first = race.await() catch |e| {
+        dropRace(Race, &race, client);
+        return e;
+    };
+    dropRace(Race, &race, client);
+    return switch (first) {
+        .connected => |r| r,
+        .expired => error.Timeout,
+    };
+}
+
+/// Cancels what is left of a `connectWithin` race and closes any
+/// connection it produced.
+fn dropRace(comptime Race: type, race: *std.Io.Select(Race), client: *std.http.Client) void {
+    while (race.cancel()) |rest| switch (rest) {
+        .connected => |r| if (r) |conn| {
+            conn.closing = true;
+            client.connection_pool.release(conn, client.io);
+        } else |_| {
+            // A failed or canceled attempt holds no connection.
+        },
+        .expired => {},
+    };
+}
+
 /// The blocking HTTP exchange both `wasi:http` generations send through:
 /// `std.http.Client` over `http://` + the request's authority and path.
 /// The caller mints the network grant and checks `httpSendable`, and maps
@@ -938,13 +1047,30 @@ pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3htt
         .{ .name = "transfer-encoding", .value = "chunked" }
     else
         .{ .name = "content-length", .value = len_str }) catch return WasiP2Error.OutOfMemory;
+    // The decoded, validated host is the one name looked up; `client.request`
+    // would refuse any other.
+    var name_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const name = std.Io.net.HostName.fromUri(uri, &name_buf) catch return error.HttpFailed;
+    const port = uri.port orelse 80;
+    var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
+    defer addrs.deinit(ctx.alloc);
+    lookupAddresses(io, name, port, ctx.alloc, &addrs) catch |e| switch (e) {
+        error.OutOfMemory => return WasiP2Error.OutOfMemory,
+        else => return error.HttpFailed,
+    };
     var client: std.http.Client = .{ .allocator = ctx.alloc, .io = io };
     defer client.deinit();
+    const conn = connectInOrder(&client, io, addrs.items, name, port, http_connect_limit) catch return error.HttpFailed;
     var hreq = client.request(method, uri, .{
         .headers = .{ .user_agent = .omit, .connection = .omit, .accept_encoding = .omit },
         .extra_headers = extra.items,
         .redirect_behavior = .unhandled,
-    }) catch return error.HttpFailed;
+        .connection = conn,
+    }) catch {
+        conn.closing = true;
+        client.connection_pool.release(conn, io);
+        return error.HttpFailed;
+    };
     defer hreq.deinit();
     if (method.requestHasBody()) {
         if (trailers != null) {
@@ -1886,4 +2012,184 @@ test "sweepHttpTables: a slot a live view reaches outlives its request and is fr
     try testing.expectEqual(@as(usize, 0), ctx.http_fields.items[a_fields].entries.items.len);
     try testing.expectEqual(ctx.http_fields.items.len, ctx.http_free.fields.items.len);
     try testing.expectEqual(ctx.http_requests.items.len, ctx.http_free.requests.items.len);
+}
+
+/// A GET for `http://localhost:<port>/` over `conn`, through to the head.
+fn testGetOver(client: *std.http.Client, conn: *std.http.Client.Connection, port: u16) !void {
+    var url_buf: [48]u8 = undefined;
+    const uri = try std.Uri.parse(try std.mem.print(&url_buf, "http://localhost:{d}/", .{port}));
+    var req = try client.request(.GET, uri, .{
+        .headers = .{ .user_agent = .omit, .connection = .omit, .accept_encoding = .omit },
+        .connection = conn,
+    });
+    defer req.deinit();
+    try req.sendBodiless();
+    _ = try req.receiveHead(&.{});
+}
+
+/// Connects to `addr`; null if the connect is refused or does not complete
+/// within `bound`.
+fn testConnectWithin(io: std.Io, addr: std.Io.net.IpAddress, bound: std.Io.Duration) !?std.Io.net.Stream {
+    const Race = union(enum) {
+        connected: std.Io.net.IpAddress.ConnectError!std.Io.net.Stream,
+        expired: std.Io.Cancelable!void,
+    };
+    var results: [2]Race = undefined;
+    var race: std.Io.Select(Race) = .init(io, &results);
+    defer while (race.cancel()) |rest| switch (rest) {
+        .connected => |r| if (r) |s| s.close(io) else |_| {
+            // A failed or canceled connect holds no socket.
+        },
+        .expired => {},
+    };
+    try race.concurrent(.connected, std.Io.net.IpAddress.connect, .{ &addr, io, .{ .mode = .stream } });
+    try race.concurrent(.expired, std.Io.sleep, .{ io, bound, .awake });
+    return switch (try race.await()) {
+        .connected => |r| r catch |e| switch (e) {
+            error.ConnectionRefused => null,
+            else => e,
+        },
+        .expired => null,
+    };
+}
+
+const test_ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+test "connectInOrder: an address that refuses is passed over, and the request carries the guest's host (#712)" {
+    const testing = std.testing;
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ep = try RawEndpoint.start(io, test_ok_response);
+    defer ep.destroy();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    // Nothing listens on [::1]:P.
+    const addrs = [_]std.Io.net.IpAddress{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } };
+    const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
+    try testing.expectEqualStrings("localhost", conn.host().bytes);
+    try testGetOver(&client, conn, ep.port);
+    ep.stop();
+    var want_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.mem.print(&want_buf, "GET / HTTP/1.1\r\nhost: localhost:{d}\r\n\r\n", .{ep.port}), ep.request());
+}
+
+test "connectInOrder: the first address that answers is used, and the next is not tried (#712)" {
+    const testing = std.testing;
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ep, const ep6 = try RawEndpoint.startPair(io, test_ok_response);
+    defer ep.destroy();
+    defer ep6.destroy();
+    const v6: std.Io.net.IpAddress = .{ .ip6 = .loopback(ep.port) };
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    const addrs = [_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(ep.port) }, v6 };
+    const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
+    try testGetOver(&client, conn, ep.port);
+    ep.stop();
+    ep6.stop();
+    try testing.expect(ep.request().len != 0);
+    try ep6.expectConnections("[::1]", 0);
+}
+
+test "connectInOrder: an address that does not answer is given up after the limit (#712)" {
+    const testing = std.testing;
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A port free on 127.0.0.1 can still be taken on [::1] (see
+    // `RawEndpoint.startPair`); such a port is passed over for another.
+    var ep: *RawEndpoint = undefined;
+    var v6_srv: std.Io.net.Server = undefined;
+    for (0..16) |_| {
+        ep = try RawEndpoint.start(io, test_ok_response);
+        const at: std.Io.net.IpAddress = .{ .ip6 = .loopback(ep.port) };
+        v6_srv = at.listen(io, .{ .kernel_backlog = 0 }) catch |e| {
+            ep.destroy();
+            if (e == error.AddressInUse) continue;
+            return e;
+        };
+        break;
+    } else return error.AddressInUse;
+    defer ep.destroy();
+    defer v6_srv.deinit(io);
+
+    // A listener that accepts nothing, held with connects until one more does
+    // not complete within 100 ms: the measured connect then waits on it too.
+    // Should the host refuse that connect instead, this passes through the
+    // refusal and pins no limit there.
+    const v6: std.Io.net.IpAddress = .{ .ip6 = .loopback(ep.port) };
+    var held: [256]std.Io.net.Stream = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |s| s.close(io);
+    while (try testConnectWithin(io, v6, .fromMilliseconds(100))) |s| : (n += 1) {
+        if (n == held.len) {
+            s.close(io);
+            return error.TestUnexpectedResult;
+        }
+        held[n] = s;
+    }
+
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    const addrs = [_]std.Io.net.IpAddress{ v6, .{ .ip4 = .loopback(ep.port) } };
+    const start = std.Io.Clock.awake.now(io);
+    const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, .fromMilliseconds(200));
+    const took = start.durationTo(std.Io.Clock.awake.now(io));
+    // A queue with room for this connect would leave the GET waiting on a
+    // listener that never answers.
+    if (conn.stream_reader.stream.socket.address != .ip4) {
+        conn.closing = true;
+        client.connection_pool.release(conn, io);
+        return error.TestUnexpectedResult;
+    }
+    try testGetOver(&client, conn, ep.port);
+    ep.stop();
+    try testing.expect(ep.request().len != 0);
+    try testing.expect(took.toMilliseconds() < 10_000);
+}
+
+test "connectInOrder: on an Io without concurrency the addresses are still tried in order (#712)" {
+    const testing = std.testing;
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ep = try RawEndpoint.start(io, test_ok_response);
+    defer ep.destroy();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    const addrs = [_]std.Io.net.IpAddress{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } };
+    const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
+    try testGetOver(&client, conn, ep.port);
+    ep.stop();
+    try testing.expect(ep.request().len != 0);
+}
+
+test "connectInOrder: an address that answers at once is not held to the limit when the Io has no thread to spare for async (#712)" {
+    const testing = std.testing;
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ep = try RawEndpoint.start(io, test_ok_response);
+    defer ep.destroy();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    const addrs = [_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(ep.port) }, .{ .ip6 = .loopback(ep.port) } };
+    const start = std.Io.Clock.awake.now(io);
+    const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, .fromSeconds(5));
+    const took = start.durationTo(std.Io.Clock.awake.now(io));
+    try testGetOver(&client, conn, ep.port);
+    ep.stop();
+    try testing.expect(took.toMilliseconds() < 1000);
 }

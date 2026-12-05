@@ -244,7 +244,8 @@ pub const HttpEndpoint = struct {
 /// client closes it, for up to `hold_limit_ms`, and sets `held_out` if the
 /// client did not. `request`, `connections` and `held_out` are readable after
 /// `stop`; `destroy` stops it first if the test has not, so a test that fails
-/// early leaves no thread behind.
+/// early leaves no thread behind. It listens on 127.0.0.1, or with `startAt`
+/// on the address given.
 pub const RawEndpoint = struct {
     io: std.Io,
     server: net.Server,
@@ -261,17 +262,45 @@ pub const RawEndpoint = struct {
     const hold_limit_ms = 5000;
 
     pub fn start(io: std.Io, response: []const u8) !*RawEndpoint {
-        return startWith(io, response, false);
+        return startWith(io, .{ .ip4 = net.Ip4Address.loopback(0) }, response, false);
     }
 
     pub fn startHolding(io: std.Io, response: []const u8) !*RawEndpoint {
-        return startWith(io, response, true);
+        return startWith(io, .{ .ip4 = net.Ip4Address.loopback(0) }, response, true);
     }
 
-    fn startWith(io: std.Io, response: []const u8, hold: bool) !*RawEndpoint {
+    pub fn startAt(io: std.Io, addr: net.IpAddress, response: []const u8) !*RawEndpoint {
+        return startWith(io, addr, response, false);
+    }
+
+    /// An endpoint on 127.0.0.1 and one on [::1] at the same port. A port
+    /// free on 127.0.0.1 can still be taken on [::1], by a connection there in
+    /// TIME_WAIT for one, so a port [::1] refuses is passed over for another.
+    pub fn startPair(io: std.Io, response: []const u8) ![2]*RawEndpoint {
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            const v4 = try start(io, response);
+            const v6 = startAt(io, .{ .ip6 = net.Ip6Address.loopback(v4.port) }, response) catch |e| {
+                v4.destroy();
+                if (e == error.AddressInUse and tries < 16) continue;
+                return e;
+            };
+            return .{ v4, v6 };
+        }
+    }
+
+    /// Fails unless the endpoint saw `want` connections, naming `what`: a
+    /// ReleaseSafe test binary prints no trace, so this line is all a log
+    /// says of which count was off.
+    pub fn expectConnections(self: *const RawEndpoint, what: []const u8, want: u32) error{TestExpectedEqual}!void {
+        if (self.connections == want) return;
+        std.debug.print("{s}: expected {d} connections, saw {d}\n", .{ what, want, self.connections });
+        return error.TestExpectedEqual;
+    }
+
+    fn startWith(io: std.Io, addr: net.IpAddress, response: []const u8, hold: bool) !*RawEndpoint {
         const self = try std.heap.page_allocator.create(RawEndpoint);
         errdefer std.heap.page_allocator.destroy(self);
-        const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(0) };
         self.* = .{ .io = io, .server = try addr.listen(io, .{ .mode = .stream, .protocol = .tcp }), .port = 0, .thread = undefined, .response = response, .hold = hold };
         self.port = self.server.socket.address.getPort();
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
@@ -345,8 +374,7 @@ pub const RawEndpoint = struct {
 
     pub fn stop(self: *RawEndpoint) void {
         if (self.stopping.swap(true, .acq_rel)) return;
-        const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(self.port) };
-        if (addr.connect(self.io, .{ .mode = .stream, .protocol = .tcp })) |s| s.close(self.io) else |_| {
+        if (self.server.socket.address.connect(self.io, .{ .mode = .stream, .protocol = .tcp })) |s| s.close(self.io) else |_| {
             // The accept loop has returned; nothing to wake.
         }
         self.thread.join();
