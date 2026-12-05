@@ -147,6 +147,8 @@ fn posixListen(addr: net.IpAddress, backlog: u31) !net.Server {
     if (posix.errno(fd) != .SUCCESS) return error.SystemResources;
     errdefer _ = posix.system.close(fd);
     const on = std.mem.toBytes(@as(c_int, 1));
+    // `wasi:sockets` has IPV6_V6ONLY on every IPv6 socket, not configurable.
+    if (af == posix.AF.INET6) try posix.setsockopt(fd, posix.IPPROTO.IPV6, posix.IPV6.V6ONLY, &on);
     try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &on);
     var storage: std.Io.Threaded.PosixAddress = undefined;
     const len = std.Io.Threaded.addressToPosix(&addr, &storage);
@@ -382,6 +384,9 @@ pub const TcpSocket = struct {
             self.remote_addr = addr;
             return;
         }
+        // Not IPv6-only (std's ConnectOptions has no ip6_only): it stays a
+        // connected stream to `addr`, which the callers refuse when mapped.
+        std.debug.assert(!isV4MappedV6(addr));
         self.stream = addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
             self.connect_err = err;
             return;
@@ -507,7 +512,7 @@ pub const UdpSocket = struct {
             return;
         }
         var a = addr;
-        self.socket = a.bind(io, .{ .mode = .dgram }) catch |e| return e;
+        self.socket = a.bind(io, .{ .mode = .dgram, .ip6_only = if (a == .ip6) true else null }) catch |e| return e;
         self.bound_addr = a;
     }
 
@@ -524,7 +529,7 @@ pub const UdpSocket = struct {
             self.bound_addr = self.socket.?.address;
             return;
         }
-        self.socket = any.bind(io, .{ .mode = .dgram }) catch |e| return e;
+        self.socket = any.bind(io, .{ .mode = .dgram, .ip6_only = if (any == .ip6) true else null }) catch |e| return e;
         self.bound_addr = any;
     }
 
@@ -554,6 +559,10 @@ pub const UdpSocket = struct {
         }
         // Unbound, or a re-connect of an OS-connected socket: a fresh OS
         // dgram connect (the pinned stdlib has no connect-existing-fd).
+        // Not IPv6-only (std's ConnectOptions has no ip6_only): `disconnect`
+        // closes it, so it only exchanges with `addr`, which the callers
+        // refuse when mapped.
+        std.debug.assert(!isV4MappedV6(addr));
         var a = addr;
         const stream = a.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch |e| return e;
         if (self.socket) |*old| old.close(io);
@@ -638,9 +647,10 @@ fn rawBoundConnect(local: net.IpAddress, remote: net.IpAddress) !net.Socket.Hand
     const fd = posix.system.socket(af, posix.SOCK.STREAM, 0);
     if (posix.errno(fd) != .SUCCESS) return error.SystemResources;
     errdefer _ = posix.system.close(fd);
+    const on = std.mem.toBytes(@as(c_int, 1));
+    if (af == posix.AF.INET6) try posix.setsockopt(fd, posix.IPPROTO.IPV6, posix.IPV6.V6ONLY, &on);
     // SO_REUSEADDR pre-bind: the same WIT bind contract as the listen
     // paths (TIME_WAIT must not block the rebind).
-    const on = std.mem.toBytes(@as(c_int, 1));
     try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &on);
     var local_storage: std.Io.Threaded.PosixAddress = undefined;
     const local_len = std.Io.Threaded.addressToPosix(&local, &local_storage);
@@ -718,11 +728,53 @@ pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) 
     return n;
 }
 
-fn isV4MappedV6(addr: net.IpAddress) bool {
+/// `::ffff:a.b.c.d`. `wasi:sockets` calls it the wrong address family on
+/// every bind, connect and send; `resolveAddresses` drops it from DNS results.
+pub fn isV4MappedV6(addr: net.IpAddress) bool {
     return switch (addr) {
         .ip4 => false,
         .ip6 => |a| std.mem.allEqual(u8, a.bytes[0..10], 0) and a.bytes[10] == 0xff and a.bytes[11] == 0xff,
     };
+}
+
+/// `::a.b.c.d` other than `::` and `::1`, the deprecated IPv4-compatible
+/// form; refused as the wrong address family wherever IPv4-mapped is, as
+/// wasmtime does.
+pub fn isV4CompatibleV6(addr: net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => false,
+        .ip6 => |a| std.mem.allEqual(u8, a.bytes[0..12], 0) and std.mem.readInt(u32, a.bytes[12..16], .big) > 1,
+    };
+}
+
+/// Multicast (`224.0.0.0/4`, `ff00::/8`) or the IPv4 broadcast: not unicast.
+pub fn isMulticastOrBroadcast(addr: net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |a| (a.bytes[0] >= 224 and a.bytes[0] <= 239) or std.mem.allEqual(u8, &a.bytes, 255),
+        .ip6 => |a| a.bytes[0] == 0xff,
+    };
+}
+
+/// `0.0.0.0` or `::`.
+pub fn isAnyAddr(addr: net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+        .ip6 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+    };
+}
+
+/// The local addresses `tcp-socket.bind` refuses with `invalid-argument`
+/// besides the wrong family: not unicast, IPv4-mapped, IPv4-compatible.
+pub fn checkTcpBindAddress(addr: net.IpAddress) error{InvalidArgument}!void {
+    if (isMulticastOrBroadcast(addr) or isV4MappedV6(addr) or isV4CompatibleV6(addr)) return error.InvalidArgument;
+}
+
+/// The remote addresses `tcp-socket.connect` refuses with `invalid-argument`
+/// besides the wrong family: those `bind` refuses, the unspecified address,
+/// and port 0.
+pub fn checkTcpRemoteAddress(addr: net.IpAddress) error{InvalidArgument}!void {
+    try checkTcpBindAddress(addr);
+    if (isAnyAddr(addr) or addr.getPort() == 0) return error.InvalidArgument;
 }
 
 fn familyMatches(family: AddressFamily, addr: net.IpAddress) bool {
@@ -903,6 +955,9 @@ fn winOpenSocketAfd(family: AddressFamily, mode: net.Socket.Mode) !win.HANDLE {
     };
     var handle: win.HANDLE = undefined;
     var iosb: win.IO_STATUS_BLOCK = undefined;
+    // No IPV6_V6ONLY here: Windows opens an IPv6 socket IPv6-only by default,
+    // which the tests "a TCP listener on [::] refuses an IPv4 connect…" and "a
+    // UDP socket on [::] … does not receive from an IPv4 peer" pin.
     return switch (win.ntdll.NtCreateFile(
         &handle,
         .{
@@ -1450,4 +1505,159 @@ test "errorToCode: spec ordinals pinned" {
     try testing.expectEqual(@as(u8, 14), @backingInt(errorToCode(error.ConnectionRefused)));
     try testing.expectEqual(@as(u8, 20), @backingInt(ErrorCode.permanent_resolver_failure));
     try testing.expectEqual(ErrorCode.unknown, errorToCode(error.Unexpected));
+}
+
+/// `IPV6_V6ONLY` as the OS reports it for `handle` (POSIX).
+fn readV6Only(handle: net.Socket.Handle) !bool {
+    var value: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    if (posix.errno(posix.system.getsockopt(handle, posix.IPPROTO.IPV6, posix.IPV6.V6ONLY, std.mem.asBytes(&value), &len)) != .SUCCESS) return error.Unexpected;
+    return value != 0;
+}
+
+/// Whether `handle` reads IPV6_V6ONLY = 1; prints `site` when not.
+fn isV6Only(site: []const u8, handle: net.Socket.Handle) !bool {
+    if (try readV6Only(handle)) return true;
+    std.debug.print("{s}: IPV6_V6ONLY is 0\n", .{site});
+    return false;
+}
+
+/// Waits up to a second for `handle` to be readable, so a blocking read after
+/// it cannot hang the test.
+fn waitReadable(io: std.Io, handle: net.Socket.Handle) !void {
+    var attempts: u32 = 0;
+    while (!(try pollOnce(handle, POLL_IN))) : (attempts += 1) {
+        if (attempts == 500) return error.Timeout;
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    }
+}
+
+test "each opener of an IPv6 socket sets IPV6_V6ONLY" {
+    // POSIX only: Windows opens IPv6 sockets IPv6-only by default, where a
+    // read-back of 1 would pin nothing; the [::] listener and UDP tests do.
+    // SIBLING-AT: src/wasi/p2_sockets.zig (the [::] TCP listener / UDP tests)
+    if (comptime builtin.os.tag == .windows) return;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+    // Each socket binds `::`: Linux turns IPV6_V6ONLY on by itself for a
+    // socket bound to a specific IPv6 address, which would pin nothing.
+    const any: net.IpAddress = .{ .ip6 = net.Ip6Address.unspecified(0) };
+    var all_set = true;
+
+    // posixListen
+    var listener = TcpSocket.create(nio, .ipv6);
+    defer listener.deinit(io);
+    try listener.startBind(nio, any);
+    try listener.finishBind();
+    try listener.bindNow(nio);
+    if (!try isV6Only("listen", listener.server.?.socket.handle)) all_set = false;
+
+    // rawBoundConnect
+    var client = TcpSocket.create(nio, .ipv6);
+    defer client.deinit(io);
+    try client.startBind(nio, any);
+    try client.finishBind();
+    try client.bindNow(nio);
+    try client.connectFromBound(nio, .{ .ip6 = net.Ip6Address.loopback(listener.server.?.socket.address.getPort()) });
+    try client.finishConnect();
+    if (!try isV6Only("bound connect", client.stream.?.socket.handle)) all_set = false;
+
+    // UdpSocket.bind
+    var udp = UdpSocket.create(nio, .ipv6);
+    defer udp.deinit(io);
+    try udp.bind(nio, any);
+    if (!try isV6Only("udp bind", udp.socket.?.handle)) all_set = false;
+
+    // UdpSocket.ensureBound
+    var implicit = UdpSocket.create(nio, .ipv6);
+    defer implicit.deinit(io);
+    try implicit.ensureBound(nio);
+    if (!try isV6Only("udp implicit bind", implicit.socket.?.handle)) all_set = false;
+    try testing.expect(all_set);
+}
+
+test "a TCP listener on [::] refuses an IPv4 connect and accepts an IPv6 one" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var listener = TcpSocket.create(nio, .ipv6);
+    defer listener.deinit(io);
+    try listener.startBind(nio, .{ .ip6 = net.Ip6Address.unspecified(0) });
+    try listener.finishBind();
+    try listener.startListen(nio);
+    try listener.finishListen();
+    const port = (try listener.localAddress()).getPort();
+
+    var v4 = TcpSocket.create(nio, .ipv4);
+    defer v4.deinit(io);
+    try v4.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try testing.expectError(error.ConnectionRefused, v4.finishConnect());
+
+    var v6 = TcpSocket.create(nio, .ipv6);
+    defer v6.deinit(io);
+    try v6.startConnect(nio, .{ .ip6 = net.Ip6Address.loopback(port) });
+    try v6.finishConnect();
+    try waitReadable(io, listener.server.?.socket.handle);
+    var accepted = try listener.accept(io);
+    defer accepted.deinit(io);
+    try testing.expect((try accepted.remoteAddress()) == .ip6);
+}
+
+test "a UDP socket on [::], bound explicitly or implicitly, does not receive from an IPv4 peer" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var all_v6 = true;
+    for ([_]bool{ true, false }) |explicit| {
+        var rx = UdpSocket.create(nio, .ipv6);
+        defer rx.deinit(io);
+        if (explicit) try rx.bind(nio, .{ .ip6 = net.Ip6Address.unspecified(0) }) else try rx.ensureBound(nio);
+        const port = (try rx.localAddress()).getPort();
+
+        // The IPv4 datagram goes first: if it arrived, it would be read first.
+        var tx4 = UdpSocket.create(nio, .ipv4);
+        defer tx4.deinit(io);
+        try tx4.sendTo(nio, .{ .ip4 = net.Ip4Address.loopback(port) }, "v4");
+        var tx6 = UdpSocket.create(nio, .ipv6);
+        defer tx6.deinit(io);
+        try tx6.sendTo(nio, .{ .ip6 = net.Ip6Address.loopback(port) }, "v6");
+
+        try waitReadable(io, rx.socket.?.handle);
+        var buf: [8]u8 = undefined;
+        const got = try rx.receiveFrom(io, &buf);
+        if (!std.mem.eql(u8, "v6", buf[0..got.n])) {
+            std.debug.print("{s} bind: first datagram was \"{s}\"\n", .{ if (explicit) "explicit" else "implicit", buf[0..got.n] });
+            all_v6 = false;
+        }
+    }
+    try testing.expect(all_v6);
+}
+
+test "a UDP socket connected while unbound holds no OS socket after disconnect" {
+    // POSIX only: the std-connect socket is not IPv6-only, so it must not
+    // outlive the connection. Windows connects the bound AFD handle instead.
+    // SIBLING-AT: src/wasi/p2_sockets.zig (the [::] UDP test binds that handle)
+    if (comptime builtin.os.tag == .windows) return;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var sock = UdpSocket.create(nio, .ipv6);
+    defer sock.deinit(io);
+    try sock.connect(nio, .{ .ip6 = net.Ip6Address.loopback(9) });
+    try testing.expect(sock.os_connected and sock.socket != null);
+    try sock.disconnect(io);
+    try testing.expect(sock.socket == null);
+    try testing.expect(!sock.os_connected);
 }

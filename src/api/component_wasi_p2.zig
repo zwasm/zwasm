@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652). 2026-12-02 +95 for the test that what was opened under the network grant keeps working once it is revoked (#652).
+// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652). 2026-12-02 +95 for the test that what was opened under the network grant keeps working once it is revoked (#652). 2026-12-05 +142 for the tests that start-bind and start-connect refuse each address form `wasi:sockets` calls invalid, after a missing `io`.
 //! WASI **Preview 2** trampolines + classifier + component orchestration —
 //! ADR-0207 (b). The substrate (`WasiP2Ctx`, engines, straddle helpers)
 //! lives in `component_wasi_ctx.zig`; the 0.3 layer in
@@ -836,8 +836,142 @@ test "with the network grant and no Host.io, 0.2 start-connect and start-bind fa
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 16));
     try testing.expectError(error.NoHostIo, p2TcpStartBind(&caller, tcp, net, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16));
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 16));
+    // An address `wasi:sockets` calls invalid does not hide the missing io.
+    try testing.expectError(error.NoHostIo, p2TcpStartAt(.connect, &caller, tcp, net, try std.Io.net.IpAddress.parse("127.0.0.1", 0), 16));
+    try testing.expectError(error.NoHostIo, p2TcpStartAt(.bind, &caller, tcp, net, try std.Io.net.IpAddress.parse("224.0.0.1", 0), 16));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 16));
     const sock = try ctxTcpSocket(&ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, tcp));
     try testing.expectEqual(p2sock.TcpState.unbound, sock.state);
+}
+
+/// `p2TcpStartBind` or `p2TcpStartConnect` with `addr` lowered to the flat
+/// `ip-socket-address` (disc, p0..p10) that `decodeIpSocketAddress` reads.
+fn p2TcpStartAt(comptime op: enum { bind, connect }, caller: *Caller, sock: u32, network: u32, addr: std.Io.net.IpAddress, retptr: u32) !void {
+    var p: [11]u32 = @splat(0);
+    const disc: u32 = switch (addr) {
+        .ip4 => |a| blk: {
+            p[0] = a.port;
+            for (a.bytes, 1..) |b, i| p[i] = b;
+            break :blk 0;
+        },
+        .ip6 => |a| blk: {
+            p[0] = a.port;
+            p[1] = a.flow;
+            for (0..8) |i| p[2 + i] = @as(u32, a.bytes[2 * i]) << 8 | a.bytes[2 * i + 1];
+            break :blk 1;
+        },
+    };
+    const f = switch (op) {
+        .bind => p2TcpStartBind,
+        .connect => p2TcpStartConnect,
+    };
+    try f(caller, sock, network, disc, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], retptr);
+}
+
+/// One row of an address-form table: the form, its port, and whether the
+/// result at `retptr` is `err(invalid-argument)`. Prints the form when not.
+fn p2ExpectInvalidArgument(mem: Memory, retptr: u32, form: []const u8, port: u16) !bool {
+    const disc = try mem.read(u8, retptr);
+    const code = try mem.read(u8, retptr + 1);
+    if (disc == 1 and code == @backingInt(p2sock.ErrorCode.invalid_argument)) return true;
+    std.debug.print("{s} port {d}: result {d}, code {d}; want err(invalid-argument)\n", .{ form, port, disc, code });
+    return false;
+}
+
+const AddrForm = struct { text: []const u8, port_zero: bool = false };
+
+/// Runs `body` in the rig of the grant tests above, with the grant held and a
+/// Threaded io.
+fn withP2SockRig(body: fn (*Caller, *WasiP2Ctx, Memory, u32) anyerror!void) !void {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    try body(&caller, &ctx, try ctx.memory(), try p2InstanceNetwork(&caller));
+}
+
+test "0.2 start-bind answers invalid-argument for each address form wasi:sockets calls invalid" {
+    try withP2SockRig(struct {
+        fn body(caller: *Caller, _: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
+            var all_refused = true;
+            for ([_][]const u8{ "::ffff:127.0.0.1", "::7f00:1", "224.0.0.1", "ff02::1", "255.255.255.255" }) |form| {
+                const addr = try std.Io.net.IpAddress.parse(form, 0);
+                try p2CreateTcpSocket(caller, if (addr == .ip4) 0 else 1, 0);
+                try p2TcpStartAt(.bind, caller, try mem.read(u32, 4), net, addr, 16);
+                if (!try p2ExpectInvalidArgument(mem, 16, form, 0)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            for ([_][]const u8{ "127.0.0.1", "::1" }) |form| {
+                const addr = try std.Io.net.IpAddress.parse(form, 0);
+                try p2CreateTcpSocket(caller, if (addr == .ip4) 0 else 1, 0);
+                try p2TcpStartAt(.bind, caller, try mem.read(u32, 4), net, addr, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            }
+        }
+    }.body);
+}
+
+test "0.2 start-connect answers invalid-argument for each address form wasi:sockets calls invalid, and none reaches a listener" {
+    try withP2SockRig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
+
+            // A listener per family on loopback; the forms use the IPv4 one's port.
+            var listeners: [2]*p2sock.TcpSocket = undefined;
+            var ports: [2]u16 = undefined;
+            for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
+                try p2CreateTcpSocket(caller, @intCast(i), 0);
+                const h = try mem.read(u32, 4);
+                try p2TcpStartAt(.bind, caller, h, net, try std.Io.net.IpAddress.parse(form, 0), 16);
+                try p2TcpFinishBind(caller, h, 16);
+                try p2TcpStartListen(caller, h, 16);
+                try p2TcpFinishListen(caller, h, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+                listeners[i] = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, h));
+                ports[i] = (try listeners[i].localAddress()).getPort();
+            }
+
+            var all_refused = true;
+            for ([_]AddrForm{
+                .{ .text = "::ffff:127.0.0.1" }, .{ .text = "::7f00:1" },                     .{ .text = "224.0.0.1" },
+                .{ .text = "ff02::1" },          .{ .text = "255.255.255.255" },              .{ .text = "0.0.0.0" },
+                .{ .text = "::" },               .{ .text = "127.0.0.1", .port_zero = true },
+            }) |row| {
+                const port: u16 = if (row.port_zero) 0 else ports[0];
+                const addr = try std.Io.net.IpAddress.parse(row.text, port);
+                try p2CreateTcpSocket(caller, if (addr == .ip4) 0 else 1, 0);
+                try p2TcpStartAt(.connect, caller, try mem.read(u32, 4), net, addr, 16);
+                if (!try p2ExpectInvalidArgument(mem, 16, row.text, port)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            // A connect completes before start-connect returns, so one that got
+            // through would be queued for accept now.
+            try std.testing.expect(!try listeners[0].ready(p2sock.POLL_IN));
+
+            for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
+                try p2CreateTcpSocket(caller, @intCast(i), 0);
+                const h = try mem.read(u32, 4);
+                try p2TcpStartAt(.connect, caller, h, net, try std.Io.net.IpAddress.parse(form, ports[i]), 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+                try p2TcpFinishConnect(caller, h, 32);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 32));
+            }
+        }
+    }.body);
 }
 
 test "0.2 descriptor.write / write-via-stream: an offset past the i64 range is invalid / closed" {
@@ -1722,6 +1856,10 @@ fn p2TcpStartBind(caller: *Caller, self: u32, network: u32, disc: u32, p0: u32, 
     const nio = ctxNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSockUnitResult(mem, retptr, error.InvalidArgument);
+    // As in the socket methods, a host without io fails to the embedder
+    // before the address is judged.
+    _ = nio.io() catch |e| return writeSockUnitResult(mem, retptr, e);
+    p2sock.checkTcpBindAddress(addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     sock.startBind(nio, addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     try writeSockUnitResult(mem, retptr, null);
 }
@@ -1744,6 +1882,10 @@ fn p2TcpStartConnect(caller: *Caller, self: u32, network: u32, disc: u32, p0: u3
     const nio = ctxNetwork(ctx) catch |e| return writeSockUnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSockUnitResult(mem, retptr, error.InvalidArgument);
+    // As in the socket methods, a host without io fails to the embedder
+    // before the address is judged.
+    _ = nio.io() catch |e| return writeSockUnitResult(mem, retptr, e);
+    p2sock.checkTcpRemoteAddress(addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     sock.startConnect(nio, addr) catch |e| return writeSockUnitResult(mem, retptr, e);
     try writeSockUnitResult(mem, retptr, null);
 }
