@@ -843,30 +843,6 @@ fn writeSock3UnitResult(mem: Memory, retptr: u32, err: ?anyerror) WasiP2Error!vo
     try mem.write(retptr, @as(u8, 0));
 }
 
-/// Address classification for the WIT's unicast-only contracts.
-fn sock3IsMulticastOrBroadcast(addr: std.Io.net.IpAddress) bool {
-    return switch (addr) {
-        .ip4 => |a| (a.bytes[0] >= 224 and a.bytes[0] <= 239) or
-            (a.bytes[0] == 255 and a.bytes[1] == 255 and a.bytes[2] == 255 and a.bytes[3] == 255),
-        .ip6 => |a| a.bytes[0] == 0xff,
-    };
-}
-
-/// `::ffff:a.b.c.d` — the WIT rejects IPv4-mapped IPv6 on every path.
-fn sock3IsV4MappedV6(addr: std.Io.net.IpAddress) bool {
-    return switch (addr) {
-        .ip4 => false,
-        .ip6 => |a| std.mem.allEqual(u8, a.bytes[0..10], 0) and a.bytes[10] == 0xff and a.bytes[11] == 0xff,
-    };
-}
-
-fn sock3IsAnyAddr(addr: std.Io.net.IpAddress) bool {
-    return switch (addr) {
-        .ip4 => |a| a.bytes[0] == 0 and a.bytes[1] == 0 and a.bytes[2] == 0 and a.bytes[3] == 0,
-        .ip6 => |a| std.mem.allEqual(u8, &a.bytes, 0),
-    };
-}
-
 /// `[static]tcp-socket.create` (family, retptr) → result<own, error-code>.
 fn sock3TcpCreate(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
@@ -893,8 +869,7 @@ fn sock3TcpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
-        return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
+    p2sock.checkTcpBindAddress(addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.startBind(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.finishBind() catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.bindNow(nio) catch |e| return writeSock3UnitResult(mem, retptr, e);
@@ -911,13 +886,10 @@ fn sock3TcpConnect(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
         try writeSock3UnitResult(mem, retptr, error.InvalidArgument);
         return SUBTASK_RETURNED;
     };
-    if (sock3IsMulticastOrBroadcast(addr) or sock3IsAnyAddr(addr) or sock3IsV4MappedV6(addr) or switch (addr) {
-        .ip4 => |a| a.port == 0,
-        .ip6 => |a| a.port == 0,
-    }) {
-        try writeSock3UnitResult(mem, retptr, error.InvalidArgument);
+    p2sock.checkTcpRemoteAddress(addr) catch |e| {
+        try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
-    }
+    };
     const sock = try sock3TcpSelf(ctx, self);
     const nio = ctxNetwork(ctx) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
@@ -1307,7 +1279,7 @@ fn sock3UdpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
+    if (p2sock.isMulticastOrBroadcast(addr) or p2sock.isV4MappedV6(addr) or p2sock.isV4CompatibleV6(addr))
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     sock.bind(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     try writeSock3UnitResult(mem, retptr, null);
@@ -1320,10 +1292,9 @@ fn sock3UdpConnect(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: 
     const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
-    if (sock3IsMulticastOrBroadcast(addr) or sock3IsAnyAddr(addr) or sock3IsV4MappedV6(addr) or switch (addr) {
-        .ip4 => |a| a.port == 0,
-        .ip6 => |a| a.port == 0,
-    }) return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
+    if (p2sock.isMulticastOrBroadcast(addr) or p2sock.isAnyAddr(addr) or p2sock.isV4MappedV6(addr) or
+        p2sock.isV4CompatibleV6(addr) or addr.getPort() == 0)
+        return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     sock.connect(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     try writeSock3UnitResult(mem, retptr, null);
 }
@@ -1379,8 +1350,8 @@ fn sock3UdpSend(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
     };
     // Pre-OS validation — an EINVAL sendto is an errnoBug PANIC in the
     // pinned stdlib, so the invalid-argument classes never reach the OS:
-    // family mismatch / unspecified ip / port 0, and a connected socket
-    // only sends to its own remote.
+    // family mismatch / unspecified ip / port 0 / IPv4-mapped or -compatible,
+    // and a connected socket only sends to its own remote.
     if (has_remote) {
         const fam_ok = switch (dest) {
             .ip4 => sock.family == .ipv4,
@@ -1390,7 +1361,7 @@ fn sock3UdpSend(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
             .ip4 => |a| a.port == 0,
             .ip6 => |a| a.port == 0,
         };
-        if (!fam_ok or port_zero or sock3IsAnyAddr(dest)) {
+        if (!fam_ok or port_zero or p2sock.isAnyAddr(dest) or p2sock.isV4MappedV6(dest) or p2sock.isV4CompatibleV6(dest)) {
             try writeSock3UnitResult(mem, retptr, error.InvalidArgument);
             return SUBTASK_RETURNED;
         }
@@ -2011,4 +1982,236 @@ test "after the network grant is revoked, what was opened while it held keeps wo
     try testing.expectEqual(SUBTASK_RETURNED, try sock3UdpReceive(&caller, udp_rx, 96));
     try testing.expectEqual(@as(u8, 0), try mem.read(u8, 96));
     try testing.expectEqualStrings("dgram", try mem.sliceAt(try mem.read(u32, 100), try mem.read(u32, 104)));
+}
+
+/// The flat `ip-socket-address` (disc, p0..p10) of `addr`, the shape
+/// `decodeIpSocketAddress` reads.
+fn sock3FlatAddr(addr: std.Io.net.IpAddress) struct { disc: u32, p: [11]u32 } {
+    var p: [11]u32 = @splat(0);
+    switch (addr) {
+        .ip4 => |a| {
+            p[0] = a.port;
+            for (a.bytes, 1..) |b, i| p[i] = b;
+            return .{ .disc = 0, .p = p };
+        },
+        .ip6 => |a| {
+            p[0] = a.port;
+            p[1] = a.flow;
+            for (0..8) |i| p[2 + i] = @as(u32, a.bytes[2 * i]) << 8 | a.bytes[2 * i + 1];
+            return .{ .disc = 1, .p = p };
+        },
+    }
+}
+
+/// `sock3TcpBind`, `sock3UdpBind` or `sock3UdpConnect` with `addr` flat.
+fn sock3CallFlat(f: anytype, caller: *Caller, self: u32, addr: std.Io.net.IpAddress, retptr: u32) !void {
+    const a = sock3FlatAddr(addr);
+    try f(caller, self, a.disc, a.p[0], a.p[1], a.p[2], a.p[3], a.p[4], a.p[5], a.p[6], a.p[7], a.p[8], a.p[9], a.p[10], retptr);
+}
+
+/// `addr` as the in-memory `ip-socket-address` variant `readSock3AddrVariant` reads.
+fn sock3WriteAddrVariant(mem: Memory, base: u32, addr: std.Io.net.IpAddress) !void {
+    switch (addr) {
+        .ip4 => |a| {
+            try mem.write(base, @as(u8, 0));
+            try mem.write(base + 4, a.port);
+            for (a.bytes, 0..) |b, i| try mem.write(base + 6 + @as(u32, @intCast(i)), b);
+        },
+        .ip6 => |a| {
+            try mem.write(base, @as(u8, 1));
+            try mem.write(base + 4, a.port);
+            try mem.write(base + 8, a.flow);
+            for (0..8) |i| try mem.write(base + 12 + 2 * @as(u32, @intCast(i)), @as(u16, a.bytes[2 * i]) << 8 | a.bytes[2 * i + 1]);
+        },
+    }
+}
+
+/// One row of an address-form table: whether the result at `retptr` is
+/// `err(invalid-argument)`. Prints the form when not.
+fn sock3ExpectInvalidArgument(mem: Memory, retptr: u32, form: []const u8, port: u16) !bool {
+    const disc = try mem.read(u8, retptr);
+    const code = try mem.read(u8, retptr + 4);
+    if (disc == 1 and code == sockErrToFs3Code(error.InvalidArgument)) return true;
+    std.debug.print("{s} port {d}: result {d}, code {d}; want err(invalid-argument)\n", .{ form, port, disc, code });
+    return false;
+}
+
+const Sock3Form = struct { text: []const u8, port_zero: bool = false };
+const sock3_tcp_bind_forms = [_]Sock3Form{ .{ .text = "::ffff:127.0.0.1" }, .{ .text = "::7f00:1" }, .{ .text = "224.0.0.1" }, .{ .text = "ff02::1" }, .{ .text = "255.255.255.255" } };
+const sock3_tcp_remote_forms = sock3_tcp_bind_forms ++ [_]Sock3Form{ .{ .text = "0.0.0.0" }, .{ .text = "::" }, .{ .text = "127.0.0.1", .port_zero = true } };
+const sock3_udp_bind_forms = [_]Sock3Form{ .{ .text = "::ffff:127.0.0.1" }, .{ .text = "::7f00:1" }, .{ .text = "224.0.0.1" }, .{ .text = "255.255.255.255" } };
+const sock3_udp_remote_forms = sock3_udp_bind_forms ++ [_]Sock3Form{ .{ .text = "0.0.0.0" }, .{ .text = "::" }, .{ .text = "127.0.0.1", .port_zero = true } };
+
+/// Runs `body` in the rig of the grant tests above, with the grant held and a
+/// Threaded io.
+fn withSock3Rig(body: fn (*Caller, *WasiP2Ctx, Memory, std.Io) anyerror!void) !void {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    try body(&caller, &ctx, try ctx.memory(), threaded.io());
+}
+
+/// A new 0.3 socket of `addr`'s family; `create` is `sock3TcpCreate` or `sock3UdpCreate`.
+fn sock3New(create: anytype, caller: *Caller, mem: Memory, addr: std.Io.net.IpAddress) !u32 {
+    try create(caller, if (addr == .ip4) 0 else 1, 0);
+    try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 0));
+    return mem.read(u32, 4);
+}
+
+test "0.3 tcp bind answers invalid-argument for each address form wasi:sockets calls invalid" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, _: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var all_refused = true;
+            for (sock3_tcp_bind_forms) |row| {
+                const addr = try std.Io.net.IpAddress.parse(row.text, 0);
+                try sock3CallFlat(sock3TcpBind, caller, try sock3New(sock3TcpCreate, caller, mem, addr), addr, 16);
+                if (!try sock3ExpectInvalidArgument(mem, 16, row.text, 0)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            for ([_][]const u8{ "127.0.0.1", "::1" }) |form| {
+                const addr = try std.Io.net.IpAddress.parse(form, 0);
+                try sock3CallFlat(sock3TcpBind, caller, try sock3New(sock3TcpCreate, caller, mem, addr), addr, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            }
+        }
+    }.body);
+}
+
+test "0.3 tcp connect answers invalid-argument for each address form wasi:sockets calls invalid" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            // A listener per family on loopback; the forms use the IPv4 one's port.
+            var ports: [2]u16 = undefined;
+            for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
+                const addr = try std.Io.net.IpAddress.parse(form, 0);
+                const h = try sock3New(sock3TcpCreate, caller, mem, addr);
+                try sock3CallFlat(sock3TcpBind, caller, h, addr, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+                ports[i] = (try (try sock3TcpSelf(ctx, h)).localAddress()).getPort();
+            }
+            var all_refused = true;
+            for (sock3_tcp_remote_forms) |row| {
+                const port: u16 = if (row.port_zero) 0 else ports[0];
+                const addr = try std.Io.net.IpAddress.parse(row.text, port);
+                try mem.write(@as(u32, 512), try sock3New(sock3TcpCreate, caller, mem, addr));
+                try sock3WriteAddrVariant(mem, 516, addr);
+                _ = try sock3TcpConnect(caller, 512, 16);
+                if (!try sock3ExpectInvalidArgument(mem, 16, row.text, port)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
+                const addr = try std.Io.net.IpAddress.parse(form, ports[i]);
+                try mem.write(@as(u32, 512), try sock3New(sock3TcpCreate, caller, mem, addr));
+                try sock3WriteAddrVariant(mem, 516, addr);
+                _ = try sock3TcpConnect(caller, 512, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            }
+        }
+    }.body);
+}
+
+test "0.3 udp bind answers invalid-argument for each address form wasi:sockets calls invalid" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, _: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var all_refused = true;
+            for (sock3_udp_bind_forms) |row| {
+                const addr = try std.Io.net.IpAddress.parse(row.text, 0);
+                try sock3CallFlat(sock3UdpBind, caller, try sock3New(sock3UdpCreate, caller, mem, addr), addr, 16);
+                if (!try sock3ExpectInvalidArgument(mem, 16, row.text, 0)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            for ([_][]const u8{ "127.0.0.1", "::1" }) |form| {
+                const addr = try std.Io.net.IpAddress.parse(form, 0);
+                try sock3CallFlat(sock3UdpBind, caller, try sock3New(sock3UdpCreate, caller, mem, addr), addr, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            }
+        }
+    }.body);
+}
+
+test "0.3 udp connect answers invalid-argument for each address form wasi:sockets calls invalid" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, _: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var all_refused = true;
+            for (sock3_udp_remote_forms) |row| {
+                const port: u16 = if (row.port_zero) 0 else 9;
+                const addr = try std.Io.net.IpAddress.parse(row.text, port);
+                try sock3CallFlat(sock3UdpConnect, caller, try sock3New(sock3UdpCreate, caller, mem, addr), addr, 16);
+                if (!try sock3ExpectInvalidArgument(mem, 16, row.text, port)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+            for ([_][]const u8{ "127.0.0.1", "::1" }) |form| {
+                const addr = try std.Io.net.IpAddress.parse(form, 9);
+                try sock3CallFlat(sock3UdpConnect, caller, try sock3New(sock3UdpCreate, caller, mem, addr), addr, 16);
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            }
+        }
+    }.body);
+}
+
+test "0.3 udp send answers invalid-argument for each address form wasi:sockets calls invalid, and none reaches a receiver" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            // A receiver on 127.0.0.1:Q, and a sender per family: IPv6 bound to [::]:0.
+            const lo4 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            const rx = try sock3New(sock3UdpCreate, caller, mem, lo4);
+            try sock3CallFlat(sock3UdpBind, caller, rx, lo4, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const q = (try (try sock3UdpSelf(ctx, rx)).localAddress()).getPort();
+            const tx4 = try sock3New(sock3UdpCreate, caller, mem, lo4);
+            const any6 = try std.Io.net.IpAddress.parse("::", 0);
+            const tx6 = try sock3New(sock3UdpCreate, caller, mem, any6);
+            try sock3CallFlat(sock3UdpBind, caller, tx6, any6, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+
+            @memcpy(try mem.sliceAt(256, 3), "bad");
+            @memcpy(try mem.sliceAt(260, 3), "ctl");
+            var all_refused = true;
+            for ([_]Sock3Form{ .{ .text = "::ffff:127.0.0.1" }, .{ .text = "::7f00:1" }, .{ .text = "0.0.0.0" }, .{ .text = "127.0.0.1", .port_zero = true } }) |row| {
+                const port: u16 = if (row.port_zero) 0 else q;
+                const addr = try std.Io.net.IpAddress.parse(row.text, port);
+                // Spilled send args: self@0, data ptr@4, len@8, has-remote@12, remote@16.
+                try mem.write(@as(u32, 512), if (addr == .ip4) tx4 else tx6);
+                try mem.write(@as(u32, 516), @as(u32, 256));
+                try mem.write(@as(u32, 520), @as(u32, 3));
+                try mem.write(@as(u32, 524), @as(u8, 1));
+                try sock3WriteAddrVariant(mem, 528, addr);
+                _ = try sock3UdpSend(caller, 512, 16);
+                if (!try sock3ExpectInvalidArgument(mem, 16, row.text, port)) all_refused = false;
+            }
+            try std.testing.expect(all_refused);
+
+            // The control goes last: a refused datagram that got through would be read first.
+            try mem.write(@as(u32, 512), tx4);
+            try mem.write(@as(u32, 516), @as(u32, 260));
+            try sock3WriteAddrVariant(mem, 528, try std.Io.net.IpAddress.parse("127.0.0.1", q));
+            _ = try sock3UdpSend(caller, 512, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const sock = try sock3UdpSelf(ctx, rx);
+            var attempts: u32 = 0;
+            while (!(try sock.readyIn())) : (attempts += 1) {
+                if (attempts == 500) return error.Timeout;
+                try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+            }
+            var buf: [8]u8 = undefined;
+            const got = try sock.receiveFrom(io, &buf);
+            try std.testing.expectEqualStrings("ctl", buf[0..got.n]);
+        }
+    }.body);
 }
