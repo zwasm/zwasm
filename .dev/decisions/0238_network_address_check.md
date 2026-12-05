@@ -28,7 +28,9 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
    - An implicit bind asks `tcp_bind` / `udp_bind` with the wildcard address.
    - UDP `connect` asks `udp_send`, or else `udp_receive`; `udp_send` is asked per datagram.
    - A refused peer on accept / receive is dropped: the guest never sees it, and one call
-     drains every refused peer queued before the next allowed one.
+     drops the refused peers queued before the next allowed one, up to a fixed number per
+     call. Past that number the call answers as if nothing was ready, and the next call goes
+     on.
    - `name_lookup` gets the name, after validation, before a resolver. `IpAddress.parse`
      literals do not ask it. Other forms a resolver reads as an address (`2130706433`,
      `0x7f.1` on glibc) ask it as names; the address check still sees the address.
@@ -36,10 +38,13 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
    IPv6 address, no multicast or broadcast TCP address, no unspecified or port-0
    destination, and every IPv6 socket that can receive from a peer it did not connect to
    is IPv6-only, so an IPv4 peer is never reported as `::ffff:a.b.c.d`. The wildcard
-   appears only in a bind.
+   appears only in a bind or a listen. With a check set, an inbound peer in one of these
+   forms, or with the unspecified address, is dropped without asking the check. With no
+   check set, inbound peers are not filtered by form.
 5. **A missed check does not compile.** `NetworkIo.check(use, address)` returns a
    checked-address value; the functions that call the OS take that value, not an
-   address. An inbound peer is returned only by a function that takes the check.
+   address. An inbound peer is returned only by a function that takes the host and asks
+   its check.
 6. **0.3 `bind` does not listen.** The OS listen is at `listen`; a 0.3 `connect` from a bound
    socket connects that socket. `address-in-use` can therefore come from `listen` or
    `connect` instead of `bind`.
@@ -52,8 +57,9 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
    answers `HTTP-request-denied` where a revoked grant is refused today (0.2
    `future-incoming-response.get`, the 0.3 send's result).
 9. **The callback's contract** (doc comment on `NetworkCheck`):
-   - It runs on the thread running the guest, inside a host call, and blocks it;
-     `Instance.interrupt` and timeouts are not seen while it runs.
+   - It runs on the thread running the guest while zwasm holds it (inside a host call, or
+     between a component's async callbacks), and blocks it; `Instance.interrupt` and
+     timeouts are not seen while it runs.
    - It must not call into zwasm (an instance, a linker, the store): re-entry is forbidden.
    - It is called after WASI's validation of the address or name. The name is a host copy
      (at most 254 bytes), valid for the call only; the address is passed by value.
@@ -61,11 +67,16 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
    - It is asked before an attempt starts; HTTP's per-attempt limit runs only the connect
      concurrently, never the check.
    - An allowed short name is queried with the host's search domains appended.
+   - One guest operation can ask more than once: once per address a name resolves to, once
+     per refused peer an accept or a receive drops, and again when the OS bind happens later
+     than the operation that asked for it.
 10. **Threat model.** With a check set (Zig API), a guest that opens a connection or sends a
     datagram to an address the check refused, binds or listens on one, looks up a name it
     refused, or is handed a connection or datagram from a peer it refused, breaches goal 4.
     Not covered: where an allowed peer forwards the guest's traffic, the host's own
-    resolver, and connections opened before the check changed. A refused peer still
+    resolver, connections opened before the check changed, and what a refused peer shows
+    the guest through readiness: the guest can see that a listener or a UDP socket became
+    ready and that nothing arrived. A refused peer still
     completes a TCP handshake with the host, so it learns the port is open.
 11. **Order.** Points 4, 6 and 7 land first, without the check. The check then lands one
     family at a time (TCP, UDP, lookup, HTTP); while a family is not wired, its ops refuse
@@ -81,10 +92,12 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
 
 ## Consequences
 
-- With no check set, three things change: 0.2 TCP and 0.3 UDP `send` refuse the forms of
+- With no check set, four things change: 0.2 TCP and 0.3 UDP `send` refuse the forms of
   point 4 with `invalid-argument`, and an `[::]` listener stops accepting IPv4 peers;
   `address-in-use` moves as point 6 says; an HTTP request tries addresses one at a time
-  (point 7) where std raced them, so a dead first address costs up to 2 s.
+  (point 7) where std raced them, so a dead first address costs up to 2 s; and an HTTP
+  request skips a looked-up address in a form point 4 excludes, so a name that resolves
+  only to `0.0.0.0` fails where it connected to the local host.
 - Every op that reaches the OS with an address, outbound or inbound, asks in one place, and
   a new op that forgets to ask does not compile.
 - The check is stricter than wasmtime's for HTTP and name lookup, on purpose.
@@ -112,3 +125,4 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
 | Date       | SHA          | Note |
 |------------|--------------|------|
 | 2026-12-05 | —            | Initial, Accepted. |
+| 2026-12-05 | —            | Amended points 3, 4, 5, 9, 10 and Consequences (#712 γ review). |

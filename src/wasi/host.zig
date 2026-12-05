@@ -19,6 +19,7 @@
 const std = @import("std");
 
 const p1 = @import("preview1.zig");
+const p2_sockets = @import("p2_sockets.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -117,7 +118,78 @@ pub const NetworkIo = struct {
     pub fn io(self: NetworkIo) error{NoHostIo}!std.Io {
         return self.host.io orelse error.NoHostIo;
     }
+
+    /// `address` for `use`: refused in a form `wasi:sockets` calls invalid for
+    /// the use, whether or not a check is set, then asked of the host's check.
+    pub fn check(self: NetworkIo, use: NetworkUse, address: std.Io.net.IpAddress) error{ NoHostIo, InvalidArgument, AccessDenied }!CheckedAddress {
+        _ = try self.io();
+        try p2_sockets.checkForm(use, address);
+        if (self.host.network_check) |c| {
+            if (!c.func(c.ctx, use, .{ .address = address })) return error.AccessDenied;
+        }
+        return mint(address);
+    }
 };
+
+/// What a network operation is about to do with the address it names
+/// (ADR-0238). Adding a member is not a breaking change.
+pub const NetworkUse = enum(u8) { tcp_bind, tcp_listen, tcp_connect, tcp_accept, udp_bind, udp_send, udp_receive, http_connect, name_lookup, _ };
+
+/// What `NetworkCheck` is asked about: an address, a name, or for
+/// `http_connect` the address with the name it was looked up for.
+pub const NetworkTarget = union(enum) {
+    address: std.Io.net.IpAddress,
+    name: []const u8,
+    http: struct { address: std.Io.net.IpAddress, name: []const u8 },
+};
+
+/// The embedder's check on `Host.network_check` (ADR-0238 point 9):
+/// - It runs on the thread running the guest while zwasm holds it (inside a
+///   host call, or between a component's async callbacks), and blocks it;
+///   `Instance.interrupt` and timeouts are not seen while it runs.
+/// - It must not call into zwasm (an instance, a linker, the store): re-entry
+///   is forbidden.
+/// - It is called after WASI's validation of the address or name. The name is
+///   a host copy (at most 254 bytes), valid for the call only; the address is
+///   passed by value.
+/// - `false` refuses; there is no error path, so a policy that cannot decide
+///   returns `false`.
+/// - It is asked before an attempt starts; HTTP's per-attempt limit runs only
+///   the connect concurrently, never the check.
+/// - An allowed short name is queried with the host's search domains appended.
+/// - One guest operation can ask more than once: once per address a name
+///   resolves to, once per refused peer an accept or a receive drops, and
+///   again when the OS bind happens later than the operation that asked for it.
+pub const NetworkCheck = struct {
+    ctx: ?*anyopaque,
+    func: *const fn (?*anyopaque, NetworkUse, NetworkTarget) bool,
+};
+
+/// An address `NetworkIo.check` allowed for one use; the functions that reach
+/// the OS take this, not an address. A struct literal also compiles and skips
+/// the check; nothing guards that.
+pub const CheckedAddress = struct { address: std.Io.net.IpAddress };
+
+/// The only constructor of a `CheckedAddress`; only `NetworkIo.check` calls it.
+fn mint(address: std.Io.net.IpAddress) CheckedAddress {
+    return .{ .address = address };
+}
+
+/// Whether an accepted or received `peer` reaches the guest. Takes the host,
+/// not a `NetworkIo`: inbound needs no grant (ADR-0238 point 1). With no check
+/// set every peer does, in any form; with one, a peer in a form `checkForm`
+/// refuses for `use` is dropped without asking.
+pub fn allowsPeer(host: *const Host, use: NetworkUse, peer: std.Io.net.IpAddress) bool {
+    const c = host.network_check orelse return true;
+    p2_sockets.checkForm(use, peer) catch return false;
+    return c.func(c.ctx, use, .{ .address = peer });
+}
+
+/// Refuses while a check is set, for a family that does not ask it yet
+/// (ADR-0238 point 11). Each later unit of #712 deletes its own calls.
+pub fn refuseUnwired(host: *const Host) error{AccessDenied}!void {
+    if (host.network_check != null) return error.AccessDenied;
+}
 
 pub const Host = struct {
     alloc: Allocator,
@@ -183,8 +255,14 @@ pub const Host = struct {
     /// Lets a component reach the host's network (`--allow-network`). Off, the
     /// sockets hosts answer socket creation, bind / connect / listen, UDP send
     /// and name lookup with access-denied, and the HTTP hosts a send with
-    /// HTTP-request-denied, through `network`.
+    /// HTTP-request-denied, through `network`. Which addresses it reaches is
+    /// `network_check`'s.
     allow_network: bool = false,
+    /// Asked with the use and the address after `allow_network` grants an
+    /// operation; `null` allows every address. Accept, which needs no grant,
+    /// asks it whenever it is set. While it is set, UDP (receive included),
+    /// name lookup and HTTP are refused: they do not ask it yet.
+    network_check: ?NetworkCheck = null,
     /// `std.Io` value used for filesystem syscalls (`path_open`,
     /// future `fd_read` / `fd_write` over file fds). Set by the
     /// binding at instance setup (§9.4 / 4.7+) from the engine's
@@ -356,6 +434,92 @@ pub const Host = struct {
 // Tests
 // ============================================================
 
+/// A `NetworkCheck` for tests: refuses the uses `refuse` names (a rule with a
+/// port refuses that port only; a name has none) and allows the rest, and
+/// records each call. A test may change `refuse` between calls.
+pub const TestPolicy = struct {
+    pub const Rule = struct { use: NetworkUse, port: ?u16 = null };
+    pub const Call = struct { use: NetworkUse, target: NetworkTarget };
+    /// What `expectCalls` compares: the use, and the address or name. A
+    /// `null` port matches any port but 0.
+    pub const Want = struct { use: NetworkUse, text: []const u8, port: ?u16 = 0 };
+
+    refuse: []const Rule = &.{},
+    /// Every call, recorded or not.
+    count: usize = 0,
+    calls: [16]Call = undefined,
+    names: [16][254]u8 = undefined,
+
+    pub fn check(self: *TestPolicy) NetworkCheck {
+        return .{ .ctx = self, .func = decide };
+    }
+
+    pub fn recorded(self: *const TestPolicy) []const Call {
+        return self.calls[0..@min(self.count, self.calls.len)];
+    }
+
+    fn decide(ctx: ?*anyopaque, use: NetworkUse, target: NetworkTarget) bool {
+        const self: *TestPolicy = @ptrCast(@alignCast(ctx.?));
+        if (self.count < self.calls.len) {
+            const i = self.count;
+            self.calls[i] = .{ .use = use, .target = switch (target) {
+                .address => target,
+                .name => |n| .{ .name = self.copyName(i, n) },
+                .http => |h| .{ .http = .{ .address = h.address, .name = self.copyName(i, h.name) } },
+            } };
+        }
+        self.count += 1;
+        const port: ?u16 = switch (target) {
+            .address => |a| a.getPort(),
+            .http => |h| h.address.getPort(),
+            .name => null,
+        };
+        for (self.refuse) |r| {
+            if (r.use != use) continue;
+            if (r.port == null or r.port == port) return false;
+        }
+        return true;
+    }
+
+    fn copyName(self: *TestPolicy, i: usize, n: []const u8) []const u8 {
+        const len = @min(n.len, self.names[i].len);
+        @memcpy(self.names[i][0..len], n[0..len]);
+        return self.names[i][0..len];
+    }
+
+    /// Fails unless the calls recorded are `want`, in order; prints both.
+    pub fn expectCalls(self: *const TestPolicy, want: []const Want) !void {
+        const got = self.recorded();
+        var ok = got.len == want.len and self.count == got.len;
+        if (ok) for (got, want) |g, w| {
+            if (!matches(g, w)) ok = false;
+        };
+        if (ok) return;
+        std.debug.print("network check: expected {d} calls, saw {d}\n", .{ want.len, self.count });
+        for (want) |w| std.debug.print("  want {t} {s} port {?d}\n", .{ w.use, w.text, w.port });
+        for (got) |g| switch (g.target) {
+            .address => |a| std.debug.print("  saw  {t} {f}\n", .{ g.use, a }),
+            .name => |n| std.debug.print("  saw  {t} name {s}\n", .{ g.use, n }),
+            .http => |h| std.debug.print("  saw  {t} {f} for {s}\n", .{ g.use, h.address, h.name }),
+        };
+        return error.TestExpectedEqual;
+    }
+
+    fn matches(g: Call, w: Want) bool {
+        if (g.use != w.use) return false;
+        const addr = switch (g.target) {
+            .address => |a| a,
+            .http => |h| h.address,
+            .name => |n| return std.mem.eql(u8, n, w.text),
+        };
+        if (w.port) |p| {
+            if (addr.getPort() != p) return false;
+        } else if (addr.getPort() == 0) return false;
+        const parsed = std.Io.net.IpAddress.parse(w.text, addr.getPort()) catch return false;
+        return parsed.eql(&addr);
+    }
+};
+
 const testing = std.testing;
 
 test "Host.init: stdio fds pre-populated at 0/1/2 with default rights" {
@@ -508,4 +672,40 @@ test "Host.deinit: leak-clean with un-materialized pending preopens" {
     try h.addPendingPreopen("/tmp", "/t");
     try h.addPendingPreopen("/var", "/v");
     h.deinit();
+}
+
+test "NetworkIo.check: io first, then the form, then the host's check" {
+    const net = std.Io.net;
+    var policy: TestPolicy = .{};
+    var host: Host = .{ .alloc = testing.allocator, .allow_network = true, .network_check = policy.check() };
+    const nio = try host.network();
+    const lo80 = try net.IpAddress.parse("127.0.0.1", 80);
+    try testing.expectError(error.NoHostIo, nio.check(.tcp_connect, lo80));
+    try policy.expectCalls(&.{});
+
+    host.io = testing.io;
+    try testing.expectError(error.InvalidArgument, nio.check(.tcp_connect, try net.IpAddress.parse("::ffff:127.0.0.1", 80)));
+    try policy.expectCalls(&.{});
+    try testing.expect((try nio.check(.tcp_connect, lo80)).address.eql(&lo80));
+    policy.refuse = &.{.{ .use = .tcp_connect, .port = 80 }};
+    try testing.expectError(error.AccessDenied, nio.check(.tcp_connect, lo80));
+    try policy.expectCalls(&.{ .{ .use = .tcp_connect, .text = "127.0.0.1", .port = 80 }, .{ .use = .tcp_connect, .text = "127.0.0.1", .port = 80 } });
+
+    host.network_check = null;
+    try testing.expect((try nio.check(.tcp_connect, lo80)).address.eql(&lo80));
+}
+
+test "allowsPeer: with no check every peer, in any form; with one, refused forms without asking" {
+    const net = std.Io.net;
+    var host: Host = .{ .alloc = testing.allocator };
+    const forms = [_]net.IpAddress{ try net.IpAddress.parse("::ffff:1.2.3.4", 5), try net.IpAddress.parse("::2", 5), try net.IpAddress.parse("0.0.0.0", 68) };
+    for (forms) |a| try testing.expect(allowsPeer(&host, .tcp_accept, a));
+
+    var policy: TestPolicy = .{ .refuse = &.{.{ .use = .tcp_accept, .port = 7 }} };
+    host.network_check = policy.check();
+    for (forms) |a| try testing.expect(!allowsPeer(&host, .tcp_accept, a));
+    try policy.expectCalls(&.{});
+    try testing.expect(!allowsPeer(&host, .tcp_accept, try net.IpAddress.parse("127.0.0.1", 7)));
+    try testing.expect(allowsPeer(&host, .tcp_accept, try net.IpAddress.parse("127.0.0.1", 8)));
+    try policy.expectCalls(&.{ .{ .use = .tcp_accept, .text = "127.0.0.1", .port = 7 }, .{ .use = .tcp_accept, .text = "127.0.0.1", .port = 8 } });
 }

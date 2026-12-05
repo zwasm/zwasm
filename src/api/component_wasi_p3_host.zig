@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`.
+// FILE-SIZE-EXEMPT: (cap=2560) the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`. 2026-12-05 +298 for the tests that a network check refuses 0.3 bind, listen, connect and the peers accept drops, and that UDP and name lookup refuse while one is set (#712).
 //! WASI **0.3** (P3) host layer — fs3 / sock3 trampolines, the
 //! async-lowered binding table, and the classifier's P3 arm registration
 //! (ADR-0207 (c); file name reserved by ADR-0190). The http3 trampolines are
@@ -869,6 +869,9 @@ fn sock3TcpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const nio = ctxNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
+    // As in 0.2, a host without io fails to the embedder before the address
+    // is judged.
+    _ = nio.io() catch |e| return writeSock3UnitResult(mem, retptr, e);
     p2sock.checkTcpBindAddress(addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.startBind(nio, addr) catch |e| return writeSock3UnitResult(mem, retptr, e);
     sock.finishBind() catch |e| return writeSock3UnitResult(mem, retptr, e);
@@ -886,12 +889,17 @@ fn sock3TcpConnect(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
         try writeSock3UnitResult(mem, retptr, error.InvalidArgument);
         return SUBTASK_RETURNED;
     };
-    p2sock.checkTcpRemoteAddress(addr) catch |e| {
+    const sock = try sock3TcpSelf(ctx, self);
+    const nio = ctxNetwork(ctx) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
-    const sock = try sock3TcpSelf(ctx, self);
-    const nio = ctxNetwork(ctx) catch |e| {
+    // The grant, then io, then the address form, as in 0.2.
+    _ = nio.io() catch |e| {
+        try writeSock3UnitResult(mem, retptr, e);
+        return SUBTASK_RETURNED;
+    };
+    p2sock.checkTcpRemoteAddress(addr) catch |e| {
         try writeSock3UnitResult(mem, retptr, e);
         return SUBTASK_RETURNED;
     };
@@ -1392,6 +1400,11 @@ fn sock3UdpReceive(caller: *Caller, self: u32, retptr: u32) WasiP2Error!u32 {
         try writeSock3Err(mem, retptr, 4, error.InvalidState);
         return SUBTASK_RETURNED;
     }
+    // Refused before parking, so an empty queue does not wait for a datagram.
+    wasi_host.refuseUnwired(ctx.host) catch |e| {
+        try writeSock3Err(mem, retptr, 4, e);
+        return SUBTASK_RETURNED;
+    };
     if (sock.readyIn() catch false) {
         try sock3UdpReceiveComplete(ctx, rep, retptr);
         return SUBTASK_RETURNED;
@@ -1415,6 +1428,8 @@ fn sock3UdpReceive(caller: *Caller, self: u32, retptr: u32) WasiP2Error!u32 {
 /// Shared by the eager (data already queued) and parked-completion paths.
 fn sock3UdpReceiveComplete(ctx: *WasiP2Ctx, rep: u32, retptr: u32) WasiP2Error!void {
     const mem = try ctx.memory();
+    // A check set while the receive was parked. The datagram stays queued.
+    wasi_host.refuseUnwired(ctx.host) catch |e| return writeSock3Err(mem, retptr, 4, e);
     const sock = try ctxUdpSocket(ctx, rep);
     const buf_ptr = try ctx.reallocGuest(65536, 1);
     const buf = try mem.sliceAt(buf_ptr, 65536);
@@ -1882,6 +1897,15 @@ test "with the network grant and no Host.io, 0.3 tcp.connect, tcp.bind and resol
     @memcpy(mem.slice()[640..649], "127.0.0.1");
     try testing.expectError(error.NoHostIo, sock3ResolveAddresses(&caller, 640, 9, 64));
     try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
+    // An address `wasi:sockets` calls invalid does not hide the missing io.
+    try testing.expectError(error.NoHostIo, sock3CallFlat(sock3TcpBind, &caller, tcp, try std.Io.net.IpAddress.parse("224.0.0.1", 0), 64));
+    try sock3WriteAddrVariant(mem, 516, try std.Io.net.IpAddress.parse("0.0.0.0", 9));
+    try testing.expectError(error.NoHostIo, sock3TcpConnect(&caller, 512, 64));
+    try testing.expectEqual(@as(u8, 0xAA), try mem.read(u8, 64));
+    // Nor the missing grant.
+    host.allow_network = false;
+    _ = try sock3TcpConnect(&caller, 512, 64);
+    try testing.expectEqualSlices(u8, &.{ 1, sockErrToFs3Code(error.AccessDenied) }, &.{ try mem.read(u8, 64), try mem.read(u8, 68) });
 }
 
 test "after the network grant is revoked, what was opened while it held keeps working on 0.3" {
@@ -2042,8 +2066,8 @@ const sock3_tcp_remote_forms = sock3_tcp_bind_forms ++ [_]Sock3Form{ .{ .text = 
 const sock3_udp_bind_forms = [_]Sock3Form{ .{ .text = "::ffff:127.0.0.1" }, .{ .text = "::7f00:1" }, .{ .text = "224.0.0.1" }, .{ .text = "255.255.255.255" } };
 const sock3_udp_remote_forms = sock3_udp_bind_forms ++ [_]Sock3Form{ .{ .text = "0.0.0.0" }, .{ .text = "::" }, .{ .text = "127.0.0.1", .port_zero = true } };
 
-/// Runs `body` in the rig of the grant tests above, with the grant held and a
-/// Threaded io.
+/// Runs `body` in the rig of the grant tests above, with the grant held, a
+/// Threaded io, and the `cabi_realloc` UDP receive's buffer needs.
 fn withSock3Rig(body: fn (*Caller, *WasiP2Ctx, Memory, std.Io) anyerror!void) !void {
     const testing = std.testing;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -2056,13 +2080,21 @@ fn withSock3Rig(body: fn (*Caller, *WasiP2Ctx, Memory, std.Io) anyerror!void) !v
     defer ctx.deinit();
     var eng = try Engine.init(testing.allocator, .{});
     defer eng.deinit();
-    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    // Two pages of memory and a `cabi_realloc` that answers 1024.
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00" ++
+        "\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f" ++
+        "\x03\x02\x01\x00" ++
+        "\x05\x03\x01\x00\x02" ++
+        "\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00" ++
+        "\x0a\x07\x01\x05\x00\x41\x80\x08\x0b");
     defer mod.deinit();
     var lk = eng.linker();
     defer lk.deinit();
     var inst = try lk.instantiate(&mod, .{});
     defer inst.deinit();
     ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    installP3Hooks(&ctx);
     var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
     try body(&caller, &ctx, try ctx.memory(), threaded.io());
 }
@@ -2214,6 +2246,295 @@ test "0.3 udp send answers invalid-argument for each address form wasi:sockets c
             var buf: [8]u8 = undefined;
             const got = try sock.receiveFrom(io, &buf);
             try std.testing.expectEqualStrings("ctl", buf[0..got.n]);
+        }
+    }.body);
+}
+
+/// Whether the 0.3 result at `retptr` is `err(e)`. Prints it when not.
+fn sock3ExpectErr(mem: Memory, retptr: u32, e: anyerror) !void {
+    const disc = try mem.read(u8, retptr);
+    const code = try mem.read(u8, retptr + 4);
+    if (disc == 1 and code == sockErrToFs3Code(e)) return;
+    std.debug.print("result {d}, code {d}; want err({t})\n", .{ disc, code, e });
+    return error.TestExpectedEqual;
+}
+
+/// A 0.3 listener on 127.0.0.1, its port and its accept stream.
+fn sock3Listener(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory) !struct { handle: u32, port: u16, accepts: u32 } {
+    const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const h = try sock3New(sock3TcpCreate, caller, mem, lo0);
+    try sock3CallFlat(sock3TcpBind, caller, h, lo0, 16);
+    try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+    try sock3TcpListen(caller, h, 16);
+    try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+    return .{ .handle = h, .port = (try (try sock3TcpSelf(ctx, h)).localAddress()).getPort(), .accepts = try mem.read(u32, 20) };
+}
+
+/// Peers connected to 127.0.0.1:`port` from a host with no check, so they ask nothing.
+const Sock3Peers = struct {
+    plain: wasi_host.Host,
+    socks: [max_peers]p2sock.TcpSocket = undefined,
+    n: usize = 0,
+
+    const max_peers = p2sock.max_refused_per_call + 2;
+
+    fn init(io: std.Io) Sock3Peers {
+        return .{ .plain = .{ .alloc = std.testing.allocator, .allow_network = true, .io = io } };
+    }
+
+    fn deinit(self: *Sock3Peers) void {
+        for (self.socks[0..self.n]) |*sock| sock.deinit(self.plain.io.?);
+    }
+
+    /// Connects one more peer and answers its local port.
+    fn connect(self: *Sock3Peers, port: u16) !u16 {
+        const nio = try self.plain.network();
+        self.socks[self.n] = p2sock.TcpSocket.create(nio, .ipv4);
+        self.n += 1;
+        const sock = &self.socks[self.n - 1];
+        try sock.startConnect(nio, try std.Io.net.IpAddress.parse("127.0.0.1", port));
+        try sock.finishConnect();
+        return (try sock.localAddress()).getPort();
+    }
+};
+
+fn sock3WaitReadable(sock: *p2sock.TcpSocket, io: std.Io) !void {
+    var attempts: u32 = 0;
+    while (!(try sock.ready(p2sock.POLL_IN))) : (attempts += 1) {
+        if (attempts == 1000) return error.Timeout;
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    }
+}
+
+/// The remote port of the 0.3 socket whose handle the accept stream wrote at `at`.
+fn sock3AcceptedPort(ctx: *WasiP2Ctx, mem: Memory, at: u32) !u16 {
+    return (try (try sock3TcpSelf(ctx, try mem.read(u32, at))).remoteAddress()).getPort();
+}
+
+test "with a network check set, 0.3 bind and listen it refuses answer access-denied, and the socket keeps its state" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .tcp_bind }} };
+            ctx.host.network_check = policy.check();
+            const a = try sock3New(sock3TcpCreate, caller, mem, lo0);
+            try sock3CallFlat(sock3TcpBind, caller, a, lo0, 16);
+            try sock3ExpectErr(mem, 16, error.AccessDenied);
+            try std.testing.expectEqual(p2sock.TcpState.unbound, (try sock3TcpSelf(ctx, a)).state);
+            try policy.expectCalls(&.{.{ .use = .tcp_bind, .text = "127.0.0.1" }});
+
+            // listen on a bound socket asks with the port bind resolved.
+            policy = .{ .refuse = &.{.{ .use = .tcp_listen }} };
+            const b = try sock3New(sock3TcpCreate, caller, mem, lo0);
+            try sock3CallFlat(sock3TcpBind, caller, b, lo0, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            try sock3TcpListen(caller, b, 16);
+            try sock3ExpectErr(mem, 16, error.AccessDenied);
+            const sock = try sock3TcpSelf(ctx, b);
+            try std.testing.expectEqual(p2sock.TcpState.bound, sock.state);
+            const port = (try sock.localAddress()).getPort();
+            try policy.expectCalls(&.{ .{ .use = .tcp_bind, .text = "127.0.0.1" }, .{ .use = .tcp_listen, .text = "127.0.0.1", .port = port } });
+            try p2sock.expectNotListening(io, try std.Io.net.IpAddress.parse("127.0.0.1", port));
+        }
+    }.body);
+}
+
+test "with a network check set, a 0.3 listen on an unbound socket asks tcp_bind and tcp_listen with the wildcard before any OS call" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            var policy: wasi_host.TestPolicy = .{};
+            ctx.host.network_check = policy.check();
+            const want = [_]wasi_host.TestPolicy.Want{ .{ .use = .tcp_bind, .text = "0.0.0.0" }, .{ .use = .tcp_listen, .text = "0.0.0.0" } };
+            const ok = try sock3New(sock3TcpCreate, caller, mem, lo0);
+            try sock3TcpListen(caller, ok, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            try policy.expectCalls(&want);
+
+            for ([_]wasi_host.NetworkUse{ .tcp_bind, .tcp_listen }, 1..) |use, n| {
+                policy = .{ .refuse = &.{.{ .use = use }} };
+                const h = try sock3New(sock3TcpCreate, caller, mem, lo0);
+                try sock3TcpListen(caller, h, 16);
+                try sock3ExpectErr(mem, 16, error.AccessDenied);
+                try std.testing.expectEqual(p2sock.TcpState.unbound, (try sock3TcpSelf(ctx, h)).state);
+                try sock3TcpLocalAddress(caller, h, 32);
+                try sock3ExpectErr(mem, 32, error.InvalidState);
+                try policy.expectCalls(want[0..n]);
+            }
+        }
+    }.body);
+}
+
+test "with a network check set, a 0.3 connect from a bound socket it refuses leaves the socket bound, and a later allowed one connects from the same port" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            // The listener is the host's own, so it asks nothing.
+            var plain: wasi_host.Host = .{ .alloc = std.testing.allocator, .allow_network = true, .io = io };
+            const pnio = try plain.network();
+            var listener = p2sock.TcpSocket.create(pnio, .ipv4);
+            defer listener.deinit(io);
+            try listener.startBind(pnio, try std.Io.net.IpAddress.parse("127.0.0.1", 0));
+            try listener.finishBind();
+            try listener.startListen(pnio);
+            try listener.finishListen();
+            const target = try listener.localAddress();
+
+            var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .tcp_connect }} };
+            ctx.host.network_check = policy.check();
+            const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            const h = try sock3New(sock3TcpCreate, caller, mem, lo0);
+            try sock3CallFlat(sock3TcpBind, caller, h, lo0, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const sock = try sock3TcpSelf(ctx, h);
+            const local = (try sock.localAddress()).getPort();
+            try mem.write(@as(u32, 512), h);
+            try sock3WriteAddrVariant(mem, 516, target);
+            _ = try sock3TcpConnect(caller, 512, 16);
+            try sock3ExpectErr(mem, 16, error.AccessDenied);
+            try std.testing.expectEqual(p2sock.TcpState.bound, sock.state);
+            try std.testing.expect(!try listener.ready(p2sock.POLL_IN));
+            try policy.expectCalls(&.{ .{ .use = .tcp_bind, .text = "127.0.0.1" }, .{ .use = .tcp_connect, .text = "127.0.0.1", .port = target.getPort() } });
+
+            policy.refuse = &.{};
+            _ = try sock3TcpConnect(caller, 512, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            try sock3WaitReadable(&listener, io);
+            var accepted = try listener.accept(io, &plain);
+            defer accepted.deinit(io);
+            try std.testing.expectEqual(local, (try accepted.remoteAddress()).getPort());
+        }
+    }.body);
+}
+
+test "with a network check set, a 0.3 accept stream drops the peers it refuses, read at once or parked" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            var abc: ctx_mod.AsyncBuiltinCtx = .{ .ctx = ctx, .type_index = 0 };
+            var copy_caller: Caller = .{ .rt = caller.rt, .host_data = &abc };
+            const l = try sock3Listener(caller, ctx, mem);
+            var peers: Sock3Peers = .init(io);
+            defer peers.deinit();
+            var rules: [2]wasi_host.TestPolicy.Rule = undefined;
+            var policy: wasi_host.TestPolicy = .{ .refuse = rules[0..1] };
+            ctx.host.network_check = policy.check();
+
+            // Read at once: A refused, B allowed, one element.
+            rules[0] = .{ .use = .tcp_accept, .port = try peers.connect(l.port) };
+            const b = try peers.connect(l.port);
+            try sock3WaitReadable(try sock3TcpSelf(ctx, l.handle), io);
+            try std.testing.expectEqual((async_mod.ReturnCode{ .completed = 1 }).encode(), try ctx_mod.p2StreamFutureCopy(&copy_caller, l.accepts, 600, 4));
+            try std.testing.expectEqual(b, try sock3AcceptedPort(ctx, mem, 600));
+
+            // Parked first, then A and B connect: completes with B alone.
+            try std.testing.expectEqual((async_mod.ReturnCode{ .blocked = {} }).encode(), try ctx_mod.p2StreamFutureCopy(&copy_caller, l.accepts, 600, 4));
+            rules[1] = .{ .use = .tcp_accept, .port = try peers.connect(l.port) };
+            policy.refuse = &rules;
+            const b2 = try peers.connect(l.port);
+            try sock3WaitReadable(try sock3TcpSelf(ctx, l.handle), io);
+            _ = try ctx.pollBlockedSockets();
+            const ev = (try ctx.streams.get(l.accepts)).takePendingEvent().?;
+            try std.testing.expectEqual((async_mod.ReturnCode{ .completed = 1 }).encode(), ev.payload);
+            try std.testing.expectEqual(b2, try sock3AcceptedPort(ctx, mem, 600));
+        }
+    }.body);
+}
+
+test "with a network check set, a parked 0.3 accept stays parked past max_refused_per_call refused peers, and the next round delivers the allowed one" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            var abc: ctx_mod.AsyncBuiltinCtx = .{ .ctx = ctx, .type_index = 0 };
+            var copy_caller: Caller = .{ .rt = caller.rt, .host_data = &abc };
+            const l = try sock3Listener(caller, ctx, mem);
+            try std.testing.expectEqual((async_mod.ReturnCode{ .blocked = {} }).encode(), try ctx_mod.p2StreamFutureCopy(&copy_caller, l.accepts, 600, 4));
+
+            var peers: Sock3Peers = .init(io);
+            defer peers.deinit();
+            var rules: [p2sock.max_refused_per_call + 1]wasi_host.TestPolicy.Rule = undefined;
+            for (&rules) |*r| r.* = .{ .use = .tcp_accept, .port = try peers.connect(l.port) };
+            const allowed = try peers.connect(l.port);
+            var policy: wasi_host.TestPolicy = .{ .refuse = &rules };
+            ctx.host.network_check = policy.check();
+
+            try sock3WaitReadable(try sock3TcpSelf(ctx, l.handle), io);
+            _ = try ctx.pollBlockedSockets();
+            try std.testing.expect((try ctx.streams.get(l.accepts)).takePendingEvent() == null);
+            try std.testing.expectEqual(@as(usize, p2sock.max_refused_per_call), policy.count);
+            _ = try ctx.pollBlockedSockets();
+            const ev = (try ctx.streams.get(l.accepts)).takePendingEvent().?;
+            try std.testing.expectEqual((async_mod.ReturnCode{ .completed = 1 }).encode(), ev.payload);
+            try std.testing.expectEqual(allowed, try sock3AcceptedPort(ctx, mem, 600));
+        }
+    }.body);
+}
+
+test "while a network check is set, 0.3 UDP and resolve-addresses are refused, even when the check would allow them" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            const rx = try sock3New(sock3UdpCreate, caller, mem, lo0);
+            try sock3CallFlat(sock3UdpBind, caller, rx, lo0, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const rx_sock = try sock3UdpSelf(ctx, rx);
+            const q = (try rx_sock.localAddress()).getPort();
+            var policy: wasi_host.TestPolicy = .{};
+            // An empty queue is refused at once, not parked until a datagram arrives.
+            ctx.host.network_check = policy.check();
+            try std.testing.expectEqual(SUBTASK_RETURNED, try sock3UdpReceive(caller, rx, 96));
+            try sock3ExpectErr(mem, 96, error.AccessDenied);
+            try std.testing.expectEqual(@as(u32, 0), ctx.blocked_udp_receives.count());
+            // A receive parked before the check is set is refused when it
+            // completes, and the datagram stays queued.
+            ctx.host.network_check = null;
+            const parked = try sock3UdpReceive(caller, rx, 200);
+            try std.testing.expect(parked != SUBTASK_RETURNED);
+            ctx.host.network_check = policy.check();
+            var plain: wasi_host.Host = .{ .alloc = std.testing.allocator, .allow_network = true, .io = io };
+            var tx = p2sock.UdpSocket.create(try plain.network(), .ipv4);
+            defer tx.deinit(io);
+            try tx.sendTo(try plain.network(), try std.Io.net.IpAddress.parse("127.0.0.1", q), "dgram");
+            var attempts: u32 = 0;
+            while (!(try rx_sock.readyIn())) : (attempts += 1) {
+                if (attempts == 1000) return error.Timeout;
+                try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+            }
+            try std.testing.expect(try ctx.pollBlockedUdpReceives());
+            const ev = (try ctx.streams.get(parked >> 4)).takePendingEvent().?;
+            try std.testing.expectEqual(@as(u32, @backingInt(async_mod.SubtaskState.returned)), ev.payload);
+            try sock3ExpectErr(mem, 200, error.AccessDenied);
+            try std.testing.expect(try rx_sock.readyIn());
+            ctx.host.network_check = null;
+            @memcpy(try mem.sliceAt(256, 3), "out");
+            @memcpy(mem.slice()[640..649], "127.0.0.1");
+
+            for ([_]?wasi_host.NetworkCheck{ policy.check(), null }) |check| {
+                ctx.host.network_check = check;
+                const want_err: ?anyerror = if (check == null) null else error.AccessDenied;
+                const u = try sock3New(sock3UdpCreate, caller, mem, lo0);
+                try sock3CallFlat(sock3UdpBind, caller, u, lo0, 32);
+                const c = try sock3New(sock3UdpCreate, caller, mem, lo0);
+                try sock3CallFlat(sock3UdpConnect, caller, c, try std.Io.net.IpAddress.parse("127.0.0.1", q), 48);
+                // Spilled send args: self@0, data ptr@4, len@8, has-remote@12, remote@16.
+                try mem.write(@as(u32, 512), try sock3New(sock3UdpCreate, caller, mem, lo0));
+                try mem.write(@as(u32, 516), @as(u32, 256));
+                try mem.write(@as(u32, 520), @as(u32, 3));
+                try mem.write(@as(u32, 524), @as(u8, 1));
+                try sock3WriteAddrVariant(mem, 528, try std.Io.net.IpAddress.parse("127.0.0.1", 9));
+                _ = try sock3UdpSend(caller, 512, 64);
+                try std.testing.expectEqual(SUBTASK_RETURNED, try sock3UdpReceive(caller, rx, 96));
+                // The refused receive left the datagram queued for the allowed
+                // one; read before the lookup's list reuses the buffer.
+                if (want_err == null) try std.testing.expectEqualStrings("dgram", try mem.sliceAt(try mem.read(u32, 100), try mem.read(u32, 104)));
+                _ = try sock3ResolveAddresses(caller, 640, 9, 160);
+                for ([_]u32{ 32, 48, 64, 96 }) |r| {
+                    if (want_err) |e| try sock3ExpectErr(mem, r, e) else try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, r));
+                }
+                // ip-name-lookup's own error-code: access-denied = 0.
+                if (want_err != null)
+                    try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, &.{ try mem.read(u8, 160), try mem.read(u8, 164) })
+                else
+                    try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 160));
+            }
+            try std.testing.expectEqual(@as(usize, 0), policy.count);
         }
     }.body);
 }
