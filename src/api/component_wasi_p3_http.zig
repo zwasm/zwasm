@@ -847,6 +847,7 @@ fn http3PerformSend(self: *WasiP2Ctx, pcs: *PendingClientSend) WasiP2Error!void 
         // `internal-error(none)` / `HTTP-response-content-coding(none)`.
         error.HttpFailed => return fail.code(self, mem, pcs, req, 38),
         error.HttpResponseContentCoding => return fail.code(self, mem, pcs, req, 32),
+        error.HttpRequestDenied => return fail.code(self, mem, pcs, req, 15),
         else => |oe| return oe,
     };
     var contents: ?u32 = null;
@@ -1562,6 +1563,26 @@ test "a 0.3 send parked with the grant is refused when the grant is revoked befo
     try testing.expectEqual(@as(u8, 1), try mem.read(u8, 128));
     try testing.expectEqual(@as(u8, 15), try mem.read(u8, 136));
     try testing.expectEqualStrings("", ep.request());
+}
+
+test "while a network check is set, a 0.3 send is refused with HTTP-request-denied, even when the check would allow it, and nothing connects" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    const mem = try ctx.memory();
+    var policy: wasi_host.TestPolicy = .{};
+    rig.host.network_check = policy.check();
+    const ep = try RawEndpoint.start(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+    _ = try http3ClientSend(rig.caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 128);
+    _ = try pollPendingClientSends(ctx);
+    ep.stop();
+    try testing.expectEqual(@as(u8, 1), try mem.read(u8, 128));
+    try testing.expectEqual(@as(u8, 15), try mem.read(u8, 136));
+    try ep.expectConnections("127.0.0.1", 0);
+    try testing.expectEqual(@as(usize, 0), policy.count);
 }
 
 test "with the grant and no Host.io, a 0.3 client.send parks and its exchange fails to the embedder" {

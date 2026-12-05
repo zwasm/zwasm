@@ -31,6 +31,16 @@ zones (ADR-0024 D-3), and any release may change or remove what is in them
 without notice. If you depend on one of them, open an issue naming what the
 facade is missing.
 
+`Linker.wasi_host` points to a `wasi.Host`, so its `network_check` field, and
+`NetworkCheck`, `NetworkUse` and `NetworkTarget`, are covered as facade types.
+The check acts only on a component's network calls, and a component runs on
+the `Host` passed to `feature.component.host.open`, which this page does not
+cover; a core module's WASI has no socket, so a check set on
+`Linker.wasi_host` changes nothing a guest can do. Adding a `NetworkUse` member
+is not a breaking change; a new `NetworkTarget` variant is. The callback is
+asked after `allow_network` grants an operation, and `false` refuses it; its
+contract is the doc comment on `NetworkCheck`.
+
 ## Types
 
 All values are `union(enum)` / `struct` re-exported from

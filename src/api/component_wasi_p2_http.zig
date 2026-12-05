@@ -348,6 +348,10 @@ fn http2FutureResponseGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!v
             try mem.write(retptr + 16, @as(u8, 1));
             return writeErrorCode(ctx, mem, retptr + 24, EC_HTTP_RESPONSE_CONTENT_CODING, null);
         },
+        error.HttpRequestDenied => {
+            try mem.write(retptr + 16, @as(u8, 1));
+            return writeErrorCode(ctx, mem, retptr + 24, EC_HTTP_REQUEST_DENIED, null);
+        },
         else => |oe| return oe,
     };
     // 0.2 `future-trailers` answers none (#704 left it here).
@@ -550,14 +554,6 @@ fn runHttpGuestOutcome(mode: []const u8, allow_network: bool, serve: bool, inspe
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/wasip2_http/http-get.wasm", testing.allocator, .limited(1 << 20));
-    defer testing.allocator.free(bytes);
-    var eng = try Engine.init(testing.allocator, .{});
-    defer eng.deinit();
-    var host = try wasi_host.Host.init(testing.allocator);
-    defer host.deinit();
-    host.io = io;
-    host.allow_network = allow_network;
     var endpoint: ?*HttpEndpoint = null;
     defer if (endpoint) |e| e.stop();
     var addr_buf: [32]u8 = undefined;
@@ -565,6 +561,21 @@ fn runHttpGuestOutcome(mode: []const u8, allow_network: bool, serve: bool, inspe
         endpoint = try HttpEndpoint.start(io, null);
         break :blk try std.mem.print(&addr_buf, "127.0.0.1:{d}", .{endpoint.?.port});
     } else "127.0.0.1:9";
+    return runHttpGuestAt(io, mode, .{ .allow_network = allow_network }, addr, inspect);
+}
+
+/// The guest run of `runHttpGuestOutcome`, sending to `addr` from a host with
+/// `grant`'s two network fields.
+fn runHttpGuestAt(io: std.Io, mode: []const u8, grant: struct { allow_network: bool, network_check: ?wasi_host.NetworkCheck = null }, addr: []const u8, inspect: ?*const fn (*const State) anyerror!void) !Outcome {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/wasip2_http/http-get.wasm", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    host.allow_network = grant.allow_network;
+    host.network_check = grant.network_check;
     try host.setEnvs(&.{"HTTP_ENDPOINT"}, &.{addr});
     try host.setArgs(&.{ "http-get", mode });
     var capture: std.ArrayList(u8) = .empty;
@@ -587,6 +598,24 @@ test "wasi:http@0.2: without the network grant handle returns HTTP-request-denie
     const out = try runHttpGuest("get", false, false);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("handle: ErrorCode::HttpRequestDenied\n", out);
+}
+
+test "wasi:http@0.2: while a network check is set, get answers HTTP-request-denied, even when the check would allow it, and nothing connects" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ep = try RawEndpoint.start(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    var addr_buf: [32]u8 = undefined;
+    var policy: wasi_host.TestPolicy = .{};
+    const r = try runHttpGuestAt(io, "get", .{ .allow_network = true, .network_check = policy.check() }, try std.mem.print(&addr_buf, "127.0.0.1:{d}", .{ep.port}), null);
+    defer testing.allocator.free(r.out);
+    if (r.err) |e| return e;
+    ep.stop();
+    try testing.expectEqualStrings("get: ErrorCode::HttpRequestDenied\n", r.out);
+    try ep.expectConnections("127.0.0.1", 0);
+    try testing.expectEqual(@as(usize, 0), policy.count);
 }
 
 test "wasi:http@0.2: handle refuses a scheme other than http rather than send it in the clear" {

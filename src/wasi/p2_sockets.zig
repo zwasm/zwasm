@@ -40,6 +40,8 @@ const posix = std.posix;
 const net = std.Io.net;
 const host_mod = @import("host.zig");
 const NetworkIo = host_mod.NetworkIo;
+const NetworkUse = host_mod.NetworkUse;
+const CheckedAddress = host_mod.CheckedAddress;
 
 /// `wasi:sockets/network` `error-code` — spec-pinned ordinals 0–20
 /// (sockets.wit `enum error-code` declaration order).
@@ -111,6 +113,12 @@ pub const TcpState = enum { unbound, bind_started, bound, connect_started, conne
 /// stdlib's `default_kernel_backlog`).
 const default_backlog: u31 = 128;
 
+/// How many refused peers one accept or receive drops before it answers as if
+/// nothing was ready (ADR-0238 point 3). The per-round handle cap of
+/// `pollBlockedSockets` is the same 64, and two calls clear a full default
+/// backlog.
+pub const max_refused_per_call: u32 = 64;
+
 /// TCP bind honouring the WIT `bind` contract: TIME_WAIT rebind ok,
 /// live-listener rebind rejected with address-in-use.
 ///
@@ -126,26 +134,35 @@ const default_backlog: u31 = 128;
 /// path binds with the AFD REUSE share type even when
 /// `reuse_address = false`, which lets a second bind on a live listener
 /// wrongly succeed (see the AFD section below).
-fn bindStream(addr: net.IpAddress) !net.Socket {
-    if (builtin.os.tag == .windows) return winBindStream(addr);
-    return posixBindStream(addr);
+fn bindStream(c: CheckedAddress) !net.Socket {
+    if (builtin.os.tag == .windows) return winBindStream(c);
+    return posixBindStream(c);
 }
 
-/// The OS listen on a socket `bindStream` bound. On failure the socket stays
-/// bound and open, owned by the caller.
-fn listenBound(sock: net.Socket, backlog: u31) !net.Server {
+/// The OS listen on a socket `bindStream` bound; `checked` is the `tcp_listen`
+/// answer, taken so that no caller listens unasked. On failure the socket
+/// stays bound and open, owned by the caller.
+fn listenBound(sock: net.Socket, checked: CheckedAddress, backlog: u31) !net.Server {
     if (builtin.os.tag == .windows) {
-        try winAfdListen(sock.handle, backlog);
+        try winAfdListen(sock.handle, checked, backlog);
         return .{ .socket = sock, .options = .{ .mode = .stream, .protocol = .tcp } };
     }
-    return posixListenBound(sock, backlog);
+    return posixListenBound(sock, checked, backlog);
 }
 
-/// 0.2's `start-listen`: bind and listen back to back.
-fn listenReuseAddr(io: std.Io, addr: net.IpAddress, backlog: u31) !net.Server {
-    const sock = try bindStream(addr);
-    errdefer sock.close(io);
-    return listenBound(sock, backlog);
+/// The wildcard address of `family`, port 0: what an implicit bind binds.
+fn anyAddress(family: AddressFamily) net.IpAddress {
+    return switch (family) {
+        .ipv4 => .{ .ip4 = net.Ip4Address.parse("0.0.0.0", 0) catch unreachable },
+        .ipv6 => .{ .ip6 = net.Ip6Address.parse("::", 0) catch unreachable },
+    };
+}
+
+/// The std stream connect. The socket is not IPv6-only (std's
+/// `ConnectOptions` has no `ip6_only`), and the address is never IPv4-mapped
+/// because `NetworkIo.check` refuses that form.
+fn connectStream(io: std.Io, c: CheckedAddress) !net.Stream {
+    return c.address.connect(io, .{ .mode = .stream, .protocol = .tcp });
 }
 
 /// POSIX raw socket + SO_REUSEADDR-only + bind; the port is resolved by
@@ -154,7 +171,8 @@ fn listenReuseAddr(io: std.Io, addr: net.IpAddress, backlog: u31) !net.Server {
 /// `posixConnectBound` are ADR-0070's phase-C amendment, whose row names them
 /// by their earlier names `posixListen` and `rawBoundConnect`. No CLOEXEC: the
 /// portable c surface has no SOCK_CLOEXEC, and zwasm never execs.
-fn posixBindStream(addr: net.IpAddress) !net.Socket {
+fn posixBindStream(c: CheckedAddress) !net.Socket {
+    const addr = c.address;
     const af: c_uint = switch (addr) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -184,7 +202,8 @@ fn posixBindStream(addr: net.IpAddress) !net.Socket {
 /// `listen` on a `posixBindStream` socket, wrapped as a `net.Server` (the fd
 /// then plugs into the stdlib accept path, whose `AcceptOptions` is `void`
 /// on POSIX).
-fn posixListenBound(sock: net.Socket, backlog: u31) !net.Server {
+fn posixListenBound(sock: net.Socket, checked: CheckedAddress, backlog: u31) !net.Server {
+    _ = checked;
     switch (posix.errno(posix.system.listen(sock.handle, @intCast(backlog)))) {
         .SUCCESS => {},
         .ADDRINUSE => return error.AddressInUse,
@@ -201,9 +220,12 @@ fn posixListenBound(sock: net.Socket, backlog: u31) !net.Server {
 pub const TcpSocket = struct {
     family: AddressFamily,
     state: TcpState = .unbound,
-    /// Stored by start-bind; the OS bind executes inside start-listen
-    /// (see the Phase-2 DIVERGENCE note in the module docstring).
+    /// What `local-address` reports while bound: the address start-bind
+    /// stored, then the one the OS bind resolved.
     bound_addr: ?net.IpAddress = null,
+    /// The `tcp_bind` answer for the address start-bind stored; the OS bind
+    /// takes it (in 0.2 inside start-listen, see the module docstring).
+    bind_target: ?CheckedAddress = null,
     /// Set once the connect succeeded (start-connect path).
     stream: ?net.Stream = null,
     /// OS-resolved local endpoint of a connected socket (connect path:
@@ -267,7 +289,12 @@ pub const TcpSocket = struct {
         _ = try nio.io();
         if (self.state != .unbound) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
-        self.bound_addr = addr;
+        self.startBindChecked(try nio.check(.tcp_bind, addr));
+    }
+
+    fn startBindChecked(self: *TcpSocket, c: CheckedAddress) void {
+        self.bind_target = c;
+        self.bound_addr = c.address;
         self.state = .bind_started;
     }
 
@@ -277,15 +304,28 @@ pub const TcpSocket = struct {
         self.state = .bound;
     }
 
-    /// `tcp.start-listen`. The OS socket+bind+listen executes here
-    /// (`netListenIp` is atomic in the pinned stdlib); failures are cached
-    /// for finish-listen (the spec's two-phase contract).
+    /// `tcp.start-listen`. The OS bind and listen execute here; their
+    /// failures are cached for finish-listen (the spec's two-phase contract).
+    /// A refusal of the check is returned at once and leaves the socket
+    /// `.bound`: `tcp_bind` is asked again because the OS bind happens here,
+    /// and `tcp_listen` is asked with the address that bind resolved, so it
+    /// is the one ask that follows an OS call (the bound socket is closed).
     pub fn startListen(self: *TcpSocket, nio: NetworkIo) !void {
         const io = try nio.io();
         if (self.state != .bound) return error.InvalidState;
-        const addr = self.bound_addr.?; // .bound implies a stored address
+        const b = try nio.check(.tcp_bind, self.bind_target.?.address);
+        const sock = bindStream(b) catch |err| {
+            self.state = .listen_started;
+            self.listen_err = err;
+            return;
+        };
+        const l = nio.check(.tcp_listen, sock.address) catch |err| {
+            sock.close(io);
+            return err;
+        };
         self.state = .listen_started;
-        self.server = listenReuseAddr(io, addr, self.backlog orelse default_backlog) catch |err| {
+        self.server = listenBound(sock, l, self.backlog orelse default_backlog) catch |err| {
+            sock.close(io);
             self.listen_err = err;
             return;
         };
@@ -307,7 +347,7 @@ pub const TcpSocket = struct {
     pub fn bindNow(self: *TcpSocket, nio: NetworkIo) !void {
         _ = try nio.io();
         if (self.state != .bound) return error.InvalidState;
-        self.bound = bindStream(self.bound_addr.?) catch |err| {
+        self.bound = bindStream(self.bind_target.?) catch |err| {
             self.state = .closed;
             return err;
         };
@@ -315,23 +355,25 @@ pub const TcpSocket = struct {
     }
 
     /// WASI-0.3 `listen` on a `bindNow`-bound socket (or an unbound one via
-    /// an implicit any-address bind). A failed OS listen leaves the socket
-    /// bound.
+    /// an implicit any-address bind, both asks made before it). A failed OS
+    /// listen or a refused check leaves the socket bound.
     pub fn listenNow(self: *TcpSocket, nio: NetworkIo) !void {
         // As in `startBind`: a host without io fails before the state changes.
         _ = try nio.io();
         if (self.state == .listening) return error.AlreadyListening;
-        if (self.state == .unbound) {
-            const any: net.IpAddress = switch (self.family) {
-                .ipv4 => .{ .ip4 = net.Ip4Address.parse("0.0.0.0", 0) catch unreachable },
-                .ipv6 => .{ .ip6 = net.Ip6Address.parse("::", 0) catch unreachable },
-            };
-            try self.startBind(nio, any);
+        const l = if (self.state == .unbound) blk: {
+            const any = anyAddress(self.family);
+            const b = try nio.check(.tcp_bind, any);
+            const l = try nio.check(.tcp_listen, any);
+            self.startBindChecked(b);
             try self.finishBind();
             try self.bindNow(nio);
-        }
-        if (self.state != .bound or self.bound == null) return error.InvalidState;
-        self.server = try listenBound(self.bound.?, self.backlog orelse default_backlog);
+            break :blk l;
+        } else blk: {
+            if (self.state != .bound or self.bound == null) return error.InvalidState;
+            break :blk try nio.check(.tcp_listen, self.bound_addr.?);
+        };
+        self.server = try listenBound(self.bound.?, l, self.backlog orelse default_backlog);
         self.bound = null;
         self.state = .listening;
     }
@@ -351,19 +393,26 @@ pub const TcpSocket = struct {
     /// `tcp.accept` — non-blocking: `would-block` unless poll(2) reports a
     /// queued connection. On success mints the accepted socket as a fresh
     /// `connected` TcpSocket (the component layer registers the resource
-    /// and pairs the streams, same as finish-connect).
-    pub fn accept(self: *TcpSocket, io: std.Io) !TcpSocket {
+    /// and pairs the streams, same as finish-connect). A peer `host`'s check
+    /// refuses is closed and never returned; past `max_refused_per_call` of
+    /// them the call answers `would-block`, with peers possibly still queued.
+    pub fn accept(self: *TcpSocket, io: std.Io, host: *const host_mod.Host) !TcpSocket {
         if (self.state != .listening) return error.InvalidState;
         const srv = &self.server.?;
-        if (!try pollOnce(srv.socket.handle, POLL_IN)) return error.WouldBlock;
-        const stream = try srv.accept(io);
-        return .{
-            .family = self.family,
-            .state = .connected,
-            .stream = stream,
-            .local_addr = srv.socket.address,
-            .remote_addr = stream.socket.address,
-        };
+        var dropped: u32 = 0;
+        while (dropped < max_refused_per_call) : (dropped += 1) {
+            if (!try pollOnce(srv.socket.handle, POLL_IN)) return error.WouldBlock;
+            const stream = try srv.accept(io);
+            if (host_mod.allowsPeer(host, .tcp_accept, stream.socket.address)) return .{
+                .family = self.family,
+                .state = .connected,
+                .stream = stream,
+                .local_addr = srv.socket.address,
+                .remote_addr = stream.socket.address,
+            };
+            stream.close(io);
+        }
+        return error.WouldBlock;
     }
 
     /// `tcp.remote-address` — the peer endpoint of a connected socket.
@@ -395,28 +444,25 @@ pub const TcpSocket = struct {
         if (self.state == .bound or self.state == .bind_started) return error.OptionUnsupported;
         if (self.state != .unbound) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
+        // The implicit bind is asked with the wildcard (ADR-0238 point 3);
+        // POSIX binds inside the std connect, Windows binds it below.
+        const w = try nio.check(.tcp_bind, anyAddress(self.family));
+        const remote = try nio.check(.tcp_connect, addr);
         self.state = .connect_started;
         if (builtin.os.tag == .windows) {
             // Own AFD path: the stdlib windows connect maps no failure
             // statuses (CONNECTION_REFUSED etc. surface as Unexpected).
-            const any: net.IpAddress = switch (self.family) {
-                .ipv4 => .{ .ip4 = net.Ip4Address.parse("0.0.0.0", 0) catch unreachable },
-                .ipv6 => .{ .ip6 = net.Ip6Address.parse("::", 0) catch unreachable },
-            };
-            const handle = winBoundConnect(self.family, any, addr) catch |err| {
+            const handle = winBoundConnect(self.family, w, remote) catch |err| {
                 self.connect_err = err;
                 return;
             };
-            const local = winAfdGetSockName(handle) catch any;
+            const local = winAfdGetSockName(handle) catch w.address;
             self.stream = .{ .socket = .{ .handle = handle, .address = local } };
             self.local_addr = local;
             self.remote_addr = addr;
             return;
         }
-        // Not IPv6-only (std's ConnectOptions has no ip6_only): it stays a
-        // connected stream to `addr`, which the callers refuse when mapped.
-        std.debug.assert(!isV4MappedV6(addr));
-        self.stream = addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
+        self.stream = connectStream(io, remote) catch |err| {
             self.connect_err = err;
             return;
         };
@@ -427,18 +473,21 @@ pub const TcpSocket = struct {
     /// WASI-0.3 `connect` on an explicitly BOUND socket (official
     /// sockets-tcp-connect test_explicit_bind): the socket `bindNow` bound
     /// connects itself, so its port is never released. A failed connect
-    /// closes it, as WASI leaves the socket closed.
+    /// closes it, as WASI leaves the socket closed; a refused check is not an
+    /// attempt and leaves it bound. `tcp_bind` is not asked again: the bind
+    /// that asked it already happened.
     pub fn connectFromBound(self: *TcpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
         const io = try nio.io();
         if (self.state != .bound or self.bound == null) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
+        const remote = try nio.check(.tcp_connect, addr);
         const sock = self.bound.?;
         self.bound = null;
         self.state = .connect_started;
         (if (builtin.os.tag == .windows)
-            winAfdConnect(sock.handle, addr)
+            winAfdConnect(sock.handle, remote)
         else
-            posixConnectBound(sock.handle, addr)) catch |err| {
+            posixConnectBound(sock.handle, remote)) catch |err| {
             sock.close(io);
             self.connect_err = err;
             return;
@@ -528,6 +577,7 @@ pub const UdpSocket = struct {
 
     pub fn bind(self: *UdpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
         const io = try nio.io();
+        try host_mod.refuseUnwired(nio.host);
         if (self.socket != null) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         if (builtin.os.tag == .windows) {
@@ -561,13 +611,16 @@ pub const UdpSocket = struct {
 
     pub fn connect(self: *UdpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
         const io = try nio.io();
+        try host_mod.refuseUnwired(nio.host);
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
         if (builtin.os.tag == .windows) {
             // AFD dgram connect on the (implicitly) bound handle. The stdlib
             // connect path is unusable here: it sets SO_REUSE_UNICASTPORT,
             // which AFD rejects with INVALID_PARAMETER on datagram sockets.
             try self.ensureBound(nio);
-            try winAfdConnect(self.socket.?.handle, addr);
+            // `refuseUnwired` above stops a set check before this asks it;
+            // the UDP unit of #712 asks `udp_send` / `udp_receive` here.
+            try winAfdConnect(self.socket.?.handle, try nio.check(.udp_send, addr));
             // The connect rewrites the local endpoint to the route source
             // (the same getsockname truth the POSIX path observes) — the
             // received-datagram `sender` must equal it.
@@ -614,6 +667,7 @@ pub const UdpSocket = struct {
 
     pub fn sendTo(self: *UdpSocket, nio: NetworkIo, dest: net.IpAddress, bytes: []const u8) !void {
         const io = try nio.io();
+        try host_mod.refuseUnwired(nio.host);
         // The UDP length field is 16-bit including its 8-byte header, so a
         // payload over 65507 (v4, incl. the 20-byte IP header) / 65527 (v6)
         // can never be sent — pre-checked because the windows AFD status for
@@ -660,9 +714,9 @@ pub const UdpSocket = struct {
 /// cannot connect FROM a bound socket. The fd then plugs into the normal
 /// `net.Stream` vtable paths (read/write/poll/shutdown/close all take the
 /// handle).
-fn posixConnectBound(fd: net.Socket.Handle, remote: net.IpAddress) !void {
+fn posixConnectBound(fd: net.Socket.Handle, remote: CheckedAddress) !void {
     var remote_storage: std.Io.Threaded.PosixAddress = undefined;
-    const remote_len = std.Io.Threaded.addressToPosix(&remote, &remote_storage);
+    const remote_len = std.Io.Threaded.addressToPosix(&remote.address, &remote_storage);
     switch (posix.errno(posix.system.connect(fd, &remote_storage.any, remote_len))) {
         .SUCCESS => {},
         .CONNREFUSED => return error.ConnectionRefused,
@@ -695,8 +749,9 @@ pub const ResolveError = error{
 /// name-unresolvable ("never succeeds with 0 results"). Completes eagerly
 /// (async-eager, ADR-0205 D5) — resolver latency blocks the runtime, the
 /// same class as the documented http-send eager path.
-pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) (ResolveError || error{ Canceled, NoHostIo })!usize {
+pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) (ResolveError || error{ Canceled, NoHostIo, AccessDenied })!usize {
     const io = try nio.io();
+    try host_mod.refuseUnwired(nio.host);
     if (net.IpAddress.parse(name, 0)) |a| {
         out[0] = a;
         return 1;
@@ -777,6 +832,22 @@ pub fn checkTcpBindAddress(addr: net.IpAddress) error{InvalidArgument}!void {
 pub fn checkTcpRemoteAddress(addr: net.IpAddress) error{InvalidArgument}!void {
     try checkTcpBindAddress(addr);
     if (isAnyAddr(addr) or addr.getPort() == 0) return error.InvalidArgument;
+}
+
+/// The forms `NetworkIo.check` refuses for `use` before the host's check sees
+/// the address, all `invalid-argument`: what `wasi:sockets` refuses on bind and
+/// connect, the 0.3 UDP send's destination rule (multicast is a valid UDP
+/// destination), and for an inbound peer the mapped, compatible and
+/// unspecified addresses (a wildcard-bound UDP socket can receive from
+/// `0.0.0.0`).
+pub fn checkForm(use: NetworkUse, addr: net.IpAddress) error{InvalidArgument}!void {
+    switch (use) {
+        .tcp_bind, .tcp_listen, .udp_bind => try checkTcpBindAddress(addr),
+        .tcp_connect, .http_connect => try checkTcpRemoteAddress(addr),
+        .udp_send => if (isAnyAddr(addr) or addr.getPort() == 0 or isV4MappedV6(addr) or isV4CompatibleV6(addr)) return error.InvalidArgument,
+        .tcp_accept, .udp_receive => if (isAnyAddr(addr) or isV4MappedV6(addr) or isV4CompatibleV6(addr)) return error.InvalidArgument,
+        .name_lookup, _ => {},
+    }
 }
 
 fn familyMatches(family: AddressFamily, addr: net.IpAddress) bool {
@@ -1019,7 +1090,8 @@ fn winAfdBind(handle: win.HANDLE, addr: net.IpAddress) !net.IpAddress {
 }
 
 /// IOCTL_AFD_START_LISTEN (the stdlib shape, minus its REUSE-share bind).
-fn winAfdListen(handle: win.HANDLE, backlog: u31) !void {
+fn winAfdListen(handle: win.HANDLE, checked: CheckedAddress, backlog: u31) !void {
+    _ = checked;
     const info: win.AFD.LISTEN_INFO = .{
         .UseSAN = .FALSE,
         .MaximumConnectionQueue = backlog,
@@ -1036,10 +1108,10 @@ fn winAfdListen(handle: win.HANDLE, backlog: u31) !void {
 /// IOCTL_AFD_CONNECT: a stream socket's connect, a datagram socket's default
 /// peer. Used in place of the stdlib connect, whose windows path maps no
 /// failure status.
-fn winAfdConnect(handle: win.HANDLE, addr: net.IpAddress) !void {
+fn winAfdConnect(handle: win.HANDLE, c: CheckedAddress) !void {
     const Storage = extern struct { Reserved0: [3]usize = @splat(0), Address: std.Io.Threaded.PosixAddress };
     var storage: Storage = .{ .Address = undefined };
-    const addr_len = std.Io.Threaded.addressToPosix(&addr, &storage.Address);
+    const addr_len = std.Io.Threaded.addressToPosix(&c.address, &storage.Address);
     const in_bytes = @as([]const u8, @ptrCast(&storage))[0 .. @offsetOf(Storage, "Address") + addr_len];
     switch ((try winAfdControl(handle, win.IOCTL.AFD.CONNECT, in_bytes, &.{})).status) {
         .SUCCESS => {},
@@ -1092,16 +1164,17 @@ fn winAfdSend(handle: win.HANDLE, bytes: []const u8) !usize {
 
 /// Windows connect from `local`: fresh AFD stream socket, bind, then the
 /// CONNECT ioctl (blocking via the event wait).
-fn winBoundConnect(family: AddressFamily, local: net.IpAddress, remote: net.IpAddress) !win.HANDLE {
+fn winBoundConnect(family: AddressFamily, local: CheckedAddress, remote: CheckedAddress) !win.HANDLE {
     const handle = try winOpenSocketAfd(family, .stream);
     errdefer win.CloseHandle(handle);
-    _ = try winAfdBind(handle, local);
+    _ = try winAfdBind(handle, local.address);
     try winAfdConnect(handle, remote);
     return handle;
 }
 
 /// Windows TCP bind with the WIT bind contract (UNIQUE share).
-fn winBindStream(addr: net.IpAddress) !net.Socket {
+fn winBindStream(c: CheckedAddress) !net.Socket {
+    const addr = c.address;
     const handle = try winOpenSocketAfd(switch (addr) {
         .ip4 => .ipv4,
         .ip6 => .ipv6,
@@ -1255,7 +1328,7 @@ test "tcp listener lifecycle: bind → listen → accept → echo (ADR-0180 Phas
 
     // No queued connection yet → accept is would-block, readiness false.
     try testing.expect(!(try listener.ready(POLL_IN)));
-    try testing.expectError(error.WouldBlock, listener.accept(io));
+    try testing.expectError(error.WouldBlock, listener.accept(io, &host));
 
     // A client connects (kernel backlog completes the handshake).
     var client = TcpSocket.create(nio, .ipv4);
@@ -1267,7 +1340,7 @@ test "tcp listener lifecycle: bind → listen → accept → echo (ADR-0180 Phas
     while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1) {
         try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
     }
-    var accepted = try listener.accept(io);
+    var accepted = try listener.accept(io, &host);
     defer accepted.deinit(io);
     try testing.expectEqual(TcpState.connected, accepted.state);
 
@@ -1315,7 +1388,7 @@ test "tcp connected endpoints: local-address is OS-resolved, remote-address is t
     while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1) {
         try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
     }
-    var accepted = try listener.accept(io);
+    var accepted = try listener.accept(io, &host);
     defer accepted.deinit(io);
     // Accepted remote endpoint: the client's OS-resolved local endpoint.
     try testing.expectEqual(cli_local.getPort(), (try accepted.remoteAddress()).getPort());
@@ -1355,7 +1428,7 @@ test "tcp bind honors the spec's SO_REUSEADDR contract: TIME_WAIT rebind ok, act
     while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1) {
         try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
     }
-    var accepted = try listener.accept(io);
+    var accepted = try listener.accept(io, &host);
     // Server side closes FIRST (the active closer holds TIME_WAIT on P).
     accepted.deinit(io);
     client.deinit(io);
@@ -1421,7 +1494,7 @@ test "tcp connect from an explicitly bound socket preserves the bound port" {
     while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1) {
         try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
     }
-    var accepted = try listener.accept(io);
+    var accepted = try listener.accept(io, &host);
     defer accepted.deinit(io);
     try testing.expectEqual(bound_port, (try accepted.remoteAddress()).getPort());
 
@@ -1444,8 +1517,14 @@ test "a connect to a socket the 0.3 bind bound is not established" {
     try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
     try sock.finishBind();
     try sock.bindNow(nio);
-    const target: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) };
+    try expectNotListening(io, .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) });
+}
 
+/// Fails unless a connect to `target`, an IPv4 loopback port that is bound
+/// and not listening, is not established, in each OS's own way.
+pub fn expectNotListening(io: std.Io, target: net.IpAddress) !void {
+    const host = grantedHost(io);
+    const nio = try host.network();
     switch (builtin.os.tag) {
         // Linux and Windows answer the SYN with a reset.
         .linux, .windows => {
@@ -1458,10 +1537,10 @@ test "a connect to a socket the 0.3 bind bound is not established" {
         // (`tcp_input`: TCPS_CLOSED goes to `drop`, not `dropwithreset`), so
         // the connect gets no answer. TCP_CONNECTIONTIMEOUT ends it after 1 s.
         .macos => {
-            const client = try posixBindStream(.{ .ip4 = net.Ip4Address.loopback(0) });
+            const client = try posixBindStream(try nio.check(.tcp_bind, .{ .ip4 = net.Ip4Address.loopback(0) }));
             defer client.close(io);
             try posix.setsockopt(client.handle, posix.IPPROTO.TCP, posix.TCP.CONNECTIONTIMEOUT, &std.mem.toBytes(@as(c_int, 1)));
-            try testing.expectError(error.ConnectionTimedOut, posixConnectBound(client.handle, target));
+            try testing.expectError(error.ConnectionTimedOut, posixConnectBound(client.handle, try nio.check(.tcp_connect, target)));
         },
         else => {},
     }
@@ -1525,7 +1604,7 @@ test "two TCP sockets bound to one address never both listen" {
     try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
     try client.finishConnect();
     try waitReadable(io, a.server.?.socket.handle);
-    var accepted = try a.accept(io);
+    var accepted = try a.accept(io, &host);
     defer accepted.deinit(io);
     try testing.expectEqual((try client.localAddress()).getPort(), (try accepted.remoteAddress()).getPort());
 }
@@ -1636,7 +1715,7 @@ test "tcp listener state machine: invalid transitions are rejected" {
     // listen before bound / finish before start / accept before listening.
     try testing.expectError(error.InvalidState, sock.startListen(nio));
     try testing.expectError(error.NotInProgress, sock.finishListen());
-    try testing.expectError(error.InvalidState, sock.accept(io));
+    try testing.expectError(error.InvalidState, sock.accept(io, &host));
     try testing.expectError(error.InvalidState, sock.localAddress());
     // backlog 0 is invalid-argument per spec.
     try testing.expectError(error.InvalidArgument, sock.setListenBacklog(0));
@@ -1781,7 +1860,7 @@ test "a TCP listener on [::] refuses an IPv4 connect and accepts an IPv6 one" {
     try v6.startConnect(nio, .{ .ip6 = net.Ip6Address.loopback(port) });
     try v6.finishConnect();
     try waitReadable(io, listener.server.?.socket.handle);
-    var accepted = try listener.accept(io);
+    var accepted = try listener.accept(io, &host);
     defer accepted.deinit(io);
     try testing.expect((try accepted.remoteAddress()) == .ip6);
 }
@@ -1837,4 +1916,79 @@ test "a UDP socket connected while unbound holds no OS socket after disconnect" 
     try sock.disconnect(io);
     try testing.expect(sock.socket == null);
     try testing.expect(!sock.os_connected);
+}
+
+test "checkForm refuses, for each use, the forms wasi:sockets calls invalid for it" {
+    const Row = struct { use: NetworkUse, refused: []const []const u8, accepted: []const u8 };
+    const rows = [_]Row{
+        .{ .use = .tcp_bind, .refused = &.{ "224.0.0.1:0", "255.255.255.255:0", "[ff02::1]:0", "[::ffff:127.0.0.1]:0", "[::7f00:1]:0" }, .accepted = "0.0.0.0:0" },
+        .{ .use = .tcp_listen, .refused = &.{ "224.0.0.1:0", "[::ffff:127.0.0.1]:0" }, .accepted = "[::]:0" },
+        .{ .use = .udp_bind, .refused = &.{ "255.255.255.255:0", "[::7f00:1]:0" }, .accepted = "127.0.0.1:0" },
+        .{ .use = .tcp_connect, .refused = &.{ "224.0.0.1:80", "[::ffff:127.0.0.1]:80", "[::7f00:1]:80", "0.0.0.0:80", "[::]:80", "127.0.0.1:0" }, .accepted = "127.0.0.1:80" },
+        .{ .use = .http_connect, .refused = &.{ "0.0.0.0:80", "127.0.0.1:0" }, .accepted = "[::1]:80" },
+        .{ .use = .udp_send, .refused = &.{ "0.0.0.0:53", "127.0.0.1:0", "[::ffff:127.0.0.1]:53", "[::7f00:1]:53" }, .accepted = "224.0.0.1:53" },
+        .{ .use = .tcp_accept, .refused = &.{ "0.0.0.0:68", "[::]:5", "[::ffff:1.2.3.4]:5", "[::2]:5" }, .accepted = "127.0.0.1:40000" },
+        .{ .use = .udp_receive, .refused = &.{ "0.0.0.0:68", "[::]:5", "[::ffff:1.2.3.4]:5" }, .accepted = "224.0.0.1:0" },
+        .{ .use = .name_lookup, .refused = &.{}, .accepted = "0.0.0.0:0" },
+    };
+    var ok = true;
+    for (rows) |row| {
+        for (row.refused) |text| {
+            if (checkForm(row.use, try net.IpAddress.parseLiteral(text))) |_| {
+                std.debug.print("{t} {s}: accepted, want invalid-argument\n", .{ row.use, text });
+                ok = false;
+            } else |_| {
+                // invalid-argument, checkForm's only error: the refusal this row wants.
+            }
+        }
+        checkForm(row.use, try net.IpAddress.parseLiteral(row.accepted)) catch {
+            std.debug.print("{t} {s}: refused, want accepted\n", .{ row.use, row.accepted });
+            ok = false;
+        };
+    }
+    try testing.expect(ok);
+}
+
+test "an accept drops at most max_refused_per_call refused peers, then answers would-block with the rest still queued" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+    var listener = TcpSocket.create(nio, .ipv4);
+    defer listener.deinit(io);
+    try listener.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try listener.finishBind();
+    try listener.startListen(nio);
+    try listener.finishListen();
+    const target: CheckedAddress = .{ .address = try listener.localAddress() };
+
+    // 65 refused peers, then one allowed; the policy refuses each refused
+    // peer's own port, read from its local endpoint.
+    const n_refused = max_refused_per_call + 1;
+    var peers: [n_refused + 1]net.Stream = undefined;
+    var rules: [n_refused]host_mod.TestPolicy.Rule = undefined;
+    var opened: usize = 0;
+    defer for (peers[0..opened]) |p| p.close(io);
+    while (opened < peers.len) : (opened += 1) {
+        peers[opened] = try connectStream(io, target);
+        if (opened < n_refused) rules[opened] = .{ .use = .tcp_accept, .port = peers[opened].socket.address.getPort() };
+    }
+    var policy: host_mod.TestPolicy = .{ .refuse = &rules };
+    var checked = grantedHost(io);
+    checked.network_check = policy.check();
+
+    var attempts: u32 = 0;
+    while (!(try listener.ready(POLL_IN)) and attempts < 500) : (attempts += 1)
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    try testing.expectError(error.WouldBlock, listener.accept(io, &checked));
+    if (policy.count != max_refused_per_call) {
+        std.debug.print("first accept: expected {d} checks, saw {d}\n", .{ max_refused_per_call, policy.count });
+        return error.TestExpectedEqual;
+    }
+    try testing.expect(try listener.ready(POLL_IN));
+    var accepted = try listener.accept(io, &checked);
+    defer accepted.deinit(io);
+    try testing.expectEqual(peers[n_refused].socket.address.getPort(), (try accepted.remoteAddress()).getPort());
+    try testing.expectEqual(@as(usize, max_refused_per_call + 2), policy.count);
 }

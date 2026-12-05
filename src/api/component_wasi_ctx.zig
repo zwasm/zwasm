@@ -559,7 +559,7 @@ pub const WasiP2Ctx = struct {
                 var filled: u32 = 0;
                 while (filled < pr.cap) {
                     const listener = self.tcpSocketRep(pr.rep) orelse break;
-                    const conn = listener.accept(io) catch break;
+                    const conn = listener.accept(io, self.host) catch break;
                     const idx: u32 = @intCast(self.tcp_sockets.items.len);
                     self.tcp_sockets.append(self.alloc, conn) catch return WasiP2Error.OutOfMemory;
                     const nh = try self.resources.new(TCP_SOCKET_RT, idx);
@@ -1000,13 +1000,15 @@ fn dropRace(comptime Race: type, race: *std.Io.Select(Race), client: *std.http.C
 /// The caller mints the network grant and checks `httpSendable`, and maps
 /// each refusal to its own `error-code`; a request `httpSendable` refuses
 /// fails here too, before a connection opens. `error.HttpResponseContentCoding` is
-/// a response whose `content-encoding` std's parser does not know, and
+/// a response whose `content-encoding` std's parser does not know,
+/// `error.HttpRequestDenied` a send while a network check is set, and
 /// `error.HttpFailed` every other failure, which the guest sees as
 /// `internal-error`. `trailers` sends the body chunked with that trailer
 /// section.
-pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding })!HttpExchange {
+pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding, HttpRequestDenied })!HttpExchange {
     if (!httpSendable(req)) return error.HttpFailed;
     const io = try nio.io();
+    wasi_host.refuseUnwired(nio.host) catch return error.HttpRequestDenied;
     const authority = req.authority orelse return error.HttpFailed;
     const path = req.path_with_query orelse "/";
     const url = ctx.alloc.print("http://{s}{s}", .{ authority, path }) catch return WasiP2Error.OutOfMemory;
@@ -1710,7 +1712,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         var filled: u32 = 0;
         while (filled < count) {
             const listener = try ctxTcpSocket(abc.ctx, rep);
-            const conn = listener.accept(io) catch break;
+            const conn = listener.accept(io, abc.ctx.host) catch break;
             const idx: u32 = @intCast(abc.ctx.tcp_sockets.items.len);
             abc.ctx.tcp_sockets.append(abc.ctx.alloc, conn) catch return WasiP2Error.OutOfMemory;
             const h = try abc.ctx.resources.new(WasiP2Ctx.TCP_SOCKET_RT, idx);

@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652). 2026-12-02 +95 for the test that what was opened under the network grant keeps working once it is revoked (#652). 2026-12-05 +142 for the tests that start-bind and start-connect refuse each address form `wasi:sockets` calls invalid, after a missing `io`.
+// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704). 2026-12-01 +35 for the test that a granted host without `io` fails start-connect / start-bind to the embedder (#652). 2026-12-02 +95 for the test that what was opened under the network grant keeps working once it is revoked (#652). 2026-12-05 +142 for the tests that start-bind and start-connect refuse each address form `wasi:sockets` calls invalid, after a missing `io`. 2026-12-05 +175 for the tests that a network check refuses start-bind, start-listen and start-connect, and the peers accept drops (#712).
 //! WASI **Preview 2** trampolines + classifier + component orchestration —
 //! ADR-0207 (b). The substrate (`WasiP2Ctx`, engines, straddle helpers)
 //! lives in `component_wasi_ctx.zig`; the 0.3 layer in
@@ -1830,6 +1830,181 @@ fn p2CreateTcpSocket(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void
     try mem.write(retptr + 4, handle);
 }
 
+/// Whether the 0.2 `result<_, error-code>` at `retptr` is `err(code)`. Prints it when not.
+fn p2ExpectErr(mem: Memory, retptr: u32, off: u32, code: p2sock.ErrorCode) !void {
+    const disc = try mem.read(u8, retptr);
+    const got = try mem.read(u8, retptr + off);
+    if (disc == 1 and got == @backingInt(code)) return;
+    std.debug.print("result {d}, code {d}; want err({t})\n", .{ disc, got, code });
+    return error.TestExpectedEqual;
+}
+
+fn p2SockOf(ctx: *WasiP2Ctx, handle: u32) !*p2sock.TcpSocket {
+    return ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, handle));
+}
+
+/// Waits up to 2 s for `sock` to be readable.
+fn p2WaitReadable(sock: *p2sock.TcpSocket, io: std.Io) !void {
+    var attempts: u32 = 0;
+    while (!(try sock.ready(p2sock.POLL_IN))) : (attempts += 1) {
+        if (attempts == 1000) return error.Timeout;
+        try io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake);
+    }
+}
+
+test "with a network check set, 0.2 start-bind and start-listen it refuses answer access-denied, and no socket is left bound" {
+    try withP2SockRig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
+            const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .tcp_bind }} };
+            ctx.host.network_check = policy.check();
+
+            // start-bind refused: still unbound, so a start-bind it allows succeeds.
+            try p2CreateTcpSocket(caller, 0, 0);
+            const a = try mem.read(u32, 4);
+            try p2TcpStartAt(.bind, caller, a, net, lo0, 16);
+            try p2ExpectErr(mem, 16, 1, .access_denied);
+            try std.testing.expectEqual(p2sock.TcpState.unbound, (try p2SockOf(ctx, a)).state);
+            try policy.expectCalls(&.{.{ .use = .tcp_bind, .text = "127.0.0.1" }});
+            policy.refuse = &.{};
+            try p2TcpStartAt(.bind, caller, a, net, lo0, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+
+            // start-listen asks tcp_bind again before its OS bind; refused there.
+            policy = .{};
+            try p2CreateTcpSocket(caller, 0, 0);
+            const b = try mem.read(u32, 4);
+            try p2TcpStartAt(.bind, caller, b, net, lo0, 16);
+            try p2TcpFinishBind(caller, b, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            policy.refuse = &.{.{ .use = .tcp_bind }};
+            try p2TcpStartListen(caller, b, 16);
+            try p2ExpectErr(mem, 16, 1, .access_denied);
+            try std.testing.expectEqual(p2sock.TcpState.bound, (try p2SockOf(ctx, b)).state);
+            try policy.expectCalls(&.{ .{ .use = .tcp_bind, .text = "127.0.0.1" }, .{ .use = .tcp_bind, .text = "127.0.0.1" } });
+
+            // tcp_listen refused: asked with the port the OS bind resolved,
+            // and the socket that bind made is closed in the same call.
+            policy = .{ .refuse = &.{.{ .use = .tcp_listen }} };
+            try p2CreateTcpSocket(caller, 0, 0);
+            const c = try mem.read(u32, 4);
+            try p2TcpStartAt(.bind, caller, c, net, lo0, 16);
+            try p2TcpFinishBind(caller, c, 16);
+            try p2TcpStartListen(caller, c, 16);
+            try p2ExpectErr(mem, 16, 1, .access_denied);
+            try std.testing.expectEqual(p2sock.TcpState.bound, (try p2SockOf(ctx, c)).state);
+            try policy.expectCalls(&.{ .{ .use = .tcp_bind, .text = "127.0.0.1" }, .{ .use = .tcp_bind, .text = "127.0.0.1" }, .{ .use = .tcp_listen, .text = "127.0.0.1", .port = null } });
+            const port = policy.recorded()[2].target.address.getPort();
+            ctx.host.network_check = null;
+            const nio = try ctx.host.network();
+            var probe = p2sock.TcpSocket.create(nio, .ipv4);
+            defer probe.deinit(ctx.host.io.?);
+            try probe.startConnect(nio, try std.Io.net.IpAddress.parse("127.0.0.1", port));
+            try std.testing.expectError(error.ConnectionRefused, probe.finishConnect());
+        }
+    }.body);
+}
+
+test "with a network check set, 0.2 start-connect asks tcp_bind with the wildcard, then tcp_connect, and a refusal reaches no listener" {
+    try withP2SockRig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
+            try p2CreateTcpSocket(caller, 0, 0);
+            const l = try mem.read(u32, 4);
+            try p2TcpStartAt(.bind, caller, l, net, try std.Io.net.IpAddress.parse("127.0.0.1", 0), 16);
+            try p2TcpFinishBind(caller, l, 16);
+            try p2TcpStartListen(caller, l, 16);
+            try p2TcpFinishListen(caller, l, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const port = (try (try p2SockOf(ctx, l)).localAddress()).getPort();
+            const target = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+
+            var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .tcp_connect }} };
+            ctx.host.network_check = policy.check();
+            try p2CreateTcpSocket(caller, 0, 0);
+            const a = try mem.read(u32, 4);
+            try p2TcpStartAt(.connect, caller, a, net, target, 16);
+            try p2ExpectErr(mem, 16, 1, .access_denied);
+            try std.testing.expectEqual(p2sock.TcpState.unbound, (try p2SockOf(ctx, a)).state);
+            try policy.expectCalls(&.{ .{ .use = .tcp_bind, .text = "0.0.0.0" }, .{ .use = .tcp_connect, .text = "127.0.0.1", .port = port } });
+
+            policy = .{ .refuse = &.{.{ .use = .tcp_bind, .port = 0 }} };
+            try p2TcpStartAt(.connect, caller, a, net, target, 16);
+            try p2ExpectErr(mem, 16, 1, .access_denied);
+            try policy.expectCalls(&.{.{ .use = .tcp_bind, .text = "0.0.0.0" }});
+            // A connect completes inside start-connect, so one that got
+            // through would be queued for accept now.
+            try std.testing.expect(!try (try p2SockOf(ctx, l)).ready(p2sock.POLL_IN));
+        }
+    }.body);
+}
+
+test "with a network check set, a 0.2 accept drops the peers it refuses: would-block when it saw only those, else the next allowed one" {
+    try withP2SockRig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
+            const io = ctx.host.io.?;
+            try p2CreateTcpSocket(caller, 0, 0);
+            const l = try mem.read(u32, 4);
+            try p2TcpStartAt(.bind, caller, l, net, try std.Io.net.IpAddress.parse("127.0.0.1", 0), 16);
+            try p2TcpFinishBind(caller, l, 16);
+            try p2TcpStartListen(caller, l, 16);
+            try p2TcpFinishListen(caller, l, 16);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
+            const target = try (try p2SockOf(ctx, l)).localAddress();
+
+            // The peers connect without a check; their own ports pick the refused ones.
+            const nio = try ctx.host.network();
+            var peers: [3]p2sock.TcpSocket = undefined;
+            var opened: usize = 0;
+            defer for (peers[0..opened]) |*p| p.deinit(io);
+            const connectPeer = struct {
+                fn f(ps: []p2sock.TcpSocket, n: *usize, ni: wasi_host.NetworkIo, t: std.Io.net.IpAddress) !u16 {
+                    ps[n.*] = p2sock.TcpSocket.create(ni, .ipv4);
+                    n.* += 1;
+                    try ps[n.* - 1].startConnect(ni, t);
+                    try ps[n.* - 1].finishConnect();
+                    return (try ps[n.* - 1].localAddress()).getPort();
+                }
+            }.f;
+            var rules: [2]wasi_host.TestPolicy.Rule = undefined;
+            var policy: wasi_host.TestPolicy = .{ .refuse = rules[0..1] };
+
+            // Only a refused peer queued: would-block, the listener is no
+            // longer ready, and the peer reads the close.
+            rules[0] = .{ .use = .tcp_accept, .port = try connectPeer(&peers, &opened, nio, target) };
+            ctx.host.network_check = policy.check();
+            try p2WaitReadable(try p2SockOf(ctx, l), io);
+            try p2TcpAccept(caller, l, 48);
+            try p2ExpectErr(mem, 48, 4, .would_block);
+            try std.testing.expect(!try (try p2SockOf(ctx, l)).ready(p2sock.POLL_IN));
+            try expectPeerClosed(&peers[0], io);
+
+            // A refused peer, then an allowed one: one accept returns the allowed one.
+            ctx.host.network_check = null;
+            rules[1] = .{ .use = .tcp_accept, .port = try connectPeer(&peers, &opened, nio, target) };
+            const allowed = try connectPeer(&peers, &opened, nio, target);
+            policy = .{ .refuse = &rules };
+            ctx.host.network_check = policy.check();
+            try p2WaitReadable(try p2SockOf(ctx, l), io);
+            try p2TcpAccept(caller, l, 48);
+            try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 48));
+            try std.testing.expectEqual(allowed, (try (try p2SockOf(ctx, try mem.read(u32, 52))).remoteAddress()).getPort());
+            try policy.expectCalls(&.{ .{ .use = .tcp_accept, .text = "127.0.0.1", .port = rules[1].port }, .{ .use = .tcp_accept, .text = "127.0.0.1", .port = allowed } });
+            try expectPeerClosed(&peers[1], io);
+        }
+
+        /// A refused peer reads end of stream, or a reset, within 2 s.
+        fn expectPeerClosed(peer: *p2sock.TcpSocket, io: std.Io) !void {
+            try p2WaitReadable(peer, io);
+            var buf: [8]u8 = undefined;
+            const n = peer.recv(io, &buf) catch |e| switch (e) {
+                error.ConnectionResetByPeer => return,
+                else => return e,
+            };
+            try std.testing.expectEqual(@as(usize, 0), n);
+        }
+    }.body);
+}
+
 /// Decode the flattened `ip-socket-address` variant (disc + 11 joined flat
 /// params; ipv4 uses p0..p4, ipv6 all 11) into a host `IpAddress`.
 fn writeSockErr(mem: Memory, retptr: u32, off: u32, e: anyerror) WasiP2Error!void {
@@ -1974,7 +2149,7 @@ fn p2TcpAccept(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self));
-    const accepted = sock.accept(try ctxIo(ctx)) catch |e| return writeSockErr(mem, retptr, 4, e);
+    const accepted = sock.accept(try ctxIo(ctx), ctx.host) catch |e| return writeSockErr(mem, retptr, 4, e);
     // NOTE: append AFTER the last `sock` deref — it may move the list.
     const idx: u32 = @intCast(ctx.tcp_sockets.items.len);
     ctx.tcp_sockets.append(ctx.alloc, accepted) catch return WasiP2Error.OutOfMemory;
