@@ -24,6 +24,7 @@
 //! `wasi/`, `c_api/`, `cli/`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const zir = @import("../ir/zir.zig");
 pub const dispatch_table = @import("../ir/dispatch_table.zig");
@@ -375,7 +376,7 @@ pub const Runtime = struct {
     /// `stack_limit.interpStackLimitForCurrentThread` — never on the
     /// Runtime, because an embedder may call one instance from several
     /// threads and each has its own stack. `0` disables the check and
-    /// leaves `max_frame_depth` as the only guard. Fixes #695.
+    /// leaves `max_frame_depth` as the only guard.
     native_stack_limit: ?usize = null,
 
     /// ADR-0179 #3a: cooperative interruption flag, host-owned (lives on the
@@ -664,11 +665,10 @@ pub const Runtime = struct {
     /// `max_frame_depth` guard, so without this deep recursion crashes
     /// instead of trapping.
     /// `sp` is the caller's `@frameAddress()`. The limit is the CALLING
-    /// thread's, computed lazily once per thread; a `0` (unsupported-
-    /// platform) limit disables the check, leaving `max_frame_depth` as the
-    /// guard. It is not cached on the Runtime: a limit captured on the first
-    /// caller's stack made every later call from a thread whose stack lies
-    /// below it trap `CallStackExhausted` (cljw CLJW-WASM-INTERP-THREAD-TRAP).
+    /// thread's, computed lazily once per thread and never cached on the
+    /// Runtime: several threads may call one instance, each with its own
+    /// stack. A `0` (unsupported-platform) limit disables the check, leaving
+    /// `max_frame_depth` as the guard.
     pub fn checkNativeStackLimit(self: *Runtime, sp: usize) Trap!void {
         const limit = self.native_stack_limit orelse stack_limit_mod.interpStackLimitForCurrentThread();
         if (limit != 0 and sp <= limit) return Trap.CallStackExhausted;
@@ -901,6 +901,11 @@ test "Runtime: native stack-limit check traps CallStackExhausted below the limit
 }
 
 test "Runtime: native stack-limit check is per calling thread, not cached from the first caller" {
+    // musl reports the MAIN thread's bounds for a worker thread (#533), so the
+    // worker below would see a limit above its own stack and trap on the first
+    // call. glibc answers per thread and is what this test exercises.
+    if (comptime builtin.abi.isMusl()) return;
+
     // A Runtime first invoked on one thread and later on another (an embedder
     // handing an instance to a worker) must check the SECOND thread's own
     // stack. Caching the first thread's low limit on the Runtime made every
