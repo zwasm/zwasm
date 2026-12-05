@@ -111,34 +111,50 @@ pub const TcpState = enum { unbound, bind_started, bound, connect_started, conne
 /// stdlib's `default_kernel_backlog`).
 const default_backlog: u31 = 128;
 
-/// TCP listen honouring the WIT `bind` contract: TIME_WAIT rebind ok,
+/// TCP bind honouring the WIT `bind` contract: TIME_WAIT rebind ok,
 /// live-listener rebind rejected with address-in-use.
 ///
-/// POSIX gets `posixListen` (raw SO_REUSEADDR **without** SO_REUSEPORT). The
-/// pinned stdlib couples SO_REUSEPORT into `reuse_address`, and clearing it
-/// after bind is INEFFECTIVE on Linux — the bind bucket caches its
+/// POSIX gets `posixBindStream` (raw SO_REUSEADDR **without** SO_REUSEPORT).
+/// The pinned stdlib couples SO_REUSEPORT into `reuse_address`, and clearing
+/// it after bind is INEFFECTIVE on Linux — the bind bucket caches its
 /// `fastreuseport` decision at the first bind, so a later second bind on the
 /// live listener still joins the reuseport group and wrongly succeeds
 /// (confirmed in `private/spikes/linux-reuseport-bind`). Raw composition never
 /// sets SO_REUSEPORT, giving exactly the WIT semantics.
 ///
-/// Windows composes its own AFD bind+listen (`winListen`): the stdlib's
-/// listen path binds with the AFD REUSE share type even when
+/// Windows composes its own AFD bind (`winBindStream`): the stdlib's listen
+/// path binds with the AFD REUSE share type even when
 /// `reuse_address = false`, which lets a second bind on a live listener
 /// wrongly succeed (see the AFD section below).
-fn listenReuseAddr(io: std.Io, addr: net.IpAddress, backlog: u31) !net.Server {
-    _ = io;
-    if (builtin.os.tag == .windows) return winListen(addr, backlog);
-    return posixListen(addr, backlog);
+fn bindStream(addr: net.IpAddress) !net.Socket {
+    if (builtin.os.tag == .windows) return winBindStream(addr);
+    return posixBindStream(addr);
 }
 
-/// POSIX raw socket + SO_REUSEADDR-only + bind + listen, wrapped as a
-/// `net.Server` (the fd then plugs into the stdlib accept path, whose
-/// `AcceptOptions` is `void` on POSIX). See `listenReuseAddr` for why the
-/// stdlib `reuse_address` cannot be used. ADR-0070 amendment: adds
-/// `posix.system.{listen,getsockname}` to the raw-socket family already used
-/// by `rawBoundConnect`.
-fn posixListen(addr: net.IpAddress, backlog: u31) !net.Server {
+/// The OS listen on a socket `bindStream` bound. On failure the socket stays
+/// bound and open, owned by the caller.
+fn listenBound(sock: net.Socket, backlog: u31) !net.Server {
+    if (builtin.os.tag == .windows) {
+        try winAfdListen(sock.handle, backlog);
+        return .{ .socket = sock, .options = .{ .mode = .stream, .protocol = .tcp } };
+    }
+    return posixListenBound(sock, backlog);
+}
+
+/// 0.2's `start-listen`: bind and listen back to back.
+fn listenReuseAddr(io: std.Io, addr: net.IpAddress, backlog: u31) !net.Server {
+    const sock = try bindStream(addr);
+    errdefer sock.close(io);
+    return listenBound(sock, backlog);
+}
+
+/// POSIX raw socket + SO_REUSEADDR-only + bind; the port is resolved by
+/// `getsockname`. See `bindStream` for why the stdlib `reuse_address` cannot
+/// be used. The `posix.system` sites here and in `posixListenBound` /
+/// `posixConnectBound` are ADR-0070's phase-C amendment, whose row names them
+/// by their earlier names `posixListen` and `rawBoundConnect`. No CLOEXEC: the
+/// portable c surface has no SOCK_CLOEXEC, and zwasm never execs.
+fn posixBindStream(addr: net.IpAddress) !net.Socket {
     const af: c_uint = switch (addr) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -159,21 +175,29 @@ fn posixListen(addr: net.IpAddress, backlog: u31) !net.Server {
         .ACCES => return error.AccessDenied,
         else => return error.Unexpected,
     }
-    switch (posix.errno(posix.system.listen(fd, @intCast(backlog)))) {
+    var resolved: std.Io.Threaded.PosixAddress = undefined;
+    var rlen: posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
+    if (posix.errno(posix.system.getsockname(fd, &resolved.any, &rlen)) != .SUCCESS) return error.Unexpected;
+    return .{ .handle = fd, .address = std.Io.Threaded.addressFromPosix(&resolved) };
+}
+
+/// `listen` on a `posixBindStream` socket, wrapped as a `net.Server` (the fd
+/// then plugs into the stdlib accept path, whose `AcceptOptions` is `void`
+/// on POSIX).
+fn posixListenBound(sock: net.Socket, backlog: u31) !net.Server {
+    switch (posix.errno(posix.system.listen(sock.handle, @intCast(backlog)))) {
         .SUCCESS => {},
         .ADDRINUSE => return error.AddressInUse,
         else => return error.Unexpected,
     }
-    var resolved: std.Io.Threaded.PosixAddress = undefined;
-    var rlen: posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
-    if (posix.errno(posix.system.getsockname(fd, &resolved.any, &rlen)) != .SUCCESS) return error.Unexpected;
-    return .{ .socket = .{ .handle = fd, .address = std.Io.Threaded.addressFromPosix(&resolved) }, .options = {} };
+    return .{ .socket = sock, .options = {} };
 }
 
 /// One live TCP socket: spec state + the `std.Io.net` objects backing it.
-/// The OS socket is created lazily by connect/listen (`std.Io.net` has no
-/// bare-socket constructor; wasmtime is lazy the same way). The component
-/// layer owns the resource handle; this struct owns the OS handle(s).
+/// The OS socket is created lazily by connect, listen or the 0.3 bind
+/// (`std.Io.net` has no bare-socket constructor; wasmtime is lazy the same
+/// way). The component layer owns the resource handle; this struct owns the
+/// OS handle(s).
 pub const TcpSocket = struct {
     family: AddressFamily,
     state: TcpState = .unbound,
@@ -191,6 +215,9 @@ pub const TcpSocket = struct {
     remote_addr: ?net.IpAddress = null,
     /// Set once the listen succeeded (start-listen path).
     server: ?net.Server = null,
+    /// The OS socket a 0.3 `bind` bound, not listening; `listen` moves it to
+    /// `server`, `connect` to `stream`.
+    bound: ?net.Socket = null,
     /// Establishment failure cached by start-connect, surfaced by
     /// finish-connect (the spec's two-phase contract).
     connect_err: ?anyerror = null,
@@ -225,8 +252,10 @@ pub const TcpSocket = struct {
     pub fn deinit(self: *TcpSocket, io: std.Io) void {
         if (self.stream) |s| s.close(io);
         if (self.server) |*s| s.deinit(io);
+        if (self.bound) |s| s.close(io);
         self.stream = null;
         self.server = null;
+        self.bound = null;
         self.state = .closed;
     }
 
@@ -272,24 +301,22 @@ pub const TcpSocket = struct {
         self.state = .listening;
     }
 
-    /// WASI-0.3 one-shot `bind` (ADR-0205 phase C): the OS bind executes NOW
-    /// so `get-local-address` reports the resolved ephemeral port (the 0.2
-    /// path defers to listen). Implemented as an immediate listen-capable
-    /// socket held in the `.bound` state; `listenNow` is then a pure state
-    /// transition.
+    /// WASI-0.3 one-shot `bind` (ADR-0205 phase C): the OS bind executes now,
+    /// without listening, so `get-local-address` reports the port
+    /// `getsockname` resolved (the 0.2 path defers the bind to listen).
     pub fn bindNow(self: *TcpSocket, nio: NetworkIo) !void {
-        const io = try nio.io();
+        _ = try nio.io();
         if (self.state != .bound) return error.InvalidState;
-        const addr = self.bound_addr.?;
-        self.server = listenReuseAddr(io, addr, self.backlog orelse default_backlog) catch |err| {
+        self.bound = bindStream(self.bound_addr.?) catch |err| {
             self.state = .closed;
             return err;
         };
-        self.bound_addr = self.server.?.socket.address;
+        self.bound_addr = self.bound.?.address;
     }
 
     /// WASI-0.3 `listen` on a `bindNow`-bound socket (or an unbound one via
-    /// an implicit any-address bind).
+    /// an implicit any-address bind). A failed OS listen leaves the socket
+    /// bound.
     pub fn listenNow(self: *TcpSocket, nio: NetworkIo) !void {
         // As in `startBind`: a host without io fails before the state changes.
         _ = try nio.io();
@@ -303,7 +330,9 @@ pub const TcpSocket = struct {
             try self.finishBind();
             try self.bindNow(nio);
         }
-        if (self.state != .bound or self.server == null) return error.InvalidState;
+        if (self.state != .bound or self.bound == null) return error.InvalidState;
+        self.server = try listenBound(self.bound.?, self.backlog orelse default_backlog);
+        self.bound = null;
         self.state = .listening;
     }
 
@@ -396,29 +425,26 @@ pub const TcpSocket = struct {
     }
 
     /// WASI-0.3 `connect` on an explicitly BOUND socket (official
-    /// sockets-tcp-connect test_explicit_bind): the `bindNow` placeholder
-    /// listener is dropped and a fresh socket re-binds the SAME resolved
-    /// address then connects — raw posix composition with SO_REUSEADDR on
-    /// POSIX (`rawBoundConnect`), the own AFD bind+connect on windows
-    /// (`winBoundConnect`; the just-released port rebinds under the
-    /// windows default semantics without a reuse option).
+    /// sockets-tcp-connect test_explicit_bind): the socket `bindNow` bound
+    /// connects itself, so its port is never released. A failed connect
+    /// closes it, as WASI leaves the socket closed.
     pub fn connectFromBound(self: *TcpSocket, nio: NetworkIo, addr: net.IpAddress) !void {
         const io = try nio.io();
-        if (self.state != .bound or self.server == null) return error.InvalidState;
+        if (self.state != .bound or self.bound == null) return error.InvalidState;
         if (!familyMatches(self.family, addr)) return error.InvalidArgument;
-        const local = self.bound_addr.?; // bindNow resolved it
-        self.server.?.deinit(io);
-        self.server = null;
+        const sock = self.bound.?;
+        self.bound = null;
         self.state = .connect_started;
-        const handle = (if (builtin.os.tag == .windows)
-            winBoundConnect(self.family, local, addr)
+        (if (builtin.os.tag == .windows)
+            winAfdConnect(sock.handle, addr)
         else
-            rawBoundConnect(local, addr)) catch |err| {
+            posixConnectBound(sock.handle, addr)) catch |err| {
+            sock.close(io);
             self.connect_err = err;
             return;
         };
-        self.stream = .{ .socket = .{ .handle = handle, .address = local } };
-        self.local_addr = local;
+        self.stream = .{ .socket = sock };
+        self.local_addr = sock.address;
         self.remote_addr = addr;
     }
 
@@ -630,37 +656,11 @@ pub const UdpSocket = struct {
     }
 };
 
-/// Raw socket+SO_REUSEADDR+bind+connect composition (ADR-0070 amendment
-/// 2026-08-11): the pinned `std.Io.net` cannot connect FROM a bound socket,
-/// so the WASI-0.3 bind→connect transition composes one from
-/// `posix.system` primitives (= libc on every zwasm build — `link_libc` is
-/// always on) and the PUBLIC `std.Io.Threaded` sockaddr converters. The fd
-/// then plugs into the normal `net.Stream` vtable paths (read/write/poll/
-/// shutdown/close all take the handle). No CLOEXEC: the portable c surface
-/// has no SOCK_CLOEXEC, and zwasm never execs.
-fn rawBoundConnect(local: net.IpAddress, remote: net.IpAddress) !net.Socket.Handle {
-    if (builtin.os.tag == .windows) return error.OptionUnsupported;
-    const af: c_uint = switch (local) {
-        .ip4 => posix.AF.INET,
-        .ip6 => posix.AF.INET6,
-    };
-    const fd = posix.system.socket(af, posix.SOCK.STREAM, 0);
-    if (posix.errno(fd) != .SUCCESS) return error.SystemResources;
-    errdefer _ = posix.system.close(fd);
-    const on = std.mem.toBytes(@as(c_int, 1));
-    if (af == posix.AF.INET6) try posix.setsockopt(fd, posix.IPPROTO.IPV6, posix.IPV6.V6ONLY, &on);
-    // SO_REUSEADDR pre-bind: the same WIT bind contract as the listen
-    // paths (TIME_WAIT must not block the rebind).
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &on);
-    var local_storage: std.Io.Threaded.PosixAddress = undefined;
-    const local_len = std.Io.Threaded.addressToPosix(&local, &local_storage);
-    switch (posix.errno(posix.system.bind(fd, &local_storage.any, local_len))) {
-        .SUCCESS => {},
-        .ADDRINUSE => return error.AddressInUse,
-        .ADDRNOTAVAIL => return error.AddressUnavailable,
-        .ACCES => return error.AccessDenied,
-        else => return error.Unexpected,
-    }
+/// `connect` on a socket `posixBindStream` bound: the pinned `std.Io.net`
+/// cannot connect FROM a bound socket. The fd then plugs into the normal
+/// `net.Stream` vtable paths (read/write/poll/shutdown/close all take the
+/// handle).
+fn posixConnectBound(fd: net.Socket.Handle, remote: net.IpAddress) !void {
     var remote_storage: std.Io.Threaded.PosixAddress = undefined;
     const remote_len = std.Io.Threaded.addressToPosix(&remote, &remote_storage);
     switch (posix.errno(posix.system.connect(fd, &remote_storage.any, remote_len))) {
@@ -670,9 +670,11 @@ fn rawBoundConnect(local: net.IpAddress, remote: net.IpAddress) !net.Socket.Hand
         .NETUNREACH => return error.NetworkUnreachable,
         .HOSTUNREACH => return error.HostUnreachable,
         .ADDRINUSE => return error.AddressInUse,
+        // `package.wit` maps EADDRNOTAVAIL to address-in-use on Linux only:
+        // another socket on this address is connected to the same peer.
+        .ADDRNOTAVAIL => return if (builtin.os.tag == .linux) error.AddressInUse else error.Unexpected,
         else => return error.Unexpected,
     }
-    return fd;
 }
 
 /// `resolve-addresses` failure classes, mirroring the ip-name-lookup WIT's
@@ -1031,9 +1033,9 @@ fn winAfdListen(handle: win.HANDLE, backlog: u31) !void {
     }
 }
 
-/// IOCTL_AFD_CONNECT for datagram sockets (sets the default peer). The
-/// stream path stays on the stdlib (its SO_REUSE_UNICASTPORT is valid
-/// there); dgram must avoid it.
+/// IOCTL_AFD_CONNECT: a stream socket's connect, a datagram socket's default
+/// peer. Used in place of the stdlib connect, whose windows path maps no
+/// failure status.
 fn winAfdConnect(handle: win.HANDLE, addr: net.IpAddress) !void {
     const Storage = extern struct { Reserved0: [3]usize = @splat(0), Address: std.Io.Threaded.PosixAddress };
     var storage: Storage = .{ .Address = undefined };
@@ -1088,9 +1090,8 @@ fn winAfdSend(handle: win.HANDLE, bytes: []const u8) !usize {
     };
 }
 
-/// Windows connect-from-a-bound-address (the stream analogue of
-/// `rawBoundConnect`): fresh AFD stream socket, bind the released local
-/// address, then the CONNECT ioctl (blocking via the event wait).
+/// Windows connect from `local`: fresh AFD stream socket, bind, then the
+/// CONNECT ioctl (blocking via the event wait).
 fn winBoundConnect(family: AddressFamily, local: net.IpAddress, remote: net.IpAddress) !win.HANDLE {
     const handle = try winOpenSocketAfd(family, .stream);
     errdefer win.CloseHandle(handle);
@@ -1099,19 +1100,15 @@ fn winBoundConnect(family: AddressFamily, local: net.IpAddress, remote: net.IpAd
     return handle;
 }
 
-/// Windows TCP listen with the WIT bind contract (UNIQUE share).
-fn winListen(addr: net.IpAddress, backlog: u31) !net.Server {
+/// Windows TCP bind with the WIT bind contract (UNIQUE share).
+fn winBindStream(addr: net.IpAddress) !net.Socket {
     const handle = try winOpenSocketAfd(switch (addr) {
         .ip4 => .ipv4,
         .ip6 => .ipv6,
     }, .stream);
     errdefer win.CloseHandle(handle);
     const resolved = try winAfdBind(handle, addr);
-    try winAfdListen(handle, backlog);
-    return .{
-        .socket = .{ .handle = handle, .address = resolved },
-        .options = .{ .mode = .stream, .protocol = .tcp },
-    };
+    return .{ .handle = handle, .address = resolved };
 }
 
 /// Windows UDP bind with UNIQUE share + WIT status mapping.
@@ -1375,6 +1372,11 @@ test "tcp bind honors the spec's SO_REUSEADDR contract: TIME_WAIT rebind ok, act
     try testing.expectEqual(port, (try rebind.localAddress()).getPort());
 }
 
+/// The handle a 0.3 `bind` opened, before `listen` or `connect` takes it.
+fn boundHandle(sock: *const TcpSocket) net.Socket.Handle {
+    return sock.bound.?.handle;
+}
+
 test "tcp connect from an explicitly bound socket preserves the bound port" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -1397,11 +1399,21 @@ test "tcp connect from an explicitly bound socket preserves the bound port" {
     try client.bindNow(nio);
     const bound_port = (try client.localAddress()).getPort();
     try testing.expect(bound_port != 0);
+    const bound_handle = boundHandle(&client);
+    // A mark on the bound socket, which a socket reopened for the connect
+    // would not carry: on POSIX a reopened socket can reuse the fd number.
+    if (builtin.os.tag != .windows) try posix.setsockopt(bound_handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, &std.mem.toBytes(@as(c_int, 1)));
 
     try client.connectFromBound(nio, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
     try client.finishConnect();
     try testing.expectEqual(TcpState.connected, client.state);
-    // The bound port survives the connect (the raw composition re-binds it).
+    try testing.expectEqual(bound_handle, client.stream.?.socket.handle);
+    if (builtin.os.tag != .windows) {
+        var keep_alive: c_int = 0;
+        var len: posix.socklen_t = @sizeOf(c_int);
+        try testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.getsockopt(client.stream.?.socket.handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&keep_alive), &len)));
+        try testing.expect(keep_alive != 0);
+    }
     try testing.expectEqual(bound_port, (try client.localAddress()).getPort());
     try testing.expectEqual(srv_port, (try client.remoteAddress()).getPort());
 
@@ -1418,6 +1430,181 @@ test "tcp connect from an explicitly bound socket preserves the bound port" {
     var buf: [8]u8 = undefined;
     const got = try accepted.recv(io, &buf);
     try testing.expectEqualStrings("ping", buf[0..got]);
+}
+
+test "a connect to a socket the 0.3 bind bound is not established" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var sock = TcpSocket.create(nio, .ipv4);
+    defer sock.deinit(io);
+    try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try sock.finishBind();
+    try sock.bindNow(nio);
+    const target: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) };
+
+    switch (builtin.os.tag) {
+        // Linux and Windows answer the SYN with a reset.
+        .linux, .windows => {
+            var client = TcpSocket.create(nio, .ipv4);
+            defer client.deinit(io);
+            try client.startConnect(nio, target);
+            try testing.expectError(error.ConnectionRefused, client.finishConnect());
+        },
+        // XNU drops a SYN for a socket that is bound and not listening
+        // (`tcp_input`: TCPS_CLOSED goes to `drop`, not `dropwithreset`), so
+        // the connect gets no answer. TCP_CONNECTIONTIMEOUT ends it after 1 s.
+        .macos => {
+            const client = try posixBindStream(.{ .ip4 = net.Ip4Address.loopback(0) });
+            defer client.close(io);
+            try posix.setsockopt(client.handle, posix.IPPROTO.TCP, posix.TCP.CONNECTIONTIMEOUT, &std.mem.toBytes(@as(c_int, 1)));
+            try testing.expectError(error.ConnectionTimedOut, posixConnectBound(client.handle, target));
+        },
+        else => {},
+    }
+}
+
+test "deinit closes a socket the 0.3 bind bound" {
+    // POSIX only: a closed handle reads back EBADF.
+    // SIBLING-AT: src/wasi/p2_sockets.zig "a failed connect from a bound socket closes it and frees its port"
+    if (comptime builtin.os.tag == .windows) return;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var sock = TcpSocket.create(nio, .ipv4);
+    try sock.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try sock.finishBind();
+    try sock.bindNow(nio);
+    const handle = boundHandle(&sock);
+    sock.deinit(io);
+    var sock_type: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(posix.E.BADF, posix.errno(posix.system.getsockopt(handle, posix.SOL.SOCKET, posix.SO.TYPE, std.mem.asBytes(&sock_type), &len)));
+}
+
+test "two TCP sockets bound to one address never both listen" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var a = TcpSocket.create(nio, .ipv4);
+    defer a.deinit(io);
+    try a.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try a.finishBind();
+    try a.bindNow(nio);
+    const port = (try a.localAddress()).getPort();
+
+    var b = TcpSocket.create(nio, .ipv4);
+    defer b.deinit(io);
+    try b.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try b.finishBind();
+    if (comptime builtin.os.tag == .linux) {
+        // SO_REUSEADDR on both lets two sockets bind one address while
+        // neither listens; the second listen is refused.
+        try b.bindNow(nio);
+        try a.listenNow(nio);
+        try testing.expectError(error.AddressInUse, b.listenNow(nio));
+        try testing.expectEqual(TcpState.bound, b.state);
+    } else {
+        // macOS needs SO_REUSEPORT for an exact duplicate; Windows binds
+        // with AFD_SHARE_UNIQUE.
+        try testing.expectError(error.AddressInUse, b.bindNow(nio));
+        try a.listenNow(nio);
+    }
+
+    var client = TcpSocket.create(nio, .ipv4);
+    defer client.deinit(io);
+    try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try client.finishConnect();
+    try waitReadable(io, a.server.?.socket.handle);
+    var accepted = try a.accept(io);
+    defer accepted.deinit(io);
+    try testing.expectEqual((try client.localAddress()).getPort(), (try accepted.remoteAddress()).getPort());
+}
+
+test "a failed connect from a bound socket closes it and frees its port" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    // A port bound and closed again has no socket: every OS answers a SYN
+    // to it with a reset.
+    var gone = TcpSocket.create(nio, .ipv4);
+    try gone.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try gone.finishBind();
+    try gone.bindNow(nio);
+    const refused_port = (try gone.localAddress()).getPort();
+    gone.deinit(io);
+
+    var client = TcpSocket.create(nio, .ipv4);
+    defer client.deinit(io);
+    try client.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try client.finishBind();
+    try client.bindNow(nio);
+    const port = (try client.localAddress()).getPort();
+    const handle = boundHandle(&client);
+    try client.connectFromBound(nio, .{ .ip4 = net.Ip4Address.loopback(refused_port) });
+    try testing.expectError(error.ConnectionRefused, client.finishConnect());
+    try testing.expect(client.bound == null);
+    // Linux lets `next` bind and listen beside an open, unlistening socket on
+    // the port, so the fd itself is checked.
+    if (builtin.os.tag != .windows) {
+        var sock_type: c_int = 0;
+        var len: posix.socklen_t = @sizeOf(c_int);
+        try testing.expectEqual(posix.E.BADF, posix.errno(posix.system.getsockopt(handle, posix.SOL.SOCKET, posix.SO.TYPE, std.mem.asBytes(&sock_type), &len)));
+    }
+
+    var next = TcpSocket.create(nio, .ipv4);
+    defer next.deinit(io);
+    try next.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try next.finishBind();
+    try next.bindNow(nio);
+    try next.listenNow(nio);
+}
+
+test "a second connect to one peer from a shared bound address is address-in-use" {
+    // Linux only: macOS and Windows refuse the second bind, so the second
+    // connect never happens there.
+    // SIBLING-AT: src/wasi/p2_sockets.zig "two TCP sockets bound to one address never both listen"
+    if (comptime builtin.os.tag != .linux) return;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const host = grantedHost(io);
+    const nio = try host.network();
+
+    var listener = TcpSocket.create(nio, .ipv4);
+    defer listener.deinit(io);
+    try listener.listenNow(nio);
+    const srv_port = (try listener.localAddress()).getPort();
+
+    var a = TcpSocket.create(nio, .ipv4);
+    defer a.deinit(io);
+    try a.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(0) });
+    try a.finishBind();
+    try a.bindNow(nio);
+    const port = (try a.localAddress()).getPort();
+
+    var b = TcpSocket.create(nio, .ipv4);
+    defer b.deinit(io);
+    try b.startBind(nio, .{ .ip4 = net.Ip4Address.loopback(port) });
+    try b.finishBind();
+    try b.bindNow(nio);
+
+    try a.connectFromBound(nio, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
+    try a.finishConnect();
+    try b.connectFromBound(nio, .{ .ip4 = net.Ip4Address.loopback(srv_port) });
+    try testing.expectError(error.AddressInUse, b.finishConnect());
 }
 
 test "tcp listenNow on a bound socket fails without the host's io, before the state changes" {
@@ -1547,23 +1734,13 @@ test "each opener of an IPv6 socket sets IPV6_V6ONLY" {
     const any: net.IpAddress = .{ .ip6 = net.Ip6Address.unspecified(0) };
     var all_set = true;
 
-    // posixListen
-    var listener = TcpSocket.create(nio, .ipv6);
-    defer listener.deinit(io);
-    try listener.startBind(nio, any);
-    try listener.finishBind();
-    try listener.bindNow(nio);
-    if (!try isV6Only("listen", listener.server.?.socket.handle)) all_set = false;
-
-    // rawBoundConnect
-    var client = TcpSocket.create(nio, .ipv6);
-    defer client.deinit(io);
-    try client.startBind(nio, any);
-    try client.finishBind();
-    try client.bindNow(nio);
-    try client.connectFromBound(nio, .{ .ip6 = net.Ip6Address.loopback(listener.server.?.socket.address.getPort()) });
-    try client.finishConnect();
-    if (!try isV6Only("bound connect", client.stream.?.socket.handle)) all_set = false;
+    // posixBindStream: every TCP socket but an unbound connect's.
+    var tcp = TcpSocket.create(nio, .ipv6);
+    defer tcp.deinit(io);
+    try tcp.startBind(nio, any);
+    try tcp.finishBind();
+    try tcp.bindNow(nio);
+    if (!try isV6Only("tcp bind", boundHandle(&tcp))) all_set = false;
 
     // UdpSocket.bind
     var udp = UdpSocket.create(nio, .ipv6);
