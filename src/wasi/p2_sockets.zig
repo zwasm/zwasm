@@ -747,13 +747,17 @@ pub const ResolveError = error{
 /// resolver (/etc/hosts + resolv.conf DNS on POSIX). v4-mapped v6 results are
 /// dropped per the WIT ("never returns IPv4-mapped IPv6 addresses"); an empty
 /// post-filter result is name-unresolvable ("never succeeds with 0 results").
-/// Completes eagerly (async-eager, ADR-0205 D5) — resolver latency blocks the
-/// runtime, the same class as the documented http-send eager path.
-pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) (ResolveError || error{ Canceled, NoHostIo, AccessDenied })!usize {
+/// A name is refused as `ResolverFailure` when the `Io` cannot run the lookup
+/// concurrently (`lookupEach`). Every address is appended to `out`, which has
+/// no cap: the resolver bounds the count. On an error nothing is appended; an
+/// allocation failure answers `OutOfMemory` once the lookup has returned.
+/// Completes eagerly (async-eager, ADR-0205 D5) —
+/// resolver latency blocks the runtime, the same class as the documented
+/// http-send eager path.
+pub fn resolveAddresses(nio: NetworkIo, name: []const u8, alloc: std.mem.Allocator, out: *std.ArrayList(net.IpAddress)) (ResolveError || error{ Canceled, NoHostIo, AccessDenied, OutOfMemory })!void {
     const io = try nio.io();
     if (net.IpAddress.parse(name, 0)) |a| {
-        out[0] = a;
-        return 1;
+        return out.append(alloc, a);
     } else |_| {
         // Not a literal — fall through to the resolver.
     }
@@ -764,30 +768,74 @@ pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) 
     var copy: [net.HostName.max_len]u8 = undefined;
     const hn = net.HostName.init(std.ascii.lowerString(&copy, name)) catch return error.InvalidName;
     try nio.checkName(hn);
-    var buffer: [32]net.HostName.LookupResult = undefined;
-    var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
-    hn.lookup(io, &queue, .{ .port = 0 }) catch |e| return switch (e) {
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    // After a failed append the lookup is still drained: `lookupEach` returns
+    // only once it has.
+    const Kept = struct {
+        alloc: std.mem.Allocator,
+        out: *std.ArrayList(net.IpAddress),
+        oom: bool = false,
+        pub fn address(self: *@This(), a: net.IpAddress) void {
+            if (self.oom or isV4MappedV6(a)) return;
+            self.out.append(self.alloc, a) catch {
+                self.oom = true;
+            };
+        }
+    };
+    var kept: Kept = .{ .alloc = alloc, .out = out };
+    lookupEach(io, hn, 0, &kept) catch |e| return switch (e) {
         error.UnknownHostName, error.NoAddressReturned => error.NameUnresolvable,
         error.NameServerFailure => error.TemporaryResolverFailure,
         error.InvalidDnsARecord, error.InvalidDnsAAAARecord, error.InvalidDnsCnameRecord => error.PermanentResolverFailure,
         error.Canceled => error.Canceled,
         else => error.ResolverFailure,
     };
-    var n: usize = 0;
-    while (queue.getOne(io)) |r| switch (r) {
-        .address => |a| {
-            if (n < out.len and !isV4MappedV6(a)) {
-                out[n] = a;
-                n += 1;
-            }
-        },
-        .canonical_name => {},
-    } else |err| switch (err) {
-        error.Closed => {},
-        error.Canceled => return error.Canceled,
+    if (kept.oom) return error.OutOfMemory;
+    if (out.items.len == start) return error.NameUnresolvable;
+}
+
+/// `hn.lookup`, each address it yields passed to `sink.address` in the
+/// resolver's order. std puts every result into a queue only this caller
+/// drains, blocking while it is full, so the lookup must run while the caller
+/// drains (#814): it is started with `io.concurrent`, never `io.async`, which
+/// may run it inline. Without concurrency it is not started, and the answer is
+/// `ConcurrencyUnavailable`. A lookup error wins over the addresses already
+/// passed; `Canceled` wins over both when the drain meets the cancel, and one
+/// it does not meet stays pending for the caller.
+pub fn lookupEach(io: std.Io, hn: net.HostName, port: u16, sink: anytype) (net.HostName.LookupError || std.Io.ConcurrentError)!void {
+    var buffer: [32]net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    var lookup = try io.concurrent(lookupClosing, .{ hn, io, &queue, .{ .port = port } });
+    // The queue is in this frame, so the lookup is drained to its close and
+    // awaited before this returns, a cancel included. Not cancel-then-await:
+    // a cancel reaches only the lookup's next cancelation point, so a later
+    // `putOne` into a full queue would wait on a drain that has stopped.
+    var canceled = false;
+    while (true) {
+        const r = (if (canceled) queue.getOneUncancelable(io) else queue.getOne(io)) catch |e| switch (e) {
+            error.Closed => break,
+            error.Canceled => {
+                canceled = true;
+                continue;
+            },
+        };
+        switch (r) {
+            .address => |a| sink.address(a),
+            .canonical_name => {},
+        }
     }
-    if (n == 0) return error.NameUnresolvable;
-    return n;
+    const result = lookup.await(io);
+    if (canceled) return error.Canceled;
+    return result;
+}
+
+/// `hn.lookup`, then `queue` closed: std has `netLookup` close it, but
+/// `lookupEach` drains until it is closed, so an `Io` that does not would hold
+/// the call forever.
+fn lookupClosing(hn: net.HostName, io: std.Io, queue: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+    defer queue.close(io);
+    return hn.lookup(io, queue, options);
 }
 
 /// `::ffff:a.b.c.d`. `wasi:sockets` calls it the wrong address family on
@@ -1205,6 +1253,64 @@ const testing = std.testing;
 /// A host holding the grant, for the tests' `NetworkIo` mints.
 fn grantedHost(io: std.Io) host_mod.Host {
     return .{ .alloc = testing.allocator, .allow_network = true, .io = io };
+}
+
+/// An `Io` whose `netLookup` queues `answers` addresses, 192.0.2.1 up, one
+/// `putOne` each as std's does, then closes the queue. `calls` counts the
+/// lookups; `done` is set when one has returned. One at a time: the state is
+/// global.
+pub const TestLookup = struct {
+    var base: std.Io = undefined;
+    var answers: u8 = 0;
+    pub var calls: usize = 0;
+    pub var done: std.Io.Event = .unset;
+    vtable: std.Io.VTable,
+
+    pub fn init(base_io: std.Io, n: u8) TestLookup {
+        base = base_io;
+        answers = n;
+        calls = 0;
+        done = .unset;
+        var vtable = base_io.vtable.*;
+        vtable.netLookup = netLookup;
+        return .{ .vtable = vtable };
+    }
+
+    pub fn io(self: *const TestLookup) std.Io {
+        return .{ .userdata = base.userdata, .vtable = &self.vtable };
+    }
+
+    pub fn nth(i: u8) net.IpAddress {
+        return .{ .ip4 = .{ .bytes = .{ 192, 0, 2, i + 1 }, .port = 0 } };
+    }
+
+    fn netLookup(_: ?*anyopaque, _: net.HostName, q: *std.Io.Queue(net.HostName.LookupResult), _: net.HostName.LookupOptions) net.HostName.LookupError!void {
+        calls += 1;
+        defer done.set(base);
+        defer q.close(base);
+        for (0..answers) |i| q.putOne(base, .{ .address = nth(@intCast(i)) }) catch |e| return switch (e) {
+            error.Canceled => error.Canceled,
+            error.Closed => unreachable, // only this closes it
+        };
+    }
+};
+
+/// `function(args)`, or null when it has not returned within `bound`: a
+/// lookup that never returns fails its test instead of holding the run.
+pub fn testWithin(io: std.Io, bound: std.Io.Duration, function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !?@typeInfo(@TypeOf(function)).@"fn".return_type.? {
+    const Race = union(enum) {
+        done: @typeInfo(@TypeOf(function)).@"fn".return_type.?,
+        expired: std.Io.Cancelable!void,
+    };
+    var results: [2]Race = undefined;
+    var race: std.Io.Select(Race) = .init(io, &results);
+    defer race.cancelDiscard();
+    try race.concurrent(.done, function, args);
+    try race.concurrent(.expired, std.Io.sleep, .{ io, bound, .awake });
+    return switch (try race.await()) {
+        .done => |r| r,
+        .expired => null,
+    };
 }
 
 test "tcp client lifecycle: create → connect → echo against a loopback listener" {
@@ -1740,7 +1846,8 @@ test "tcp listener state machine: invalid transitions are rejected" {
 }
 
 test "resolveAddresses looks up the lower-cased host copy, its trailing dot kept, that the check was asked about" {
-    // A `netLookup` that records the name and answers nothing, so no resolver runs.
+    // A `netLookup` that records the name and answers nothing, so no resolver
+    // runs. It leaves the queue open, as a non-std `Io` may (`lookupClosing`).
     const Spy = struct {
         var seen: [net.HostName.max_len]u8 = undefined;
         var seen_len: usize = 0;
@@ -1757,12 +1864,128 @@ test "resolveAddresses looks up the lower-cased host copy, its trailing dot kept
     var policy: host_mod.TestPolicy = .{};
     var host: host_mod.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = .{ .userdata = testing.io.userdata, .vtable = &vtable }, .network_check = policy.check() };
     var name = "ZWASM.Example.".*;
-    var out: [4]net.IpAddress = undefined;
-    try testing.expectError(error.NameUnresolvable, resolveAddresses(try host.network(), &name, &out));
+    var out: std.ArrayList(net.IpAddress) = .empty;
+    try testing.expectError(error.NameUnresolvable, resolveAddresses(try host.network(), &name, testing.allocator, &out));
     try testing.expectEqualStrings("zwasm.example.", Spy.seen[0..Spy.seen_len]);
     const at = @intFromPtr(&name);
     try testing.expect(Spy.seen_at < at or Spy.seen_at >= at + name.len);
     try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "zwasm.example" }});
+}
+
+test "resolveAddresses returns all of a name's more than 32 addresses when async has no thread (#814)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const lookup: TestLookup = .init(threaded.io(), 33);
+    const host = grantedHost(lookup.io());
+    var out: std.ArrayList(net.IpAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    const r = (try testWithin(threaded.io(), .fromSeconds(10), resolveAddresses, .{ try host.network(), "many.test", testing.allocator, &out })) orelse return error.TestTimedOut;
+    try r;
+    try testing.expectEqual(33, out.items.len);
+    for (out.items, 0..) |a, i| try testing.expect(a.eql(&TestLookup.nth(@intCast(i))));
+    try testing.expectEqual(1, TestLookup.calls);
+}
+
+test "resolveAddresses, out of memory mid-answer, drains the lookup and appends nothing (#814)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const lookup: TestLookup = .init(threaded.io(), 40);
+    const host = grantedHost(lookup.io());
+    // The first append allocates; growing the list cannot remap and fails to allocate.
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var out: std.ArrayList(net.IpAddress) = .empty;
+    defer out.deinit(failing.allocator());
+    // 40 answers fill the 32-slot queue: a drain that stopped at the failure would hold the lookup.
+    const r = (try testWithin(threaded.io(), .fromSeconds(10), resolveAddresses, .{ try host.network(), "many.test", failing.allocator(), &out })) orelse return error.TestTimedOut;
+    try testing.expectError(error.OutOfMemory, r);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(0, out.items.len);
+    try testing.expect(TestLookup.done.isSet());
+    try testing.expectEqual(1, TestLookup.calls);
+}
+
+test "resolveAddresses refuses a name, without looking it up, on an Io without concurrency (#814)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const lookup: TestLookup = .init(threaded.io(), 1);
+    const host = grantedHost(lookup.io());
+    const nio = try host.network();
+    var out: std.ArrayList(net.IpAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectError(error.ResolverFailure, resolveAddresses(nio, "one.test", testing.allocator, &out));
+    try testing.expectEqual(0, TestLookup.calls);
+    try resolveAddresses(nio, "192.0.2.7", testing.allocator, &out);
+    try testing.expectEqual(1, out.items.len);
+    try testing.expectEqual(0, TestLookup.calls);
+}
+
+/// A caller of `lookupEach` canceled at its first address. std passes a
+/// cancelation point only where a task blocks, so `lookupEach` answers
+/// `Canceled` if its drain blocks after the cancel and otherwise returns with
+/// the cancel still pending: `lookup` asks for that, so either way it answers
+/// `Canceled`, and `error.TestCancelLost` if the cancel was taken and not
+/// answered.
+const CancelAtFirst = struct {
+    io: std.Io,
+    /// The cancel waits until the fake lookup has returned.
+    after_lookup: bool,
+    n: usize = 0,
+    first: std.Io.Event = .unset,
+
+    // Holds the caller at its first address until the cancel lands, then
+    // re-arms it for the caller's next cancelation point.
+    pub fn address(self: *CancelAtFirst, _: net.IpAddress) void {
+        self.n += 1;
+        if (self.n != 1) return;
+        self.first.set(self.io);
+        self.io.sleep(.fromSeconds(30), .awake) catch |e| switch (e) {
+            error.Canceled => self.io.recancel(),
+        };
+    }
+
+    fn lookup(self: *CancelAtFirst, lookup_io: std.Io, hn: net.HostName) (net.HostName.LookupError || std.Io.ConcurrentError || error{TestCancelLost})!void {
+        try lookupEach(lookup_io, hn, 0, self);
+        try self.io.checkCancel();
+        return error.TestCancelLost;
+    }
+
+    fn run(self: *CancelAtFirst, lookup_io: std.Io) !void {
+        var caller = try self.io.concurrent(lookup, .{ self, lookup_io, try net.HostName.init("many.test") });
+        errdefer if (caller.cancel(self.io)) {
+            // Stopped; this path answers its own error.
+        } else |_| {
+            // Stopped either way.
+        };
+        try self.first.wait(self.io);
+        if (self.after_lookup) try TestLookup.done.wait(self.io);
+        return caller.cancel(self.io);
+    }
+
+    fn expect(io: std.Io, answers: u8, after_lookup: bool) !void {
+        const fake: TestLookup = .init(io, answers);
+        var self: CancelAtFirst = .{ .io = io, .after_lookup = after_lookup };
+        const r = (try testWithin(io, .fromSeconds(10), run, .{ &self, fake.io() })) orelse return error.TestTimedOut;
+        // A lookup still running writes into a frame that has returned, and
+        // `threaded.deinit` would wait on it: stop here, under the test's name.
+        if (!TestLookup.done.isSet()) @panic("lookupEach answered before its lookup returned");
+        try testing.expectError(error.Canceled, r);
+        try testing.expectEqual(answers, self.n);
+    }
+};
+
+test "lookupEach, canceled while the lookup still produces, drains and awaits it and keeps the cancel (#814)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    // 40 do not fit the queue, so the lookup is still running at the cancel.
+    try CancelAtFirst.expect(threaded.io(), 40, false);
+}
+
+test "lookupEach, canceled after the lookup returned, drains it and keeps the cancel (#814)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    // 33 fit (one held by the caller, 32 queued), so the lookup returns
+    // before the cancel and the drain finds every address queued.
+    try CancelAtFirst.expect(threaded.io(), 33, true);
 }
 
 test "resolve-addresses core: literals parse locally, invalid names reject, localhost resolves" {
@@ -1771,24 +1994,29 @@ test "resolve-addresses core: literals parse locally, invalid names reject, loca
     const io = threaded.io();
     const host = grantedHost(io);
     const nio = try host.network();
-    var out: [8]net.IpAddress = undefined;
+    var out: std.ArrayList(net.IpAddress) = .empty;
+    defer out.deinit(testing.allocator);
 
     // IP literals: parsed locally, returned as-is (the WIT fast path).
-    try testing.expectEqual(@as(usize, 1), try resolveAddresses(nio, "192.0.2.7", &out));
-    try testing.expectEqual(@as(u8, 192), out[0].ip4.bytes[0]);
-    try testing.expectEqual(@as(usize, 1), try resolveAddresses(nio, "::1", &out));
-    try testing.expectEqual(@as(u8, 1), out[0].ip6.bytes[15]);
+    try resolveAddresses(nio, "192.0.2.7", testing.allocator, &out);
+    try testing.expectEqual(1, out.items.len);
+    try testing.expectEqual(@as(u8, 192), out.items[0].ip4.bytes[0]);
+    out.clearRetainingCapacity();
+    try resolveAddresses(nio, "::1", testing.allocator, &out);
+    try testing.expectEqual(1, out.items.len);
+    try testing.expectEqual(@as(u8, 1), out.items[0].ip6.bytes[15]);
+    out.clearRetainingCapacity();
 
     // Syntactically invalid → invalid-argument class.
-    try testing.expectError(error.InvalidName, resolveAddresses(nio, "bad name!", &out));
+    try testing.expectError(error.InvalidName, resolveAddresses(nio, "bad name!", testing.allocator, &out));
 
     // Real resolution via the hosts file (deterministic on POSIX runners;
     // the windows resolver path is exercised by the same core through the
     // stdlib but "localhost" hosts-file behavior there is not pinned).
     if (builtin.os.tag != .windows) {
-        const n = try resolveAddresses(nio, "localhost", &out);
-        try testing.expect(n >= 1);
-        for (out[0..n]) |a| switch (a) {
+        try resolveAddresses(nio, "localhost", testing.allocator, &out);
+        try testing.expect(out.items.len >= 1);
+        for (out.items) |a| switch (a) {
             .ip4 => |v| try testing.expectEqual(@as(u8, 127), v.bytes[0]),
             .ip6 => |v| try testing.expectEqual(@as(u8, 1), v.bytes[15]),
         };

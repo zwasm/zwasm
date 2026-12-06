@@ -279,11 +279,12 @@ pub const Host = struct {
     /// no grant, asks it whenever it is set. While it is set, UDP (receive
     /// included) and HTTP are refused: they do not ask it yet.
     network_check: ?NetworkCheck = null,
-    /// `std.Io` value used for filesystem syscalls (`path_open`,
-    /// future `fd_read` / `fd_write` over file fds). Set by the
-    /// binding at instance setup (§9.4 / 4.7+) from the engine's
-    /// io context; tests pass `std.testing.io`. When null, fs
-    /// syscalls return `Errno.nosys`.
+    /// `std.Io` value the host calls do their I/O through (files,
+    /// sockets, name lookup, HTTP). Set by the binding at instance
+    /// setup (§9.4 / 4.7+) from the engine's io context; tests pass
+    /// `std.testing.io`. When null, fs syscalls return `Errno.nosys`.
+    /// A name lookup runs as a concurrent task on it and is refused
+    /// when it cannot start one at that moment.
     io: ?std.Io = null,
 
     /// The only reader of `allow_network`: the `p2_sockets.zig` functions that

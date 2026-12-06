@@ -891,30 +891,30 @@ fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
 /// one lost SYN at the usual 1 s retransmission timeout.
 const http_connect_limit: std.Io.Duration = .fromSeconds(2);
 
-/// Every address `name` resolves to, in the resolver's order. The lookup is
-/// started with `async` into a 32-slot queue drained here, as std's
-/// `HostName.connect` does it: the glibc path queues every result.
-fn lookupAddresses(io: std.Io, name: std.Io.net.HostName, port: u16, alloc: std.mem.Allocator, out: *std.ArrayList(std.Io.net.IpAddress)) (std.Io.net.HostName.LookupError || error{OutOfMemory})!void {
-    var results: [32]std.Io.net.HostName.LookupResult = undefined;
-    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
-    var lookup = io.async(std.Io.net.HostName.lookup, .{ name, io, &queue, .{ .port = port } });
-    var oom = false;
-    while (queue.getOne(io)) |r| switch (r) {
-        // Drained to the end even past a failed append, so the lookup
-        // finishes and is awaited.
-        .address => |a| if (!oom) out.append(alloc, a) catch {
-            oom = true;
-        },
-        .canonical_name => {},
-    } else |e| switch (e) {
-        error.Closed => {},
-        error.Canceled => |c| {
-            try lookup.cancel(io);
-            return c;
-        },
+/// Every address `name` resolves to, in the resolver's order. A name that
+/// `IpAddress.parse` reads is that one address, not looked up; any other is
+/// looked up with `p2sock.lookupEach`, so an `Io` that cannot run the lookup
+/// concurrently gets `ConcurrencyUnavailable`. A lookup error wins over an
+/// `OutOfMemory`.
+fn lookupAddresses(io: std.Io, name: std.Io.net.HostName, port: u16, alloc: std.mem.Allocator, out: *std.ArrayList(std.Io.net.IpAddress)) (std.Io.net.HostName.LookupError || std.Io.ConcurrentError || error{OutOfMemory})!void {
+    if (std.Io.net.IpAddress.parse(name.bytes, port)) |a| {
+        return out.append(alloc, a);
+    } else |_| {
+        // Not a literal std reads: looked up.
     }
-    try lookup.await(io);
-    if (oom) return error.OutOfMemory;
+    const Appended = struct {
+        alloc: std.mem.Allocator,
+        out: *std.ArrayList(std.Io.net.IpAddress),
+        oom: bool = false,
+        pub fn address(self: *@This(), a: std.Io.net.IpAddress) void {
+            if (!self.oom) self.out.append(self.alloc, a) catch {
+                self.oom = true;
+            };
+        }
+    };
+    var appended: Appended = .{ .alloc = alloc, .out = out };
+    try p2sock.lookupEach(io, name, port, &appended);
+    if (appended.oom) return error.OutOfMemory;
 }
 
 /// Connects `client` to the first of `addrs`, tried in order, that answers,
@@ -2156,6 +2156,35 @@ test "connectInOrder: an address that does not answer is given up after the limi
     ep.stop();
     try testing.expect(ep.request().len != 0);
     try testing.expect(took.toMilliseconds() < 10_000);
+}
+
+test "lookupAddresses returns every address of a name with more than 32 when async has no thread (#814)" {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const lookup: p2sock.TestLookup = .init(threaded.io(), 33);
+    var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
+    defer addrs.deinit(testing.allocator);
+    const r = (try p2sock.testWithin(threaded.io(), .fromSeconds(10), lookupAddresses, .{ lookup.io(), try .init("many.test"), 80, testing.allocator, &addrs })) orelse return error.TestTimedOut;
+    try r;
+    try testing.expectEqual(33, addrs.items.len);
+    for (addrs.items, 0..) |a, i| try testing.expect(a.eql(&p2sock.TestLookup.nth(@intCast(i))));
+    try testing.expectEqual(1, p2sock.TestLookup.calls);
+}
+
+test "lookupAddresses refuses a name, without looking it up, on an Io without concurrency, and answers a literal (#814)" {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const lookup: p2sock.TestLookup = .init(threaded.io(), 1);
+    var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
+    defer addrs.deinit(testing.allocator);
+    try testing.expectError(error.ConcurrencyUnavailable, lookupAddresses(lookup.io(), try .init("one.test"), 80, testing.allocator, &addrs));
+    try testing.expectEqual(0, p2sock.TestLookup.calls);
+    try lookupAddresses(lookup.io(), try .init("192.0.2.7"), 8080, testing.allocator, &addrs);
+    try testing.expectEqual(0, p2sock.TestLookup.calls);
+    try testing.expectEqual(1, addrs.items.len);
+    try testing.expect(addrs.items[0].eql(&.{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 8080 } }));
 }
 
 test "connectInOrder: on an Io without concurrency the addresses are still tried in order (#712)" {
