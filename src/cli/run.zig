@@ -1878,15 +1878,176 @@ test "a declined tail call is reported by op, and the default engine still runs 
     try testing.expectEqualStrings("6\n", capture.items);
 }
 
-/// `(module (memory 1) (func (export "go") (result i32)
-///    block i32.const 1 br_if 0 <copies × memory.copy of 0 bytes> end
-///    i32.const 42))`
-/// built in memory: the JIT inlines `memory.copy` (about 200 bytes of arm64
-/// code each), so a 56 KB module puts a megabyte of code behind one branch.
-fn branchOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
+/// Append a Wasm code section (`0x0a`) containing a single function body:
+/// `section_id (0x0a) | uleb(section_len) | count (1) | uleb(body.len) | body`.
+fn appendSingleFunctionCodeSection(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+) !void {
+    var body_len_leb: [5]u8 = undefined;
+    const body_len_bytes = uleb(&body_len_leb, @intCast(body.len));
+    var section_len_leb: [5]u8 = undefined;
+    try out.append(alloc, 0x0a);
+    try out.appendSlice(alloc, uleb(&section_len_leb, 1 + @as(u32, @intCast(body_len_bytes.len)) + @as(u32, @intCast(body.len))));
+    try out.append(alloc, 0x01);
+    try out.appendSlice(alloc, body_len_bytes);
+    try out.appendSlice(alloc, body);
+}
+
+/// `(module (global (mut i32) (i32.const 1)) (func (export "go") (result i32)
+///    (local i32) ;; 0 on iter 0 (falls through), 1 on iter 1 (takes br_if)
+///    (loop $again
+///      (block $skip
+///        (local.get 0) (br_if $skip)
+///        <pairs × (global.get 0) (global.set 0)>)
+///      (if (i32.eqz (local.get 0)) (then
+///        (local.set 0 (i32.const 1)) (br $again))))
+///    (i32.const 42)))`
+/// built in memory: each `global.get 0; global.set 0` emits 8 AArch64 bytes
+/// without `trace.writeBounds`, so 132_000 pairs put >1 MiB behind `br_if`
+/// while keeping the whole compile well inside `trace.zig`'s 32-entry ring.
+fn branchOverGlobalsWasm(alloc: std.mem.Allocator, pairs: u32) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, &.{
+        0x01, 0x01, 0x7f, // 1 local: i32 (flag, starts at 0)
+        0x03, 0x40, // loop $again
+        0x02, 0x40, //   block $skip
+        0x20, 0x00, 0x0d, 0x00, // local.get 0; br_if $skip
+    });
+    for (0..pairs) |_| try body.appendSlice(alloc, &.{ 0x23, 0x00, 0x24, 0x00 }); // global.get 0; global.set 0
+    try body.appendSlice(alloc, &.{
+        0x0b, // end $skip
+        0x20, 0x00, 0x45, // local.get 0; i32.eqz
+        0x04, 0x40, // if
+        0x41, 0x01, 0x21, 0x00, // i32.const 1; local.set 0
+        0x0c, 0x01, // br $again (depth 1: past `if` to `loop`)
+        0x0b, // end if
+        0x0b, // end $again
+        0x41, 0x2a, 0x0b, // i32.const 42; end
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function 0
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x01, 0x0b, // mutable i32 global
+        0x07, 0x06, 0x01, 0x02, 0x67, 0x6f, 0x00, 0x00, // export "go"
+    });
+    try appendSingleFunctionCodeSection(alloc, &out, body.items);
+    return out.toOwnedSlice(alloc);
+}
+
+/// Non-hoistable global traffic keeps these payloads in the loop body without
+/// creating constants for `hoist.zig` to lift out. Each `global.get 0;
+/// global.set 0` occupies 8 AArch64 bytes, positioning the nested branch
+/// targets at imm19's boundary.
+fn branchCascadePayload(
+    alloc: std.mem.Allocator,
+    body: *std.ArrayList(u8),
+    outer: bool,
+    first_count: u32,
+) !void {
+    if (outer) {
+        try body.appendSlice(alloc, &.{ 0x20, 0x00, 0x24, 0x01 }); // local.get 0; global.set 1
+    } else {
+        try body.appendSlice(alloc, &.{ 0x20, 0x00, 0xad, 0x24, 0x00 }); // local.get 0; i64.extend_i32_u; global.set 0
+    }
+    const count = if (outer) 131_100 else first_count;
+    for (0..count) |_| {
+        try body.appendSlice(alloc, &.{ 0x23, 0x00, 0x24, 0x00 }); // global.get 0; global.set 0
+    }
+}
+
+/// Single-function `() -> i32` module with three nested forward `br_if`s
+/// (A -> inner, B -> middle, C -> far) separated by two ~1 MiB global-traffic
+/// payloads. On AArch64, widening C (+4 bytes) pushes B past `imm19`'s forward
+/// limit, and widening B can push A past it on the next pass:
+/// - 3-pass fixture: middle padding separates B's escalation from A (3 passes).
+/// - 4-pass fixture: A and B sit at `imm19`'s limit so C->B->A cascades into
+///   the pass-4 all-long fallback.
+///
+/// The outer loop runs 4 iterations (`local 0 = 0..3`), computing
+/// `mask = (1 << iter) & 7` (= 1, 2, 4, 0) into `local 1` so one call
+/// exercises A taken, B taken, C taken, and full fall-through. All loop
+/// control sits outside the three nested blocks so it never shifts A/B/C's
+/// forward distances.
+fn cascadingBranchWasm(
+    alloc: std.mem.Allocator,
+    first_count: u32,
+    first_word_pad: bool,
+    middle_padding_count: u32,
+    middle_word_pad: bool,
+) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, &.{
+        0x01, 0x02, 0x7f, // 2 locals: local 0 = iter (0..3), local 1 = mask
+        0x03, 0x40, // loop $again
+        0x41, 0x01, 0x20, 0x00, 0x74, 0x41, 0x07, 0x71, 0x21, 0x01, // mask = (1 << iter) & 7
+        0x02, 0x40, // far block (C target)
+        0x02, 0x40, // middle block (B target)
+        0x02, 0x40, // inner block (A target)
+        0x20, 0x01, 0x41, 0x01, 0x71, 0x0d, 0x00, // A: (mask & 1); br_if inner
+        0x20, 0x01, 0x41, 0x02, 0x71, 0x0d, 0x01, // B: (mask & 2); br_if middle
+    });
+    try branchCascadePayload(alloc, &body, false, first_count);
+    if (first_word_pad) try body.appendSlice(alloc, &.{ 0x20, 0x00, 0x1a }); // 4-byte local.get 0; drop
+    try body.append(alloc, 0x0b); // end inner block (A target)
+    for (0..middle_padding_count) |_| {
+        try body.appendSlice(alloc, &.{ 0x23, 0x00, 0x24, 0x00 });
+    }
+    if (middle_word_pad) try body.appendSlice(alloc, &.{ 0x20, 0x00, 0x1a }); // 4-byte local.get 0; drop
+    try body.appendSlice(alloc, &.{ 0x20, 0x01, 0x41, 0x04, 0x71, 0x0d, 0x01 }); // C: (mask & 4); br_if far
+    try body.append(alloc, 0x0b); // end middle block (B target)
+    try branchCascadePayload(alloc, &body, true, first_count);
+    try body.appendSlice(alloc, &.{
+        0x0b, // end far block
+        0x20, 0x00, 0x41, 0x03, 0x49, // iter < 3 (i32.lt_u)
+        0x04, 0x40, // if
+        0x20, 0x00, 0x41, 0x01, 0x6a, 0x21, 0x00, // iter += 1
+        0x0c, 0x01, // br $again
+        0x0b, // end if
+        0x0b, // end $again
+        0x23, 0x00, 0x50, // global.get 0; i64.eqz
+        0x23, 0x01, 0x45, 0x72, // global.get 1; i32.eqz; i32.or
+        0x04, 0x40, 0x00, 0x0b, // if either global is zero, unreachable
+        0x41, 0x2a, 0x0b, // return 42
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // () -> i32
+        0x03, 0x02, 0x01, 0x00, // function 0
+        0x06, 0x0b, 0x02, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7f, 0x01, 0x41, 0x01, 0x0b, // mutable i64/i32 globals
+        0x07, 0x10, 0x03, 0x02, 0x67, 0x6f, 0x00, 0x00, 0x02, 0x67, 0x30, 0x03, 0x00, 0x02, 0x67, 0x31, 0x03, 0x01, // exports go, g0, g1
+    });
+    try appendSingleFunctionCodeSection(alloc, &out, body.items);
+    return out.toOwnedSlice(alloc);
+}
+
+fn simdOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
     const copy = [_]u8{ 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x0a, 0x00, 0x00 };
-    const head = [_]u8{ 0x00, 0x02, 0x40, 0x41, 0x01, 0x0d, 0x00 }; // no locals; block; i32.const 1; br_if 0
-    const tail = [_]u8{ 0x0b, 0x41, 0x2a, 0x0b }; // end; i32.const 42; end
+    const head = [_]u8{
+        0x01, 0x01, 0x7f, // 1 i32 local
+        0xfd, 0x0c, // v128.const
+        0x44, 0x33,
+        0x22, 0x11,
+        0x88, 0x77,
+        0x66, 0x55,
+        0xcc, 0xbb,
+        0xaa, 0x99,
+        0x00, 0xff,
+        0xee, 0xdd,
+        0xfd, 0x1b, 0x02, // i32x4.extract_lane 2 -> 0x99aabbcc
+        0x21, 0x00, // local.set 0
+    };
+    const tail = [_]u8{ 0x20, 0x00, 0x0b }; // local.get 0; end
     const body_len: u32 = @intCast(head.len + copies * copy.len + tail.len);
 
     var out: std.ArrayList(u8) = .empty;
@@ -1894,7 +2055,7 @@ fn branchOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
     try out.appendSlice(alloc, &.{
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
         0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
-        0x03, 0x02, 0x01, 0x00, // function
+        0x03, 0x02, 0x01, 0x00, // function 0
         0x05, 0x03, 0x01, 0x00, 0x01, // memory 1
         0x07, 0x06, 0x01, 0x02, 0x67, 0x6f, 0x00, 0x00, // export "go"
         0x0a, // code
@@ -1911,6 +2072,96 @@ fn branchOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+test "runWasmJit: v128.const over 5600 memory.copy (>1 MiB) executes" {
+    const wasm = try simdOverCopiesWasm(testing.allocator, 5_600);
+    defer testing.allocator.free(wasm);
+
+    var jit_out: std.ArrayList(u8) = .empty;
+    defer jit_out.deinit(testing.allocator);
+    const code = try runWasmJitCaptured(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}, &jit_out, null, .none);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("-1716864052\n", jit_out.items);
+}
+
+/// Single-function `() -> i32` module combining `v128.const`, `i8x16.shuffle`,
+/// and `i8x16.bitmask` near the top with both forward (`br_if $skip`) and
+/// backward (`br $again`) branches over `132_000` global pairs (>1 MiB):
+/// - Iteration 0: falls through `$skip` (`acc += 100`), `iters = 1`, enters `if` (`result = 1`), branches back.
+/// - Iteration 1: takes `br_if $skip` (skips `acc += 100`), `iters = 2`, skips `if`, exits loop.
+/// Returns `acc + iters * 1000 + result` = `65535 + 100 + 2000 + 1` = `67636`.
+fn simdAndBranchesOverGlobalsWasm(alloc: std.mem.Allocator, pairs: u32) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, &.{
+        0x01, 0x03, 0x7f, // 3 i32 locals: 0=result, 1=acc, 2=iters
+        // v128.const A: even lanes have bit 7 set (0x80), odd lanes 0x00
+        0xfd, 0x0c, 0x80,
+        0x00, 0x80, 0x00,
+        0x80, 0x00, 0x80,
+        0x00, 0x80, 0x00,
+        0x80, 0x00, 0x80,
+        0x00, 0x80, 0x00,
+        // v128.const B: odd lanes have bit 7 set (0x80), even lanes 0x00
+        0xfd, 0x0c, 0x00,
+        0x80, 0x00, 0x80,
+        0x00, 0x80, 0x00,
+        0x80, 0x00, 0x80,
+        0x00, 0x80, 0x00,
+        0x80, 0x00, 0x80,
+        // i8x16.shuffle: pick even lanes from A, odd lanes from B -> all 0x80
+        0xfd, 0x0d, 0,
+        17,   2,    19,
+        4,    21,   6,
+        23,   8,    25,
+        10,   27,   12,
+        29,   14,   31,
+        0xfd, 0x64, // i8x16.bitmask -> 0xFFFF (65535)
+        0x21, 0x01, // local.set 1 (acc = 65535)
+        0x03, 0x40, // loop $again
+        0x02, 0x40, //   block $skip
+        0x20, 0x00, 0x0d, 0x00, // local.get 0 (result); br_if $skip
+    });
+    for (0..pairs) |_| try body.appendSlice(alloc, &.{ 0x23, 0x00, 0x24, 0x00 }); // global.get 0; global.set 0
+    try body.appendSlice(alloc, &.{
+        0x20, 0x01, 0x41, 0xe4, 0x00, 0x6a, 0x21, 0x01, // acc += 100 (fall-through only)
+        0x0b, // end $skip
+        0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, // iters += 1
+        0x20, 0x00, 0x45, // result == 0
+        0x04, 0x40, // if
+        0x41, 0x01, 0x21, 0x00, // result = 1
+        0x0c, 0x01, // br $again
+        0x0b, // end if
+        0x0b, // end $again
+        0x20, 0x01, // local.get 1 (acc)
+        0x20, 0x02, 0x41, 0xe8, 0x07, 0x6c, 0x6a, // + iters * 1000
+        0x20, 0x00, 0x6a, // + result
+        0x0b, // end
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // () -> i32
+        0x03, 0x02, 0x01, 0x00, // function 0
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x01, 0x0b, // mutable i32 global 0
+        0x07, 0x06, 0x01, 0x02, 0x67, 0x6f, 0x00, 0x00, // export "go"
+    });
+    try appendSingleFunctionCodeSection(alloc, &out, body.items);
+    return out.toOwnedSlice(alloc);
+}
+
+test "runWasmJit: >1 MiB function exercises v128.const, shuffle, bitmask, and both branch directions" {
+    const wasm = try simdAndBranchesOverGlobalsWasm(testing.allocator, 132_000);
+    defer testing.allocator.free(wasm);
+
+    var jit_out: std.ArrayList(u8) = .empty;
+    defer jit_out.deinit(testing.allocator);
+    const code = try runWasmJitCaptured(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}, &jit_out, null, .none);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("67636\n", jit_out.items);
+}
+
 fn uleb(buf: *[5]u8, value: u32) []const u8 {
     var v = value;
     var n: usize = 0;
@@ -1922,32 +2173,119 @@ fn uleb(buf: *[5]u8, value: u32) []const u8 {
     }
 }
 
-test "a function longer than a conditional branch reaches: arm64's JIT declines it and the default engine returns its value" {
-    const builtin = @import("builtin");
-    const runner = @import("../engine/runner.zig");
-    const wasm = try branchOverCopiesWasm(testing.allocator, 5600);
+test "runWasmJit: a conditional branch over 16000 global pairs executes; default engine agrees" {
+    const wasm = try branchOverGlobalsWasm(testing.allocator, 16_000);
     defer testing.allocator.free(wasm);
 
-    if (builtin.cpu.arch == .aarch64) {
-        // Compile only: the decline comes before any of the function runs.
-        try testing.expectError(error.UnsupportedOp, runner.JitInstance.init(testing.allocator, wasm));
-        try testing.expectError(error.UnsupportedOp, runWasmJit(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}));
-        const msg = diagnostic.lastDiagnostic().?.message();
-        try testing.expect(std.mem.find(u8, msg, "imm19 field reaches 1048572") != null);
-    } else {
-        // rel32 reaches across the function, so x86_64 compiles and runs it.
-        var jit_out: std.ArrayList(u8) = .empty;
-        defer jit_out.deinit(testing.allocator);
-        const code = try runWasmJitCaptured(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}, &jit_out, null, .none);
-        try testing.expectEqual(@as(u8, 0), code);
-        try testing.expectEqualStrings("42\n", jit_out.items);
-    }
+    try expectBranchModule(wasm, 0, .{ .exact = 0 });
 
     var capture: std.ArrayList(u8) = .empty;
     defer capture.deinit(testing.allocator);
     const code = try runWasmCaptured(testing.allocator, testing.io, wasm, &.{}, &capture, "go");
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqualStrings("42\n", capture.items);
+}
+
+test "runWasmJit: a conditional branch over 132000 global pairs (>1 MiB) executes" {
+    const wasm = try branchOverGlobalsWasm(testing.allocator, 132_000);
+    defer testing.allocator.free(wasm);
+
+    try expectBranchModule(wasm, 2, .{ .exact = 4 });
+}
+
+test "runWasmJit: a 3-branch long-body module (131065/0+4 padding) executes" {
+    // With imm19_limit_approach_bytes (>= 90%), A and B widen alongside C on
+    // pass 1, resolving the 3-branch cascade in 2 passes (6 of 7 branches).
+    const wasm = try cascadingBranchWasm(testing.allocator, 131_065, false, 0, true);
+    defer testing.allocator.free(wasm);
+
+    try expectBranchModule(wasm, 2, .{ .exact = 6 });
+}
+
+test "runWasmJit: a 3-branch long-body module (131065+4/0 padding) executes" {
+    // With imm19_limit_approach_bytes (>= 90%), A and B widen alongside C on
+    // pass 1, resolving the 3-branch cascade in 2 passes (6 of 7 branches).
+    const wasm = try cascadingBranchWasm(testing.allocator, 131_065, true, 0, false);
+    defer testing.allocator.free(wasm);
+
+    try expectBranchModule(wasm, 2, .{ .exact = 6 });
+}
+
+const ExpectedLongBranches = union(enum) {
+    exact: u32,
+    all,
+};
+
+fn expectBranchModule(wasm: []const u8, expected_passes: u8, expected_long: ExpectedLongBranches) !void {
+    const builtin = @import("builtin");
+    const trace = @import("../diagnostic/trace.zig");
+    const runner = @import("../engine/runner.zig");
+    trace.clear();
+    const compiled = try runner.compileWasm(testing.allocator, wasm);
+    var instance = try runner.JitInstance.fromCompiled(testing.allocator, compiled, wasm);
+    defer instance.deinit(testing.allocator);
+
+    // Branch-relaxation pass diagnostics only exist on AArch64 (x86_64 uses rel32).
+    if (comptime trace.enabled and builtin.target.cpu.arch == .aarch64) {
+        var raw_buf: [trace.capacity]trace.TraceEntry = undefined;
+        const n = trace.drain(&raw_buf, trace.capacity);
+        const RelaxAttempt = struct {
+            pass: u8,
+            total_fixups: u32,
+            long_fixups: u32,
+            short_breaches: u32,
+            all_long_fallback: bool,
+        };
+        var attempts_buf: [8]RelaxAttempt = undefined;
+        var attempt_count: usize = 0;
+        for (raw_buf[0..n]) |entry| {
+            if (entry.category != .branch_relax) continue;
+            const ev: u4 = @backingInt(entry.event);
+            attempts_buf[attempt_count] = .{
+                .pass = @intCast(ev & 0x7),
+                .total_fixups = entry.payload_b >> 16,
+                .long_fixups = entry.payload_a,
+                .short_breaches = entry.payload_b & 0xFFFF,
+                .all_long_fallback = (ev & 0x8) != 0,
+            };
+            attempt_count += 1;
+        }
+        const attempts = attempts_buf[0..attempt_count];
+        try testing.expectEqual(@as(usize, expected_passes), attempts.len);
+
+        if (attempts.len > 0) {
+            var previous_long: u32 = 0;
+            for (attempts, 0..) |attempt, index| {
+                try testing.expectEqual(@as(u8, @intCast(index + 1)), attempt.pass);
+                try testing.expect(attempt.total_fixups > 0);
+                try testing.expect(attempt.long_fixups >= previous_long);
+
+                const is_last = index + 1 == attempts.len;
+                if (is_last) {
+                    try testing.expectEqual(@as(u32, 0), attempt.short_breaches);
+                } else {
+                    try testing.expect(attempt.short_breaches > 0);
+                }
+
+                const expected_fallback = expected_long == .all and is_last;
+                try testing.expectEqual(expected_fallback, attempt.all_long_fallback);
+                if (index > 0 and !attempt.all_long_fallback) {
+                    const previous = attempts[index - 1];
+                    try testing.expectEqual(previous.long_fixups + previous.short_breaches, attempt.long_fixups);
+                }
+                previous_long = attempt.long_fixups;
+            }
+
+            const final = attempts[attempts.len - 1];
+            switch (expected_long) {
+                .exact => |count| try testing.expectEqual(count, final.long_fixups),
+                .all => try testing.expectEqual(final.total_fixups, final.long_fixups),
+            }
+        }
+    }
+
+    const result = try instance.invoke(testing.allocator, "go", &.{});
+    try testing.expectEqual(@as(?u64, 42), result);
 }
 
 test "runWasmCapturedFull: max_output_bytes caps the C-API capture path too" {

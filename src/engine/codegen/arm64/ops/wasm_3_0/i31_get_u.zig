@@ -23,8 +23,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, _: *const zir.ZirInstr) ctx_mod.Error!void {
     const args = try ctx.popUnary();
     const wn = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, args.src, 0);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encTstImm1W(wn));
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.null_ref_fixups.append(ctx.allocator, fixup_at); // D-293 slice-4e null_reference (code 10)
     const wd = try gpr.gprDefSpilled(ctx.alloc, args.result, 0);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLsrImmW(wd, wn, 1));

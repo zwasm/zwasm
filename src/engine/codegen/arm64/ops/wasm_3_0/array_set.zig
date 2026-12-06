@@ -39,8 +39,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     const xidx = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, index_vreg, 1);
     // Null-ref trap.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(xref, 0));
-    var fixup: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    var fixup = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.null_ref_fixups.append(ctx.allocator, fixup); // D-293 slice-4c null_reference (code 10)
 
     // base = slab + ref; length [base+8] into X14 (ref dead).
@@ -50,8 +49,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(scratch0, base, @intCast(length_off)));
     // OOB trap: CMP Windex, Wlength ; B.HS → trap stub.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(xidx, scratch0));
-    fixup = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+    fixup = try ctx.emitBranchRelax(.{ .b_cond = .hs });
     try ctx.oob_fixups.append(ctx.allocator, fixup); // D-293 slice-4c array index OOB → oob_memory (code 6)
 
     // base += header → element[0] addr; load value (X14 reuse) + STR.

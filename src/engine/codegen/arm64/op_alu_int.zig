@@ -29,6 +29,7 @@
 //!
 //! Zone 2 (`src/engine/codegen/arm64/`).
 
+const std = @import("std");
 const zir = @import("../../../ir/zir.zig");
 const inst = @import("inst.zig");
 const inst_fp = @import("inst_fp.zig");
@@ -385,8 +386,7 @@ fn emitDivByZeroCheck(ctx: *EmitCtx, divisor: inst.Xn, is_64: bool) Error!void {
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(divisor, 0));
     }
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.divzero_fixups.append(ctx.allocator, fixup_at);
 }
 
@@ -418,16 +418,20 @@ fn emitDivSignedOverflowCheck(
     }
     // disp_words = 3 means PC = B.NE_addr + 12 = past the next two
     // instructions (NEGS + B.VS). The next handler op (SDIV) lands
-    // at the skip target.
+    // at the skip target. When B.VS expands to the 2-word long form
+    // (B.VC +8 ; B trap_stub), rewrite B.NE to +4 (+16).
+    const skip_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 3));
     if (is_64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encNegsRegX(dividend));
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encNegsRegW(dividend));
     }
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.vs, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .vs });
     try ctx.overflow_fixups.append(ctx.allocator, fixup_at);
+    if (fixup_at.is_long) {
+        std.mem.writeInt(u32, ctx.buf.items[skip_at..][0..4], inst.encBCond(.ne, 4), .little);
+    }
 }
 
 /// Wasm spec §4.4.1.1 (i32.div_s / i32.div_u / i32.rem_s /

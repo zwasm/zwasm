@@ -447,12 +447,7 @@ fn lookupOrAppendExtraConst(ctx: *EmitCtx, value: [16]u8) Error!u32 {
 /// given global const_idx, recording a SimdConstFixup. Matches
 /// the shape used by emitV128Const / emitI8x16Shuffle.
 fn emitLdrLiteralQForConst(ctx: *EmitCtx, rt: u5, const_idx: u32) Error!void {
-    const fixup_byte: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst_neon.encLdrLiteralQ(rt, 0));
-    try ctx.simd_const_fixups.append(ctx.allocator, .{
-        .byte_offset = fixup_byte,
-        .const_idx = const_idx,
-    });
+    try ctx.emitSimdConstLoad(rt, const_idx);
 }
 
 // Scratch V registers usable inside a unary v128 → i32 handler.
@@ -836,13 +831,8 @@ pub fn emitI8x16Shuffle(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     if (result_vreg >= ctx.alloc.slots.len) return Error.SlotOverflow;
     const result_v = try gpr.qDefSpilled(ctx.alloc, result_vreg, 0);
 
-    // Materialise mask into result_v via LDR-Q-literal placeholder.
-    const fixup_byte: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst_neon.encLdrLiteralQ(result_v, 0));
-    try ctx.simd_const_fixups.append(ctx.allocator, .{
-        .byte_offset = fixup_byte,
-        .const_idx = @intCast(ins.payload),
-    });
+    // Materialise mask into result_v via relaxable LDR-Q-literal (or ADR+ADD+LDR-Q).
+    try ctx.emitSimdConstLoad(result_v, @intCast(ins.payload));
 
     // TBL V<result>.16B, { V30.16B, V31.16B }, V<result>.16B.
     // result_v serves both as Vd (output) and Vm (mask) — atomic
