@@ -31,9 +31,10 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
      drops the refused peers queued before the next allowed one, up to a fixed number per
      call. Past that number the call answers as if nothing was ready, and the next call goes
      on.
-   - `name_lookup` gets the name, after validation, before a resolver. `IpAddress.parse`
-     literals do not ask it. Other forms a resolver reads as an address (`2130706433`,
-     `0x7f.1` on glibc) ask it as names; the address check still sees the address.
+   - `name_lookup` gets the name, after validation and lower-casing, without a trailing
+     dot, before a resolver. `IpAddress.parse` literals do not ask it. Other forms a
+     resolver reads as an address (`2130706433`, `0x7f.1` on glibc) ask it as names; the
+     address check still sees the address.
 4. **What the check sees.** Only the forms WASI allows: no IPv4-mapped or IPv4-compatible
    IPv6 address, no multicast or broadcast TCP address, no unspecified or port-0
    destination, and every IPv6 socket that can receive from a peer it did not connect to
@@ -62,11 +63,16 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
      timeouts are not seen while it runs.
    - It must not call into zwasm (an instance, a linker, the store): re-entry is forbidden.
    - It is called after WASI's validation of the address or name. The name is a host copy
-     (at most 254 bytes), valid for the call only; the address is passed by value.
+     (at most 254 bytes), valid for the call only; the address is passed by value. A name
+     is ASCII (letters, digits, hyphens, dots) and arrives lower-cased, without the
+     trailing dot a guest may write. The lookup keeps that dot: with it the resolver skips
+     search domains and may not match a hosts-file line, so an allowed name can get a
+     different answer than its dotless spelling gets.
    - `false` refuses; there is no error path, so a policy that cannot decide returns `false`.
    - It is asked before an attempt starts; HTTP's per-attempt limit runs only the connect
      concurrently, never the check.
-   - An allowed short name is queried with the host's search domains appended.
+   - An allowed name may be queried with the host's search domains appended, by the
+     resolver's rule (`ndots` on Unix), not only a single-label name.
    - One guest operation can ask more than once: once per address a name resolves to, once
      per refused peer an accept or a receive drops, and again when the OS bind happens later
      than the operation that asked for it.
@@ -74,13 +80,14 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
     datagram to an address the check refused, binds or listens on one, looks up a name it
     refused, or is handed a connection or datagram from a peer it refused, breaches goal 4.
     Not covered: where an allowed peer forwards the guest's traffic, the host's own
-    resolver, connections opened before the check changed, and what a refused peer shows
-    the guest through readiness: the guest can see that a listener or a UDP socket became
+    resolver, which answer an allowed name gets (a guest's trailing dot asks for the
+    absolute name), connections opened before the check changed, and what a refused peer
+    shows the guest through readiness: the guest can see that a listener or a UDP socket became
     ready and that nothing arrived. A refused peer still
     completes a TCP handshake with the host, so it learns the port is open.
 11. **Order.** Points 4, 6 and 7 land first, without the check. The check then lands one
-    family at a time (TCP, UDP, lookup, HTTP); while a family is not wired, its ops refuse
-    whenever a check is set.
+    family at a time (TCP, UDP, lookup, HTTP, in no fixed order); while a family is not
+    wired, its ops refuse whenever a check is set.
 12. **SemVer.** `Host.network_check` and the types it names are covered by SemVer, as
     reached through `Linker.wasi_host: ?*wasi.Host` (`src/zwasm/linker.zig:96`), a public
     field of a facade type and a facade user's only route to the grant
@@ -126,3 +133,4 @@ the OS takes the `NetworkIo` it returns, which holds the `Host`.
 |------------|--------------|------|
 | 2026-12-05 | —            | Initial, Accepted. |
 | 2026-12-05 | —            | Amended points 3, 4, 5, 9, 10 and Consequences (#712 γ review). |
+| 2026-12-06 | —            | Amended points 3, 9 and 10: the name is lower-cased and handed to the check without a trailing dot; the search-domain rule restated. Point 11: the families land in no fixed order (#712). |
