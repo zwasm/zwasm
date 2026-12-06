@@ -198,8 +198,10 @@ FFI-capable language, not just C.
 ```
 -Dwasm=v3_0|v2_0|v1_0       # default v3_0; lower levels omit later proposals
 -Dwasi=none|p1|p2|p3        # default p3; ordered tier. p2 = Component Model / WASI-P2 host,
-                            #   p3 = + Preview-3 async. -Dwasi=p1 = lean build (~-8%)
--Dengine=both|jit|interp    # default both
+                            #   p3 = + Preview-3 async. -Dwasi=p1 = lean build (~-8%).
+                            #   none builds the same code as p1 today (#810)
+-Dengine=both|jit|interp    # default both. Only `--version` reads it today: every
+                            #   value builds both engines (#809)
 -Dstrip=true|false          # default false
 ```
 
