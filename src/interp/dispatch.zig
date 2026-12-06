@@ -32,9 +32,20 @@ pub fn step(
     table: *const DispatchTable,
     instr: *const ZirInstr,
 ) anyerror!void {
+    return stepAs(true, rt, table, instr);
+}
+
+/// `step`, with the trace work compiled in only when `traced`.
+inline fn stepAs(
+    comptime traced: bool,
+    rt: *Runtime,
+    table: *const DispatchTable,
+    instr: *const ZirInstr,
+) anyerror!void {
     const idx = @backingInt(instr.op);
     if (idx >= dispatch_table.N_OPS) return Trap.Unreachable;
     const handler = table.interp[idx] orelse return Trap.Unreachable;
+    if (comptime !traced) return handler(rt.toOpaque(), instr);
     const saved_pc = if (rt.frame_len > 0) rt.currentFrame().pc else 0;
     try handler(rt.toOpaque(), instr);
     if (rt.trace_cb) |cb| {
@@ -47,45 +58,51 @@ pub fn step(
     }
 }
 
-/// `run`'s per-instruction loop over one frame's `instrs`. The
-/// interpreter's speed moves by up to 13% with where this loop sits
+/// `run`'s per-instruction loop over one frame's `instrs`, in two
+/// copies: `RunFrame(true)` reports each instruction to
+/// `Runtime.trace_cb`, `RunFrame(false)` has no trace work at all.
+/// The interpreter's speed moves by up to 13% with where this loop sits
 /// against a 64-byte boundary (#541, Zen 3). `noinline` keeps a change
 /// to `run` from moving it; `align(64)` keeps a change to code laid
 /// out before it from moving it. The handlers move it by up to 12%
-/// with their distance from this loop (#548), so the loop and every
+/// with their distance from this loop (#548), so both copies and every
 /// handler sit in `dispatch_table.text_section`, where only
 /// interpreter code lies between them.
-noinline fn runFrame(
-    rt: *Runtime,
-    table: *const DispatchTable,
-    f: *runtime.Frame,
-    instrs: []const ZirInstr,
-) align(64) linksection(dispatch_table.text_section) anyerror!void {
-    while (f.pc < instrs.len and !f.done) {
-        // ADR-0179 #3a: throttled cooperative-interrupt poll so a tight
-        // `(loop (br 0))` with no calls is still interruptible. Zero cost
-        // when no flag is configured (one predictable optional-unwrap).
-        if (rt.interrupt) |flag| {
-            rt.interrupt_tick +%= 1;
-            if (rt.interrupt_tick & runtime.Runtime.INTERRUPT_CHECK_MASK == 0 and
-                flag.load(.monotonic) != 0) return Trap.Interrupted;
+fn RunFrame(comptime traced: bool) type {
+    return struct {
+        noinline fn runFrame(
+            rt: *Runtime,
+            table: *const DispatchTable,
+            f: *runtime.Frame,
+            instrs: []const ZirInstr,
+        ) align(64) linksection(dispatch_table.text_section) anyerror!void {
+            while (f.pc < instrs.len and !f.done) {
+                // ADR-0179 #3a: throttled cooperative-interrupt poll so a tight
+                // `(loop (br 0))` with no calls is still interruptible. Zero cost
+                // when no flag is configured (one predictable optional-unwrap).
+                if (rt.interrupt) |flag| {
+                    rt.interrupt_tick +%= 1;
+                    if (rt.interrupt_tick & runtime.Runtime.INTERRUPT_CHECK_MASK == 0 and
+                        flag.load(.monotonic) != 0) return Trap.Interrupted;
+                }
+                // ADR-0179 #3b: deterministic fuel — exact per-instruction decrement
+                // (no throttle, unlike the interrupt poll), trap at exhaustion.
+                if (rt.fuel) |*remaining| {
+                    if (remaining.* == 0) return Trap.OutOfFuel;
+                    remaining.* -= 1;
+                }
+                const cur = f.pc;
+                try stepAs(traced, rt, table, &instrs[cur]);
+                if (f.pc == cur) f.pc += 1;
+            }
         }
-        // ADR-0179 #3b: deterministic fuel — exact per-instruction decrement
-        // (no throttle, unlike the interrupt poll), trap at exhaustion.
-        if (rt.fuel) |*remaining| {
-            if (remaining.* == 0) return Trap.OutOfFuel;
-            remaining.* -= 1;
-        }
-        const cur = f.pc;
-        try step(rt, table, &instrs[cur]);
-        if (f.pc == cur) f.pc += 1;
-    }
+    };
 }
 
-/// `runFrame`'s address, for `api/instance.zig`'s test that the loop and
-/// the handlers share one section.
-pub fn runFrameAddress() usize {
-    return @intFromPtr(&runFrame);
+/// A `RunFrame` copy's address, for `api/instance.zig`'s test that the
+/// loop and the handlers share one section.
+pub fn runFrameAddress(comptime traced: bool) usize {
+    return @intFromPtr(&RunFrame(traced).runFrame);
 }
 
 /// Walk an instruction sequence linearly. The loop tracks `pc`
@@ -98,6 +115,11 @@ pub fn runFrameAddress() usize {
 /// (empty sig + empty locals) is pushed for the duration. This
 /// keeps small handler tests green without forcing every test to
 /// stage a full frame.
+///
+/// `run` reads `rt.trace_cb` once, on entry, and the tail calls it
+/// switches to keep that choice. A callback set while `run` is on the
+/// stack is seen from the next `run` entry (a non-tail call or a host
+/// entry); clearing it stops the events at once.
 pub fn run(
     rt: *Runtime,
     table: *const DispatchTable,
@@ -133,19 +155,27 @@ pub fn run(
     var prev_trampoline_locals: ?[]runtime.Value = null;
     defer if (prev_trampoline_locals) |l| rt.alloc.free(l);
 
-    // ADR-0232 D2: the frame this call owns joins the trap trace as an error
-    // leaves. Caught here, before the defers above run, while a tail
-    // callee's locals are still allocated. At another depth the frame is not
-    // this call's (one `run` pushed for itself, or a tail switch that failed
-    // after popping). An exception may yet be caught, so it records nothing.
-    runTrampoline(rt, table, initial_instrs, &prev_trampoline_locals) catch |err| {
-        if (err != error.UncaughtException and entry_depth > 0 and rt.frame_len == entry_depth)
-            trap_trace.record(rt.currentFrame());
-        return err;
-    };
+    // Each branch catches its own error: one `catch` over the two results
+    // would merge them into a value and test it again on every entry.
+    if (rt.trace_cb != null)
+        runTrampoline(true, rt, table, initial_instrs, &prev_trampoline_locals) catch |err| return leave(rt, entry_depth, err)
+    else
+        runTrampoline(false, rt, table, initial_instrs, &prev_trampoline_locals) catch |err| return leave(rt, entry_depth, err);
+}
+
+/// ADR-0232 D2: the frame `run` owns joins the trap trace as an error
+/// leaves. Called before `run`'s defers, while a tail callee's locals are
+/// still allocated. At another depth the frame is not this call's (one
+/// `run` pushed for itself, or a tail switch that failed after popping).
+/// An exception may yet be caught, so it records nothing.
+inline fn leave(rt: *Runtime, entry_depth: u32, err: anyerror) anyerror {
+    if (err != error.UncaughtException and entry_depth > 0 and rt.frame_len == entry_depth)
+        trap_trace.record(rt.currentFrame());
+    return err;
 }
 
 fn runTrampoline(
+    comptime traced: bool,
     rt: *Runtime,
     table: *const DispatchTable,
     initial_instrs: []const ZirInstr,
@@ -156,7 +186,7 @@ fn runTrampoline(
         const f = rt.currentFrame();
         f.pc = 0;
         f.done = false;
-        try runFrame(rt, table, f, instrs);
+        try RunFrame(traced).runFrame(rt, table, f, instrs);
 
         const next_callee = rt.pending_tail_call orelse break;
         rt.pending_tail_call = null;
@@ -239,7 +269,9 @@ fn buildSmokeTable() DispatchTable {
 }
 
 test "runFrame stays 64-byte aligned (#541)" {
-    try testing.expectEqual(@as(?usize, 64), @typeInfo(@TypeOf(&runFrame)).pointer.attrs.@"align");
+    inline for (.{ false, true }) |traced| {
+        try testing.expectEqual(@as(?usize, 64), @typeInfo(@TypeOf(&RunFrame(traced).runFrame)).pointer.attrs.@"align");
+    }
 }
 
 test "step: unbound op slot returns Trap.Unreachable" {
@@ -281,31 +313,84 @@ test "run: walks sequence, leaves operand stack with the const sequence" {
     try testing.expectEqual(@as(i32, 1), rt.popOperand().i32);
 }
 
+const TraceSink = struct {
+    events: [16]runtime.TraceEvent = undefined,
+    len: u32 = 0,
+
+    fn cb(ctx: *anyopaque, ev: runtime.TraceEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.len < self.events.len) {
+            self.events[self.len] = ev;
+            self.len += 1;
+        }
+    }
+};
+
+fn i32Const(v: i32) ZirInstr {
+    return .{ .op = .@"i32.const", .payload = @as(u64, @as(u32, @bitCast(v))), .extra = 0 };
+}
+
+/// Handlers that set or clear the callback, call into a nested `run` the
+/// way `mvp.invoke` does, or tail-call the way `mvp.signalTailCall` does.
+const TraceSwitch = struct {
+    var sink: TraceSink = .{};
+    var inner: []const ZirInstr = &.{};
+    var tail_callee: ?*const zir.ZirFunc = null;
+
+    fn setCb(opaque_ctx: *dispatch_table.InterpCtx, _: *const ZirInstr) anyerror!void {
+        const rt = Runtime.fromOpaque(opaque_ctx);
+        rt.trace_cb = TraceSink.cb;
+        rt.trace_ctx = @ptrCast(&sink);
+    }
+
+    fn clearCb(opaque_ctx: *dispatch_table.InterpCtx, _: *const ZirInstr) anyerror!void {
+        Runtime.fromOpaque(opaque_ctx).trace_cb = null;
+    }
+
+    fn callInner(opaque_ctx: *dispatch_table.InterpCtx, _: *const ZirInstr) anyerror!void {
+        const rt = Runtime.fromOpaque(opaque_ctx);
+        try rt.pushFrame(.{
+            .sig = .{ .params = &.{}, .results = &.{} },
+            .locals = &.{},
+            .operand_base = rt.operand_len,
+            .pc = 0,
+        });
+        defer _ = rt.popFrame();
+        try run(rt, rt.table.?, inner);
+    }
+
+    fn tailCall(opaque_ctx: *dispatch_table.InterpCtx, _: *const ZirInstr) anyerror!void {
+        const rt = Runtime.fromOpaque(opaque_ctx);
+        rt.pending_tail_call = tail_callee.?;
+        rt.currentFrame().done = true;
+    }
+
+    fn table() DispatchTable {
+        sink = .{};
+        inner = &.{};
+        tail_callee = null;
+        var t = buildSmokeTable();
+        t.interp[@backingInt(ZirOp.nop)] = setCb;
+        t.interp[@backingInt(ZirOp.drop)] = clearCb;
+        t.interp[@backingInt(ZirOp.call)] = callInner;
+        t.interp[@backingInt(ZirOp.return_call)] = tailCall;
+        return t;
+    }
+};
+
 test "trace_cb: receives one event per dispatched instruction" {
     var rt = Runtime.init(testing.allocator);
     defer rt.deinit();
     const table = buildSmokeTable();
 
-    const TraceSink = struct {
-        events: [16]runtime.TraceEvent = undefined,
-        len: u32 = 0,
-
-        fn cb(ctx: *anyopaque, ev: runtime.TraceEvent) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.len < self.events.len) {
-                self.events[self.len] = ev;
-                self.len += 1;
-            }
-        }
-    };
     var sink: TraceSink = .{};
     rt.trace_cb = TraceSink.cb;
     rt.trace_ctx = @ptrCast(&sink);
 
     const instrs = [_]ZirInstr{
-        .{ .op = .@"i32.const", .payload = @as(u64, @as(u32, @bitCast(@as(i32, 11)))), .extra = 0 },
+        i32Const(11),
         .{ .op = .nop, .payload = 0, .extra = 0 },
-        .{ .op = .@"i32.const", .payload = @as(u64, @as(u32, @bitCast(@as(i32, 22)))), .extra = 0 },
+        i32Const(22),
     };
     try run(&rt, &table, &instrs);
 
@@ -318,17 +403,89 @@ test "trace_cb: receives one event per dispatched instruction" {
     try testing.expectEqual(@as(i32, 22), sink.events[2].operand_top.?.i32);
 }
 
-test "trace_cb: null callback is zero-cost (no error path)" {
+test "trace_cb: run with no callback runs every instruction" {
     var rt = Runtime.init(testing.allocator);
     defer rt.deinit();
     const table = buildSmokeTable();
     // rt.trace_cb left null by default.
 
-    const instrs = [_]ZirInstr{
-        .{ .op = .@"i32.const", .payload = @as(u64, @as(u32, @bitCast(@as(i32, 5)))), .extra = 0 },
-    };
+    const instrs = [_]ZirInstr{i32Const(5)};
     try run(&rt, &table, &instrs);
     try testing.expectEqual(@as(u32, 1), rt.operand_len);
+}
+
+test "trace_cb: a callback set during run is seen from the next run entry" {
+    var rt = Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const table = TraceSwitch.table();
+
+    const inner = [_]ZirInstr{i32Const(2)};
+    TraceSwitch.inner = &inner;
+    const outer = [_]ZirInstr{
+        .{ .op = .nop, .payload = 0, .extra = 0 },
+        i32Const(1),
+        .{ .op = .call, .payload = 0, .extra = 0 },
+        i32Const(3),
+    };
+    try run(&rt, &table, &outer);
+
+    // The nested run is traced; the outer run, before and after it, is not.
+    try testing.expectEqual(@as(u32, 1), TraceSwitch.sink.len);
+    try testing.expectEqual(@as(i32, 2), TraceSwitch.sink.events[0].operand_top.?.i32);
+    try testing.expectEqual(@as(u32, 2), TraceSwitch.sink.events[0].frame_depth);
+
+    const next = [_]ZirInstr{i32Const(4)};
+    try run(&rt, &table, &next);
+    try testing.expectEqual(@as(u32, 2), TraceSwitch.sink.len);
+    try testing.expectEqual(@as(i32, 4), TraceSwitch.sink.events[1].operand_top.?.i32);
+}
+
+test "trace_cb: a callback cleared during run stops the events at once" {
+    var rt = Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const table = TraceSwitch.table();
+    rt.trace_cb = TraceSink.cb;
+    rt.trace_ctx = @ptrCast(&TraceSwitch.sink);
+
+    const instrs = [_]ZirInstr{
+        i32Const(1),
+        .{ .op = .drop, .payload = 0, .extra = 0 },
+        i32Const(2),
+    };
+    try run(&rt, &table, &instrs);
+
+    try testing.expectEqual(@as(u32, 1), TraceSwitch.sink.len);
+    try testing.expectEqual(@as(i32, 1), TraceSwitch.sink.events[0].operand_top.?.i32);
+    try testing.expectEqual(@as(u32, 2), rt.operand_len);
+}
+
+test "trace_cb: a tail call keeps the choice made at run entry" {
+    var rt = Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const table = TraceSwitch.table();
+
+    var callee = zir.ZirFunc.init(0, .{ .params = &.{}, .results = &.{} }, &.{});
+    defer callee.deinit(testing.allocator);
+    try callee.instrs.append(testing.allocator, i32Const(2));
+    TraceSwitch.tail_callee = &callee;
+
+    // Untraced entry: the callback set before the tail call does not reach the callee.
+    const set_then_tail = [_]ZirInstr{
+        .{ .op = .nop, .payload = 0, .extra = 0 },
+        .{ .op = .return_call, .payload = 0, .extra = 0 },
+    };
+    try run(&rt, &table, &set_then_tail);
+    try testing.expectEqual(@as(u32, 0), TraceSwitch.sink.len);
+
+    // Traced entry: the callee is traced too.
+    const tail = [_]ZirInstr{
+        i32Const(1),
+        .{ .op = .return_call, .payload = 0, .extra = 0 },
+    };
+    try run(&rt, &table, &tail);
+    try testing.expectEqual(@as(u32, 3), TraceSwitch.sink.len);
+    try testing.expectEqual(ZirOp.return_call, TraceSwitch.sink.events[1].op);
+    try testing.expectEqual(@as(i32, 2), TraceSwitch.sink.events[2].operand_top.?.i32);
 }
 
 test "run: bubbles handler trap and stops iteration" {

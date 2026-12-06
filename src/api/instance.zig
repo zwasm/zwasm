@@ -2017,8 +2017,10 @@ test "runFrame and every interp handler sit in one section (#548)" {
     };
     const lo = @intFromPtr(&bounds.__start_zwasm_interp);
     const hi = @intFromPtr(&bounds.__stop_zwasm_interp);
-    const run_frame = interp_dispatch.runFrameAddress();
-    try testing.expect(run_frame >= lo and run_frame < hi);
+    inline for (.{ false, true }) |traced| {
+        const run_frame = interp_dispatch.runFrameAddress(traced);
+        try testing.expect(run_frame >= lo and run_frame < hi);
+    }
     var outside: usize = 0;
     for (dispatchTable().interp, 0..) |slot, i| {
         const h = @intFromPtr(slot orelse continue);
