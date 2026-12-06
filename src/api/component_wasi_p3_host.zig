@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2704) the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`. 2026-12-05 +298 for the tests that a network check refuses 0.3 bind, listen, connect and the peers accept drops, and that UDP and name lookup refuse while one is set (#712). 2026-12-06 +144 for the tests that a network check decides 0.3 resolve-addresses (#712).
+// FILE-SIZE-EXEMPT: (cap=2728) the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`. 2026-12-05 +298 for the tests that a network check refuses 0.3 bind, listen, connect and the peers accept drops, and that UDP and name lookup refuse while one is set (#712). 2026-12-06 +144 for the tests that a network check decides 0.3 resolve-addresses (#712). 2026-12-06 +24 for the tests that 0.3 resolve-addresses gives the guest every address and writes no result when the host runs out of memory (#814).
 //! WASI **0.3** (P3) host layer — fs3 / sock3 trampolines, the
 //! async-lowered binding table, and the classifier's P3 arm registration
 //! (ADR-0207 (c); file name reserved by ADR-0190). The http3 trampolines are
@@ -1526,20 +1526,24 @@ fn sock3UdpSndbufSet(caller: *Caller, self: u32, value_raw: i64, retptr: u32) Wa
 
 /// `[async-lower]ip-name-lookup.resolve-addresses` (name ptr, len, retptr):
 /// IP literals parse locally per the WIT; a name is asked of the host's
-/// network check, then looked up (`p2_sockets.resolveAddresses`).
+/// network check, then looked up (`p2_sockets.resolveAddresses`), and every
+/// address goes to the guest. A host allocation failure writes no result.
 fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: u32) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const name = try mem.sliceAt(name_ptr, name_len);
-    var addrs: [32]std.Io.net.IpAddress = undefined;
-    const n = blk: {
+    var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
+    defer addrs.deinit(ctx.alloc);
+    const resolved = blk: {
         const nio = ctxNetwork(ctx) catch |e| break :blk e;
-        break :blk p2sock.resolveAddresses(nio, name, &addrs);
-    } catch |e| {
+        break :blk p2sock.resolveAddresses(nio, name, ctx.alloc, &addrs);
+    };
+    resolved catch |e| {
         // ip-name-lookup has its OWN error-code variant (ordinals per its
         // WIT declaration order; `other(option<string>)` = 5, none).
         const code: u8 = switch (e) {
             error.NoHostIo => return WasiP2Error.NoHostIo,
+            error.OutOfMemory => return WasiP2Error.OutOfMemory,
             error.AccessDenied => 0,
             error.InvalidName => 1,
             error.NameUnresolvable => 2,
@@ -1554,8 +1558,9 @@ fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: 
     };
     // ok: list<ip-address>; ip-address variant = disc u8@0, payload@2
     // (ipv4 4×u8 / ipv6 8×u16-le) → elem size 18 align 2.
+    const n = addrs.items.len;
     const base = try ctx.reallocGuestArray(n, 18, 2);
-    for (addrs[0..n], 0..) |a, i| {
+    for (addrs.items, 0..) |a, i| {
         const elem_ptr = base + @as(u32, @intCast(i * 18));
         switch (a) {
             .ip4 => |v| {
@@ -2569,6 +2574,45 @@ test "with a network check set, 0.3 resolve-addresses asks name_lookup with the 
                 try sock3ExpectLookupErr(mem, 0);
                 try policy.expectCalls(&.{.{ .use = .name_lookup, .text = name }});
             }
+        }
+    }.body);
+}
+
+test "0.3 resolve-addresses gives the guest all of a name's 33 addresses (#814)" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            const fake: p2sock.TestLookup = .init(io, 33);
+            ctx.host.io = fake.io();
+            defer ctx.host.io = io;
+            try sock3Resolve(caller, mem, "many.test");
+            try std.testing.expectEqual(@as(u32, 33), try sock3LookupCount(mem));
+            const base = try mem.read(u32, 164);
+            for (0..33) |i| {
+                const elem: u32 = base + @as(u32, @intCast(i * 18));
+                try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, elem));
+                try std.testing.expectEqualSlices(u8, &p2sock.TestLookup.nth(@intCast(i)).ip4.bytes, try mem.sliceAt(elem + 2, 4));
+            }
+        }
+    }.body);
+}
+
+test "0.3 resolve-addresses, out of host memory mid-answer, writes no result and has drained the lookup (#814)" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
+            const fake: p2sock.TestLookup = .init(io, 40);
+            ctx.host.io = fake.io();
+            defer ctx.host.io = io;
+            const saved = ctx.alloc;
+            defer ctx.alloc = saved;
+            // The first append allocates; growing the list cannot remap and fails to allocate.
+            var failing: std.testing.FailingAllocator = .init(saved, .{ .fail_index = 1, .resize_fail_index = 0 });
+            ctx.alloc = failing.allocator();
+            @memset(try mem.sliceAt(160, 12), 0xAA);
+            @memcpy(try mem.sliceAt(2048, 9), "many.test");
+            try std.testing.expectError(WasiP2Error.OutOfMemory, sock3ResolveAddresses(caller, 2048, 9, 160));
+            try std.testing.expect(failing.has_induced_failure);
+            for (try mem.sliceAt(160, 12)) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+            try std.testing.expect(p2sock.TestLookup.done.isSet());
         }
     }.body);
 }
