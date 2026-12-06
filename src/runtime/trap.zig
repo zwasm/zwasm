@@ -75,11 +75,8 @@ pub const Trap = error{
     HostTrap,
 };
 
-/// Per-instruction trace event (Phase 6 / §9.6 / 6.A per ADR-0013).
-/// Emitted post-handler when `Runtime.trace_cb` is set; consumed by
-/// the runtime-asserting WAST runner's `--trace` mode and by §9.6 /
-/// 6.E interp behaviour bug investigation. Zero-cost when disabled
-/// (one predicted-not-taken branch in the dispatch loop).
+/// Per-instruction trace event (ADR-0013), passed to
+/// `Runtime.trace_cb` after each handler.
 pub const TraceEvent = struct {
     pc: u32,
     op: zir.ZirOp,

@@ -421,10 +421,9 @@ pub const Runtime = struct {
     /// whichever engine backs the instance, so both are reachable from a host.
     fuel: ?u64 = null,
 
-    /// Optional per-instruction trace hook (Phase 6 / §9.6 / 6.A
-    /// per ADR-0013). When non-null, `dispatch.step` invokes
-    /// `trace_cb(trace_ctx, event)` after each handler call.
-    /// Zero-cost when null.
+    /// Optional per-instruction trace hook (ADR-0013), called with
+    /// `trace_ctx` after each handler. When a change to it takes
+    /// effect: `dispatch.run`.
     trace_cb: ?TraceCallback = null,
     trace_ctx: ?*anyopaque = null,
 
