@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=2560) the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`. 2026-12-05 +298 for the tests that a network check refuses 0.3 bind, listen, connect and the peers accept drops, and that UDP and name lookup refuse while one is set (#712).
+// FILE-SIZE-EXEMPT: (cap=2704) the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`. 2026-12-05 +298 for the tests that a network check refuses 0.3 bind, listen, connect and the peers accept drops, and that UDP and name lookup refuse while one is set (#712). 2026-12-06 +144 for the tests that a network check decides 0.3 resolve-addresses (#712).
 //! WASI **0.3** (P3) host layer — fs3 / sock3 trampolines, the
 //! async-lowered binding table, and the classifier's P3 arm registration
 //! (ADR-0207 (c); file name reserved by ADR-0190). The http3 trampolines are
@@ -1525,8 +1525,8 @@ fn sock3UdpSndbufSet(caller: *Caller, self: u32, value_raw: i64, retptr: u32) Wa
 }
 
 /// `[async-lower]ip-name-lookup.resolve-addresses` (name ptr, len, retptr):
-/// IP literals parse locally per the WIT; a real resolver is a seam the
-/// corpus does not exercise — non-literals resolve only for "localhost".
+/// IP literals parse locally per the WIT; a name is asked of the host's
+/// network check, then looked up (`p2_sockets.resolveAddresses`).
 fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: u32) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
@@ -2467,7 +2467,7 @@ test "with a network check set, a parked 0.3 accept stays parked past max_refuse
     }.body);
 }
 
-test "while a network check is set, 0.3 UDP and resolve-addresses are refused, even when the check would allow them" {
+test "while a network check is set, 0.3 UDP is refused, even when the check would allow it" {
     try withSock3Rig(struct {
         fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, io: std.Io) anyerror!void {
             const lo0 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -2504,7 +2504,6 @@ test "while a network check is set, 0.3 UDP and resolve-addresses are refused, e
             try std.testing.expect(try rx_sock.readyIn());
             ctx.host.network_check = null;
             @memcpy(try mem.sliceAt(256, 3), "out");
-            @memcpy(mem.slice()[640..649], "127.0.0.1");
 
             for ([_]?wasi_host.NetworkCheck{ policy.check(), null }) |check| {
                 ctx.host.network_check = check;
@@ -2521,20 +2520,165 @@ test "while a network check is set, 0.3 UDP and resolve-addresses are refused, e
                 try sock3WriteAddrVariant(mem, 528, try std.Io.net.IpAddress.parse("127.0.0.1", 9));
                 _ = try sock3UdpSend(caller, 512, 64);
                 try std.testing.expectEqual(SUBTASK_RETURNED, try sock3UdpReceive(caller, rx, 96));
-                // The refused receive left the datagram queued for the allowed
-                // one; read before the lookup's list reuses the buffer.
+                // The refused receive left the datagram queued for the allowed one.
                 if (want_err == null) try std.testing.expectEqualStrings("dgram", try mem.sliceAt(try mem.read(u32, 100), try mem.read(u32, 104)));
-                _ = try sock3ResolveAddresses(caller, 640, 9, 160);
                 for ([_]u32{ 32, 48, 64, 96 }) |r| {
                     if (want_err) |e| try sock3ExpectErr(mem, r, e) else try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, r));
                 }
-                // ip-name-lookup's own error-code: access-denied = 0.
-                if (want_err != null)
-                    try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, &.{ try mem.read(u8, 160), try mem.read(u8, 164) })
-                else
-                    try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 160));
             }
             try std.testing.expectEqual(@as(usize, 0), policy.count);
+        }
+    }.body);
+}
+
+/// Writes `name` at 2048 and runs 0.3 resolve-addresses into the result at 160.
+fn sock3Resolve(caller: *Caller, mem: Memory, name: []const u8) !void {
+    @memcpy(try mem.sliceAt(2048, @intCast(name.len)), name);
+    try std.testing.expectEqual(SUBTASK_RETURNED, try sock3ResolveAddresses(caller, 2048, @intCast(name.len), 160));
+}
+
+/// Fails unless the lookup at 160 answered err with ip-name-lookup's `code`
+/// (access-denied = 0, invalid-argument = 1).
+fn sock3ExpectLookupErr(mem: Memory, code: u8) !void {
+    const disc = try mem.read(u8, 160);
+    const got = try mem.read(u8, 164);
+    if (disc == 1 and got == code) return;
+    std.debug.print("result {d}, code {d}; want err({d})\n", .{ disc, got, code });
+    return error.TestExpectedEqual;
+}
+
+/// The address count of the ok lookup at 160.
+fn sock3LookupCount(mem: Memory) !u32 {
+    const disc = try mem.read(u8, 160);
+    if (disc != 0) {
+        std.debug.print("result {d}, code {d}; want ok\n", .{ disc, try mem.read(u8, 164) });
+        return error.TestExpectedEqual;
+    }
+    return mem.read(u32, 168);
+}
+
+test "with a network check set, 0.3 resolve-addresses asks name_lookup with the name, and a name it refuses answers access-denied without a query" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            // A query of `.invalid` answers name-unresolvable, never access-denied.
+            // `2130706433` is a name to `IpAddress.parse`, which a resolver may read as an address.
+            for ([_][]const u8{ "localhost", "zwasm-gamma.invalid", "2130706433" }) |name| {
+                var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup }} };
+                ctx.host.network_check = policy.check();
+                try sock3Resolve(caller, mem, name);
+                try sock3ExpectLookupErr(mem, 0);
+                try policy.expectCalls(&.{.{ .use = .name_lookup, .text = name }});
+            }
+        }
+    }.body);
+}
+
+test "with a network check that refuses every name, 0.3 resolve-addresses answers an IP literal without asking" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup }} };
+            ctx.host.network_check = policy.check();
+            for ([_][]const u8{ "127.0.0.1", "::1" }, [_]u8{ 0, 1 }) |name, family| {
+                try sock3Resolve(caller, mem, name);
+                try std.testing.expectEqual(@as(u32, 1), try sock3LookupCount(mem));
+                try std.testing.expectEqual(family, try mem.read(u8, try mem.read(u32, 164)));
+            }
+            try policy.expectCalls(&.{});
+        }
+    }.body);
+}
+
+test "with a network check set, 0.3 resolve-addresses answers invalid-argument for a name it cannot look up, without asking" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var policy: wasi_host.TestPolicy = .{};
+            ctx.host.network_check = policy.check();
+            // Four 63-byte labels: valid but for the length, 255 bytes.
+            var long: [255]u8 = @splat('a');
+            for ([_]usize{ 63, 127, 191 }) |i| long[i] = '.';
+            for ([_][]const u8{ "a..b", &long }) |name| {
+                try sock3Resolve(caller, mem, name);
+                try sock3ExpectLookupErr(mem, 1);
+            }
+            try policy.expectCalls(&.{});
+        }
+    }.body);
+}
+
+test "with a network check set, the name 0.3 resolve-addresses hands it is a host copy, not guest memory" {
+    try withSock3Rig(struct {
+        const Probe = struct {
+            guest: []const u8,
+            asked: usize = 0,
+            in_guest: bool = false,
+            fn decide(c: ?*anyopaque, _: wasi_host.NetworkUse, target: wasi_host.NetworkTarget) bool {
+                const self: *@This() = @ptrCast(@alignCast(c.?));
+                const at = @intFromPtr(target.name.ptr);
+                const lo = @intFromPtr(self.guest.ptr);
+                self.asked += 1;
+                self.in_guest = at >= lo and at < lo + self.guest.len;
+                return false;
+            }
+        };
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var probe: Probe = .{ .guest = mem.slice() };
+            ctx.host.network_check = .{ .ctx = &probe, .func = Probe.decide };
+            try sock3Resolve(caller, mem, "localhost");
+            try sock3ExpectLookupErr(mem, 0);
+            try std.testing.expectEqual(@as(usize, 1), probe.asked);
+            try std.testing.expect(!probe.in_guest);
+        }
+    }.body);
+}
+
+test "with a network check that allows it, 0.3 resolve-addresses looks localhost up" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            var policy: wasi_host.TestPolicy = .{};
+            ctx.host.network_check = policy.check();
+            try sock3Resolve(caller, mem, "localhost");
+            try std.testing.expect(try sock3LookupCount(mem) >= 1);
+            try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "localhost" }});
+        }
+    }.body);
+}
+
+test "with a network check set, 0.3 resolve-addresses asks with the name lower-cased, without a trailing dot" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            for ([_][]const u8{ "LOCALHOST", "Localhost." }) |name| {
+                var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup }} };
+                ctx.host.network_check = policy.check();
+                try sock3Resolve(caller, mem, name);
+                try sock3ExpectLookupErr(mem, 0);
+                try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "localhost" }});
+            }
+        }
+    }.body);
+}
+
+test "a network check that refuses a name refuses it with a trailing dot" {
+    try withSock3Rig(struct {
+        const Exact = struct {
+            fn decide(_: ?*anyopaque, _: wasi_host.NetworkUse, target: wasi_host.NetworkTarget) bool {
+                return !std.mem.eql(u8, target.name, "localhost");
+            }
+        };
+        fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            ctx.host.network_check = .{ .ctx = null, .func = Exact.decide };
+            try sock3Resolve(caller, mem, "localhost.");
+            try sock3ExpectLookupErr(mem, 0);
+        }
+    }.body);
+}
+
+test "with no network check, 0.3 resolve-addresses looks up an upper-case localhost" {
+    try withSock3Rig(struct {
+        fn body(caller: *Caller, _: *WasiP2Ctx, mem: Memory, _: std.Io) anyerror!void {
+            // Where std resolves (musl Linux, Windows) its localhost rule, which
+            // follows the hosts file, compares bytes.
+            try sock3Resolve(caller, mem, "LOCALHOST");
+            try std.testing.expect(try sock3LookupCount(mem) >= 1);
         }
     }.body);
 }

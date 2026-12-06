@@ -129,6 +129,17 @@ pub const NetworkIo = struct {
         }
         return mint(address);
     }
+
+    /// `name` for `name_lookup`, asked of the host's check without its trailing
+    /// dot. A `HostName` has passed WASI's validation, so the check never sees a
+    /// name WASI refuses; it ends in at most one dot and is not a dot alone.
+    pub fn checkName(self: NetworkIo, name: std.Io.net.HostName) error{ NoHostIo, AccessDenied }!void {
+        _ = try self.io();
+        const bytes = if (std.mem.endsWith(u8, name.bytes, ".")) name.bytes[0 .. name.bytes.len - 1] else name.bytes;
+        if (self.host.network_check) |c| {
+            if (!c.func(c.ctx, .name_lookup, .{ .name = bytes })) return error.AccessDenied;
+        }
+    }
 };
 
 /// What a network operation is about to do with the address it names
@@ -151,12 +162,17 @@ pub const NetworkTarget = union(enum) {
 ///   is forbidden.
 /// - It is called after WASI's validation of the address or name. The name is
 ///   a host copy (at most 254 bytes), valid for the call only; the address is
-///   passed by value.
+///   passed by value. A name is ASCII (letters, digits, hyphens, dots) and
+///   arrives lower-cased, without the trailing dot a guest may write. The
+///   lookup keeps that dot: with it the resolver skips search domains and may
+///   not match a hosts-file line, so an allowed name can get a different
+///   answer than its dotless spelling gets.
 /// - `false` refuses; there is no error path, so a policy that cannot decide
 ///   returns `false`.
 /// - It is asked before an attempt starts; HTTP's per-attempt limit runs only
 ///   the connect concurrently, never the check.
-/// - An allowed short name is queried with the host's search domains appended.
+/// - An allowed name may be queried with the host's search domains appended,
+///   by the resolver's rule (`ndots` on Unix), not only a single-label name.
 /// - One guest operation can ask more than once: once per address a name
 ///   resolves to, once per refused peer an accept or a receive drops, and
 ///   again when the OS bind happens later than the operation that asked for it.
@@ -258,10 +274,10 @@ pub const Host = struct {
     /// HTTP-request-denied, through `network`. Which addresses it reaches is
     /// `network_check`'s.
     allow_network: bool = false,
-    /// Asked with the use and the address after `allow_network` grants an
-    /// operation; `null` allows every address. Accept, which needs no grant,
-    /// asks it whenever it is set. While it is set, UDP (receive included),
-    /// name lookup and HTTP are refused: they do not ask it yet.
+    /// Asked with the use and the address or name after `allow_network`
+    /// grants an operation; `null` allows every address. Accept, which needs
+    /// no grant, asks it whenever it is set. While it is set, UDP (receive
+    /// included) and HTTP are refused: they do not ask it yet.
     network_check: ?NetworkCheck = null,
     /// `std.Io` value used for filesystem syscalls (`path_open`,
     /// future `fd_read` / `fd_write` over file fds). Set by the
@@ -693,6 +709,30 @@ test "NetworkIo.check: io first, then the form, then the host's check" {
 
     host.network_check = null;
     try testing.expect((try nio.check(.tcp_connect, lo80)).address.eql(&lo80));
+}
+
+test "NetworkIo.checkName: io first, then the host's check" {
+    var policy: TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup }} };
+    var host: Host = .{ .alloc = testing.allocator, .allow_network = true, .network_check = policy.check() };
+    const nio = try host.network();
+    const name = try std.Io.net.HostName.init("example.com");
+    try testing.expectError(error.NoHostIo, nio.checkName(name));
+    try policy.expectCalls(&.{});
+
+    host.io = testing.io;
+    try testing.expectError(error.AccessDenied, nio.checkName(name));
+    policy.refuse = &.{};
+    try nio.checkName(name);
+    try policy.expectCalls(&.{ .{ .use = .name_lookup, .text = "example.com" }, .{ .use = .name_lookup, .text = "example.com" } });
+}
+
+test "NetworkIo.checkName asks without one trailing dot" {
+    var policy: TestPolicy = .{};
+    var host: Host = .{ .alloc = testing.allocator, .allow_network = true, .io = testing.io, .network_check = policy.check() };
+    const nio = try host.network();
+    try nio.checkName(try std.Io.net.HostName.init("example.com."));
+    try nio.checkName(try std.Io.net.HostName.init("example.com"));
+    try policy.expectCalls(&.{ .{ .use = .name_lookup, .text = "example.com" }, .{ .use = .name_lookup, .text = "example.com" } });
 }
 
 test "allowsPeer: with no check every peer, in any form; with one, refused forms without asking" {

@@ -742,23 +742,28 @@ pub const ResolveError = error{
 };
 
 /// `wasi:sockets/ip-name-lookup.resolve-addresses` core: IP literals parse
-/// locally (the WIT fast path — no external request); everything else goes
-/// through the pinned stdlib's real resolver (/etc/hosts + resolv.conf DNS
-/// on POSIX). v4-mapped v6 results are dropped per the WIT ("never returns
-/// IPv4-mapped IPv6 addresses"); an empty post-filter result is
-/// name-unresolvable ("never succeeds with 0 results"). Completes eagerly
-/// (async-eager, ADR-0205 D5) — resolver latency blocks the runtime, the
-/// same class as the documented http-send eager path.
+/// locally (the WIT fast path — no external request, no check); a name is
+/// asked of `NetworkIo.checkName`, then goes through the pinned stdlib's real
+/// resolver (/etc/hosts + resolv.conf DNS on POSIX). v4-mapped v6 results are
+/// dropped per the WIT ("never returns IPv4-mapped IPv6 addresses"); an empty
+/// post-filter result is name-unresolvable ("never succeeds with 0 results").
+/// Completes eagerly (async-eager, ADR-0205 D5) — resolver latency blocks the
+/// runtime, the same class as the documented http-send eager path.
 pub fn resolveAddresses(nio: NetworkIo, name: []const u8, out: []net.IpAddress) (ResolveError || error{ Canceled, NoHostIo, AccessDenied })!usize {
     const io = try nio.io();
-    try host_mod.refuseUnwired(nio.host);
     if (net.IpAddress.parse(name, 0)) |a| {
         out[0] = a;
         return 1;
     } else |_| {
         // Not a literal — fall through to the resolver.
     }
-    const hn = net.HostName.init(name) catch return error.InvalidName;
+    // `name` may be guest memory: the check and the lookup both read this
+    // lower-cased copy, so the guest cannot change the name between them. The
+    // lookup keeps a trailing dot; `checkName` asks without it.
+    if (name.len > net.HostName.max_len) return error.InvalidName;
+    var copy: [net.HostName.max_len]u8 = undefined;
+    const hn = net.HostName.init(std.ascii.lowerString(&copy, name)) catch return error.InvalidName;
+    try nio.checkName(hn);
     var buffer: [32]net.HostName.LookupResult = undefined;
     var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
     hn.lookup(io, &queue, .{ .port = 0 }) catch |e| return switch (e) {
@@ -1732,6 +1737,32 @@ test "tcp listener state machine: invalid transitions are rejected" {
     try client.startConnect(nio, .{ .ip4 = net.Ip4Address.loopback((try sock.localAddress()).getPort()) });
     try client.finishConnect();
     try testing.expect((try client.localAddress()).getPort() != 0);
+}
+
+test "resolveAddresses looks up the lower-cased host copy, its trailing dot kept, that the check was asked about" {
+    // A `netLookup` that records the name and answers nothing, so no resolver runs.
+    const Spy = struct {
+        var seen: [net.HostName.max_len]u8 = undefined;
+        var seen_len: usize = 0;
+        var seen_at: usize = 0;
+        fn netLookup(_: ?*anyopaque, hn: net.HostName, _: *std.Io.Queue(net.HostName.LookupResult), _: net.HostName.LookupOptions) net.HostName.LookupError!void {
+            @memcpy(seen[0..hn.bytes.len], hn.bytes);
+            seen_len = hn.bytes.len;
+            seen_at = @intFromPtr(hn.bytes.ptr);
+            return error.UnknownHostName;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netLookup = Spy.netLookup;
+    var policy: host_mod.TestPolicy = .{};
+    var host: host_mod.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = .{ .userdata = testing.io.userdata, .vtable = &vtable }, .network_check = policy.check() };
+    var name = "ZWASM.Example.".*;
+    var out: [4]net.IpAddress = undefined;
+    try testing.expectError(error.NameUnresolvable, resolveAddresses(try host.network(), &name, &out));
+    try testing.expectEqualStrings("zwasm.example.", Spy.seen[0..Spy.seen_len]);
+    const at = @intFromPtr(&name);
+    try testing.expect(Spy.seen_at < at or Spy.seen_at >= at + name.len);
+    try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "zwasm.example" }});
 }
 
 test "resolve-addresses core: literals parse locally, invalid names reject, localhost resolves" {
