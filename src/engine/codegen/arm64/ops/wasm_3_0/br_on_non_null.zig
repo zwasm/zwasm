@@ -68,7 +68,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const b_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
-    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = b_at, .kind = .b_uncond });
+    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .b_uncond = b_at });
 
     // Patch B.EQ skip disp to current buf end (skip target = where
     // null-path execution lands).

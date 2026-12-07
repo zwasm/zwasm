@@ -244,8 +244,7 @@ pub fn emitMemOp(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // ea is in ip0; TST its low log2(size) bits, B.NE → unaligned_atomic stub.
     if (is_atomic and access_size > 1) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encTstImmLowBitsW(ip0, @intCast(@ctz(access_size))));
-        const al_fixup: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0)); // nonzero low bits = unaligned
+        const al_fixup = try ctx.emitBranchRelax(.{ .b_cond = .ne }); // nonzero low bits = unaligned
         try ctx.unaligned_atomic_fixups.append(ctx.allocator, al_fixup);
     }
     // ADR-0202 D4 — elided: the guard-page reservation covers every
@@ -256,12 +255,11 @@ pub fn emitMemOp(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     if (!ctx.bounds_elided) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddImm12(ip1, ip0, access_size));
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(ip1, 27));
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0)); // unsigned >
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi }); // unsigned >
         try ctx.oob_fixups.append(ctx.allocator, fixup_at);
         // ADR-0028 M3-a-1: record bounds-check emit site (no-op when
         // -Dtrace-ringbuffer=false; comptime-folded out of release).
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Final LDR/STR. Allocate result vreg first for loads.
@@ -484,8 +482,7 @@ fn emitMemOpI64(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // D-303 — atomic alignment trap BEFORE bounds (memory64 path). ea in ip0.
     if (is_atomic and access_size > 1) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encTstImmLowBitsW(ip0, @intCast(@ctz(access_size))));
-        const al_fixup: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0)); // nonzero low bits = unaligned
+        const al_fixup = try ctx.emitBranchRelax(.{ .b_cond = .ne }); // nonzero low bits = unaligned
         try ctx.unaligned_atomic_fixups.append(ctx.allocator, al_fixup);
     }
     // memory64 bounds: trap when `ea + size > mem_limit`. ADDS (not ADD) so
@@ -493,14 +490,12 @@ fn emitMemOpI64(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // memory_trap64 -1/-2 cases) sets C and traps via B.HS — a plain ADD +
     // CMP would let the wrapped (small) sum pass as in-bounds.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddsImm12(ip1, ip0, access_size));
-    const wrap_fixup: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0)); // carry = ea+size wrapped past 2^64
+    const wrap_fixup = try ctx.emitBranchRelax(.{ .b_cond = .hs }); // carry = ea+size wrapped past 2^64
     try ctx.oob_fixups.append(ctx.allocator, wrap_fixup);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(ip1, 27));
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
     try ctx.oob_fixups.append(ctx.allocator, fixup_at);
-    trace.writeBounds(ctx.func.func_idx, fixup_at);
+    trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
 
     if (is_store) {
         const wv: inst.Xn = if (is_fp_value)
@@ -689,24 +684,21 @@ inline fn bulkIs64(ctx: *EmitCtx) bool {
 fn emitBulkBounds(ctx: *EmitCtx, is64: bool, base_x: inst.Xn, n_x: inst.Xn) Error!void {
     if (is64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(n_x, 27));
-        const fixup_n_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_n_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.oob_fixups.append(ctx.allocator, fixup_n_at);
-        trace.writeBounds(ctx.func.func_idx, fixup_n_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_n_at.byte_offset);
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubReg(15, 27, n_x));
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(base_x, 15));
-        const fixup_base_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_base_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.oob_fixups.append(ctx.allocator, fixup_base_at);
-        trace.writeBounds(ctx.func.func_idx, fixup_base_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_base_at.byte_offset);
         return;
     }
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(15, base_x, n_x));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(15, 27));
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
     try ctx.oob_fixups.append(ctx.allocator, fixup_at);
-    trace.writeBounds(ctx.func.func_idx, fixup_at);
+    trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
 }
 
 /// Wasm spec §4.4.7 (memory.copy) — pop n / src / dst (top→bottom);
@@ -907,10 +899,9 @@ pub fn emitMemoryInit(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(sx12, 16, 14));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(sx12, 15));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.oob_fixups.append(ctx.allocator, fixup_at);
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Step D2: bounds — dst + n > mem_limit (X27) → trap. D-324: on

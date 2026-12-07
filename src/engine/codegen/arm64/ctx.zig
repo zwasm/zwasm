@@ -25,6 +25,7 @@ const sections = @import("../../../parse/sections.zig");
 const regalloc = @import("../shared/regalloc.zig");
 const exception_table = @import("../shared/exception_table.zig");
 const label_mod = @import("label.zig");
+const branch_relax = @import("branch_relax.zig");
 const local_homing = @import("../../../ir/analysis/local_homing.zig");
 
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,9 @@ pub const Error = error{
     SlotOverflow,
     OutOfMemory,
 };
+
+pub const BranchKind = branch_relax.Kind;
+pub const BranchFixup = branch_relax.Fixup;
 
 /// Pending `BL` / `B` site requiring linker patch. The post-emit
 /// caller (linker / runtime harness) computes the target
@@ -64,8 +68,8 @@ pub const CallFixup = struct {
 /// imm19 field of every SimdConstFixup is patched to the
 /// PC-relative offset of `func.simd_consts[const_idx]`.
 pub const SimdConstFixup = struct {
-    byte_offset: u32, // location of the LDR-Q-literal placeholder
-    const_idx: u32, // index into func.simd_consts
+    fixup: BranchFixup, // relaxable LDR-Q-literal or ADR+ADD+LDR-Q site
+    const_idx: u32, // index into flat const-pool
 };
 
 /// Per-function emit context. Built by `compile()` once after
@@ -97,6 +101,7 @@ pub const EmitCtx = struct {
     next_vreg: *u32,
     /// Control-stack frames (block / loop / if / else).
     labels: *std.ArrayList(Label),
+    branch_relaxation: *branch_relax.State,
     /// At an `else` / `end`: whether the arm it closes is dead
     /// (`zir.armDeadAt`), which liveness reads the same way. The emit loop
     /// sets it before each instruction; its `dead_code` local cannot serve,
@@ -110,60 +115,60 @@ pub const EmitCtx = struct {
     /// `trap_kind = 2`. Permanent diagnostic infra: every future
     /// call_indirect bounds trap localises its source via
     /// `printCallTrap`'s `kind=` emit.
-    cind_bounds_fixups: *std.ArrayList(u32),
+    cind_bounds_fixups: *std.ArrayList(BranchFixup),
     /// call_indirect sig-mismatch
     /// (B.NE) fixups. Patched to a dedicated trap stub that
     /// writes `trap_kind = 3`. See `cind_bounds_fixups`.
-    cind_sig_fixups: *std.ArrayList(u32),
+    cind_sig_fixups: *std.ArrayList(BranchFixup),
     /// D-294 — call_indirect on a NULL (uninitialized) in-bounds table element
     /// (uninitialized_elem, code 13) fixups. A null slot's typeidx is
     /// `maxInt(u32)` (the no-func sentinel); `CMN W16, #1` (= W16 == 0xFFFFFFFF)
     /// + B.EQ PRECEDES the sig CMP so null reports code 13, not sig code 3.
-    uninit_elem_fixups: *std.ArrayList(u32),
+    uninit_elem_fixups: *std.ArrayList(BranchFixup),
     /// ADR-0164 A2 / D-292 — div-by-zero (B.EQ → code 7) + div_s signed-overflow
     /// (B.VS → code 8) fixups, demuxed out of `bounds_fixups` so each reaches a
     /// dedicated trap stub recording its precise `trap_kind`.
-    divzero_fixups: *std.ArrayList(u32),
-    overflow_fixups: *std.ArrayList(u32),
+    divzero_fixups: *std.ArrayList(BranchFixup),
+    overflow_fixups: *std.ArrayList(BranchFixup),
     /// D-303 — atomic load/store unaligned-access (B.NE on `ea & (size-1)` →
     /// code 14 = unaligned_atomic) fixups. The RMW/cmpxchg/wait/notify family
     /// checks alignment in the jit_abi helper; inline atomic load/store had NO
     /// check (interp-only), so this demuxed stub closes the JIT/interp gap.
-    unaligned_atomic_fixups: *std.ArrayList(u32),
+    unaligned_atomic_fixups: *std.ArrayList(BranchFixup),
     /// D-293 slice-3 — trapping-trunc NaN (B.VS → code 9 = invalid_conversion)
     /// fixups, demuxed out of `bounds_fixups`. The trunc range checks reuse
     /// `overflow_fixups` (code 8). Other `bounds_fixups` kinds stay generic.
-    invalid_conv_fixups: *std.ArrayList(u32),
+    invalid_conv_fixups: *std.ArrayList(BranchFixup),
     /// D-293 slice-4b — call_ref-null + ref.as_non_null null-reference (B.EQ →
     /// code 10 = null_reference) fixups, demuxed out of `bounds_fixups`. NOTE the
     /// arm64 call_ref null check previously appended to `cind_bounds_fixups`
     /// (mis-reporting oob_table code 2); slice-4b re-routes it here.
-    null_ref_fixups: *std.ArrayList(u32),
+    null_ref_fixups: *std.ArrayList(BranchFixup),
     /// D-293 slice-4d — ref.cast / ref.cast_null subtype-mismatch (B.EQ on the
     /// jitGcRefCast 0-return → code 11 = cast_failure) fixups, demuxed out of
     /// `bounds_fixups`.
-    cast_fail_fixups: *std.ArrayList(u32),
+    cast_fail_fixups: *std.ArrayList(BranchFixup),
     /// D-292 C — throw / throw_ref uncaught-exception (the unconditional `B` to
     /// the trap stub after `zwasm_throw` returns `.uncaught` → code 12 =
     /// uncaught_exception) fixups, demuxed out of `bounds_fixups`.
     uncaught_exc_fixups: *std.ArrayList(u32),
     /// #364 — GC allocation helper returned 0 (B.EQ on the W0 zero-check →
     /// code 20 = out_of_memory) fixups, one per array.new* / struct.new* emit.
-    oom_fixups: *std.ArrayList(u32),
+    oom_fixups: *std.ArrayList(BranchFixup),
     /// ADR-0164 A3 / D-292 — memory load/store/bulk-memory out-of-bounds
     /// (B.HI → code 6) fixups, demuxed out of `bounds_fixups` so oob_memory
     /// reaches a dedicated trap stub. Other `bounds_fixups` kinds (oob_table /
     /// conversion / ref-null / cast / array-oob) stay generic (D-293).
-    oob_fixups: *std.ArrayList(u32),
+    oob_fixups: *std.ArrayList(BranchFixup),
     /// ADR-0179 #3a / D-314 — loop back-edge cooperative-interruption poll
     /// (B.NE → code 16) fixups. Distinct from the PROLOGUE interrupt poll (a
     /// separate single fixup, fb=0): a back-edge poll fires POST-frame, so its
     /// stub restores frame_bytes before LDP/RET (fb=frame_bytes, same as oob).
-    back_edge_interrupt_fixups: *std.ArrayList(u32),
+    back_edge_interrupt_fixups: *std.ArrayList(BranchFixup),
     /// ADR-0179 #3b / D-314 — loop back-edge fuel poll (B.MI → code 17 =
     /// out_of_fuel) fixups. Emitted beside each back-edge interrupt poll;
     /// same POST-frame stub shape (fb=frame_bytes).
-    back_edge_fuel_fixups: *std.ArrayList(u32),
+    back_edge_fuel_fixups: *std.ArrayList(BranchFixup),
     /// `return` / `br <function-depth>` placeholders; patched at
     /// function-final `end` to share the regular epilogue path.
     return_fixups: *std.ArrayList(u32),
@@ -324,6 +329,23 @@ pub const EmitCtx = struct {
     /// existing EmitCtx construction site (non-subtyping modules + test
     /// helpers) on the byte-identical inline path.
     uses_type_subtyping: bool = false,
+
+    /// Emit a relaxable conditional branch via `branch_relaxation` (1-word
+    /// `imm19` placeholder on pass 1, or 2-word inverted+`B` when selected).
+    pub fn emitBranchRelax(self: *EmitCtx, kind: BranchKind) Error!BranchFixup {
+        return self.branch_relaxation.emit(kind);
+    }
+
+    /// Emit a relaxable SIMD literal load via `branch_relaxation` (1-word
+    /// `LDR Q<rt>, <label>` on pass 0, or 3-word `ADR + ADD + LDR Q`
+    /// when selected) and record a `SimdConstFixup` for function-close patching.
+    pub fn emitSimdConstLoad(self: *EmitCtx, rt: u5, const_idx: u32) Error!void {
+        const fixup = try self.branch_relaxation.emit(.{ .ldr_q = rt });
+        try self.simd_const_fixups.append(self.allocator, .{
+            .fixup = fixup,
+            .const_idx = const_idx,
+        });
+    }
 
     /// Pop two operands + allocate a result vreg. Shared header
     /// for every binary op-handler. Returns the lhs / rhs / result

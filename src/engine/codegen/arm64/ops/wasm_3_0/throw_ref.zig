@@ -53,8 +53,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     const exn_reg = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, exn_vreg, 0);
     // Null exnref → CMP; B.EQ → the null_reference stub (code 10), as the interpreter traps (#745).
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(exn_reg, 0));
-    const null_fixup: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    const null_fixup = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.null_ref_fixups.append(ctx.allocator, null_fixup);
     if (exn_reg != 1) try gpr.writeU32(ctx.allocator, ctx.buf, inst.encOrrReg(1, 31, exn_reg)); // MOV X1, exn_reg
     // arg0 = rt (X0 = X19); call rethrowFromExnref → W0 = tag_idx, payload

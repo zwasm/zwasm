@@ -56,8 +56,7 @@ fn emitTrunc32BoundsCheck(
     // NaN check: FCMP src, src ; B.VS trap.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpS(src_v, src_v));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.vs, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .vs });
         try ctx.invalid_conv_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 NaN → invalid_conversion (code 9)
     }
     // Lower bound: materialise into S31 via W16, then FCMP + trap.
@@ -65,8 +64,7 @@ fn emitTrunc32BoundsCheck(
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFmovStoFromW(31, 16));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpS(src_v, 31));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(lower_cmp, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = lower_cmp });
         try ctx.overflow_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 trunc range → int_overflow (code 8)
     }
     // Upper bound: materialise + FCMP + B.GE trap.
@@ -74,8 +72,7 @@ fn emitTrunc32BoundsCheck(
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFmovStoFromW(31, 16));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpS(src_v, 31));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ge, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ge });
         try ctx.overflow_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 trunc range → int_overflow (code 8)
     }
 }
@@ -93,24 +90,21 @@ fn emitTrunc64BoundsCheck(
 ) !void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpD(src_v, src_v));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.vs, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .vs });
         try ctx.invalid_conv_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 NaN → invalid_conversion (code 9)
     }
     try op_const.emitConstU64(ctx.allocator, ctx.buf, 16, lower_bits);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFmovDtoFromX(31, 16));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpD(src_v, 31));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(lower_cmp, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = lower_cmp });
         try ctx.overflow_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 trunc range → int_overflow (code 8)
     }
     try op_const.emitConstU64(ctx.allocator, ctx.buf, 16, upper_bits);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFmovDtoFromX(31, 16));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst_fp.encFCmpD(src_v, 31));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ge, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ge });
         try ctx.overflow_fixups.append(ctx.allocator, fixup_at); // D-293 slice-3 trunc range → int_overflow (code 8)
     }
 }

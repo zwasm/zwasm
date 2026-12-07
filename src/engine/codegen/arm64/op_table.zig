@@ -179,10 +179,9 @@ pub fn emitTableGet(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // Step C: CMP X17, X15 ; B.HS trap. X-width (D-475): len is u64.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(17, 15));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Step D: allocate the result vreg and load.
@@ -231,10 +230,9 @@ pub fn emitTableSet(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // Step C: CMP X17, X15 ; B.HS trap. X-width (D-475): len is u64.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(17, 15));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Step D: STR X16 (val), [X14 + X17 * 8] — write refs[idx].
@@ -415,19 +413,17 @@ pub fn emitTableFill(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     //   B.HI trap
     if (idx64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddsReg(sx13, 17, 14));
-        const wrap_fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const wrap_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, wrap_fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at);
+        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at.byte_offset);
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(sx13, 17, 14));
     }
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(sx13, 12));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Pre-loop derive funcptr + typeidx from val (X16). X15 =
@@ -535,19 +531,17 @@ pub fn emitTableCopy(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(sx13, 10, @intCast(@as(u32, dst_tbl_off) + jit_abi.tableslice_len_off)));
     if (dst64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddsReg(15, 17, 14));
-        const wrap_fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const wrap_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, wrap_fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at);
+        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at.byte_offset);
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(15, 17, 14));
     }
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(15, 13));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Step C2: bounds check src_idx + n vs tables[y].len (same wrap rule).
@@ -555,19 +549,17 @@ pub fn emitTableCopy(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(sx13, 10, @intCast(@as(u32, src_tbl_off) + jit_abi.tableslice_len_off)));
     if (src64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddsReg(15, 16, 14));
-        const wrap_fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const wrap_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, wrap_fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at);
+        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at.byte_offset);
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(15, 16, 14));
     }
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(15, 13));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // TODO: table storage shape — see D-126 / ADR-0068.
@@ -764,29 +756,26 @@ pub fn emitTableInit(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(sx9, 16, 14));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(sx9, 15));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // Step C2: bounds dst+n > tables[x].len → trap. A 64-bit dst can
     // wrap the sum (n is zero-extended u32) → ADDS + B.HS (D-475).
     if (dst64) {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddsReg(sx9, 17, 14));
-        const wrap_fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+        const wrap_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
         try ctx.cind_bounds_fixups.append(ctx.allocator, wrap_fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at);
+        trace.writeBounds(ctx.func.func_idx, wrap_fixup_at.byte_offset);
     } else {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(sx9, 17, 14));
     }
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(sx9, 13));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at); // D-293 oob_table (code 2)
-        trace.writeBounds(ctx.func.func_idx, fixup_at);
+        trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
     }
 
     // TODO: table storage shape — see D-126 / ADR-0068.

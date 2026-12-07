@@ -57,8 +57,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     // Trap on result == 0 (segment OOB): CMP W0,#0 ; B.EQ → oob_memory stub
     // (kind 6), matching interp Trap.OutOfBoundsLoad — not the generic bucket.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(0, 0));
-    const fixup: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    const fixup = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.oob_fixups.append(ctx.allocator, fixup);
 
     // Capture W0 (GcRef) → result vreg.
