@@ -892,16 +892,23 @@ fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
 const http_connect_limit: std.Io.Duration = .fromSeconds(2);
 
 /// Every address `name` resolves to, in the resolver's order. A name that
-/// `IpAddress.parse` reads is that one address, not looked up; any other is
+/// `IpAddress.parse` reads is that one address, neither asked of `name_lookup`
+/// nor looked up; any other is asked of `NetworkIo.checkName`, whose refusal is
+/// `HttpRequestDenied` (apart from a resolver's own `AccessDenied`), then
 /// looked up with `p2sock.lookupEach`, so an `Io` that cannot run the lookup
 /// concurrently gets `ConcurrencyUnavailable`. A lookup error wins over an
 /// `OutOfMemory`.
-fn lookupAddresses(io: std.Io, name: std.Io.net.HostName, port: u16, alloc: std.mem.Allocator, out: *std.ArrayList(std.Io.net.IpAddress)) (std.Io.net.HostName.LookupError || std.Io.ConcurrentError || error{OutOfMemory})!void {
+fn lookupAddresses(nio: wasi_host.NetworkIo, name: std.Io.net.HostName, port: u16, alloc: std.mem.Allocator, out: *std.ArrayList(std.Io.net.IpAddress)) (std.Io.net.HostName.LookupError || std.Io.ConcurrentError || error{ OutOfMemory, NoHostIo, HttpRequestDenied })!void {
+    const io = try nio.io();
     if (std.Io.net.IpAddress.parse(name.bytes, port)) |a| {
         return out.append(alloc, a);
     } else |_| {
         // Not a literal std reads: looked up.
     }
+    nio.checkName(name) catch |e| return switch (e) {
+        error.AccessDenied => error.HttpRequestDenied,
+        error.NoHostIo => error.NoHostIo,
+    };
     const Appended = struct {
         alloc: std.mem.Allocator,
         out: *std.ArrayList(std.Io.net.IpAddress),
@@ -920,15 +927,15 @@ fn lookupAddresses(io: std.Io, name: std.Io.net.HostName, port: u16, alloc: std.
 /// Connects `client` to the first of `addrs`, tried in order, that answers,
 /// as a connection to `name`. Every attempt but the last is given up after
 /// `limit`. When none answers, the last attempt's error.
-pub fn connectInOrder(client: *std.http.Client, io: std.Io, addrs: []const std.Io.net.IpAddress, name: std.Io.net.HostName, port: u16, limit: std.Io.Duration) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
+pub fn connectInOrder(client: *std.http.Client, io: std.Io, addrs: []const wasi_host.CheckedAddress, name: std.Io.net.HostName, port: u16, limit: std.Io.Duration) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
     var last: std.http.Client.ConnectTcpError = error.UnknownHostName;
-    for (addrs, 0..) |addr, i| {
+    for (addrs, 0..) |checked, i| {
         // The address as a literal, without port or brackets. It is the one
         // `HostName` built without `validate`, which refuses an IPv6 literal.
         // An IPv6 scope id is not carried: std parses no `%scope` literal, so
         // such an address is tried without it.
         var lit_buf: [64]u8 = undefined;
-        const lit = switch (addr) {
+        const lit = switch (checked.address) {
             .ip4 => |a| std.mem.print(&lit_buf, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }),
             .ip6 => |a| std.mem.print(&lit_buf, "{f}", .{std.Io.net.Ip6Address.Unresolved{ .bytes = a.bytes, .interface_name = null }}),
         } catch unreachable; // 45 bytes at most
@@ -945,6 +952,28 @@ pub fn connectInOrder(client: *std.http.Client, io: std.Io, addrs: []const std.I
         };
     }
     return last;
+}
+
+/// The addresses of `addrs` the network check allows for `http_connect` to
+/// `name`, appended to `out` in order. Every address is asked before any is
+/// connected (ADR-0238 point 9); one in a form `wasi:sockets` calls invalid
+/// for a connect is skipped without asking, with or without a check. With
+/// none appended, `HttpRequestDenied` if the check refused one, else
+/// `HttpFailed`.
+fn allowedHttpAddresses(nio: wasi_host.NetworkIo, addrs: []const std.Io.net.IpAddress, name: std.Io.net.HostName, alloc: std.mem.Allocator, out: *std.ArrayList(wasi_host.CheckedAddress)) error{ NoHostIo, OutOfMemory, HttpRequestDenied, HttpFailed }!void {
+    var refused = false;
+    for (addrs) |a| {
+        const checked = nio.checkHttp(a, name) catch |e| switch (e) {
+            error.AccessDenied => {
+                refused = true;
+                continue;
+            },
+            error.InvalidArgument => continue,
+            error.NoHostIo => |x| return x,
+        };
+        try out.append(alloc, checked);
+    }
+    if (out.items.len == 0) return if (refused) error.HttpRequestDenied else error.HttpFailed;
 }
 
 /// `connectTcpOptions`, given up after `limit`. std's own `timeout` is not
@@ -1001,14 +1030,14 @@ fn dropRace(comptime Race: type, race: *std.Io.Select(Race), client: *std.http.C
 /// each refusal to its own `error-code`; a request `httpSendable` refuses
 /// fails here too, before a connection opens. `error.HttpResponseContentCoding` is
 /// a response whose `content-encoding` std's parser does not know,
-/// `error.HttpRequestDenied` a send while a network check is set, and
+/// `error.HttpRequestDenied` a send whose host name, or every address of it,
+/// the network check refused, and
 /// `error.HttpFailed` every other failure, which the guest sees as
 /// `internal-error`. `trailers` sends the body chunked with that trailer
 /// section.
 pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding, HttpRequestDenied })!HttpExchange {
     if (!httpSendable(req)) return error.HttpFailed;
     const io = try nio.io();
-    wasi_host.refuseUnwired(nio.host) catch return error.HttpRequestDenied;
     const authority = req.authority orelse return error.HttpFailed;
     const path = req.path_with_query orelse "/";
     const url = ctx.alloc.print("http://{s}{s}", .{ authority, path }) catch return WasiP2Error.OutOfMemory;
@@ -1050,19 +1079,29 @@ pub fn httpExchange(ctx: *WasiP2Ctx, nio: wasi_host.NetworkIo, req: *const p3htt
     else
         .{ .name = "content-length", .value = len_str }) catch return WasiP2Error.OutOfMemory;
     // The decoded, validated host is the one name looked up; `client.request`
-    // would refuse any other.
+    // would refuse any other. The check, the lookup and the connection read
+    // its lower-cased copy; the `host` header is written from `uri`.
+    var uri_name_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const uri_name = std.Io.net.HostName.fromUri(uri, &uri_name_buf) catch return error.HttpFailed;
     var name_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const name = std.Io.net.HostName.fromUri(uri, &name_buf) catch return error.HttpFailed;
+    const name = std.Io.net.HostName.init(std.ascii.lowerString(&name_buf, uri_name.bytes)) catch return error.HttpFailed;
     const port = uri.port orelse 80;
     var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
     defer addrs.deinit(ctx.alloc);
-    lookupAddresses(io, name, port, ctx.alloc, &addrs) catch |e| switch (e) {
+    lookupAddresses(nio, name, port, ctx.alloc, &addrs) catch |e| switch (e) {
         error.OutOfMemory => return WasiP2Error.OutOfMemory,
+        error.NoHostIo, error.HttpRequestDenied => |x| return x,
         else => return error.HttpFailed,
+    };
+    var allowed: std.ArrayList(wasi_host.CheckedAddress) = .empty;
+    defer allowed.deinit(ctx.alloc);
+    allowedHttpAddresses(nio, addrs.items, name, ctx.alloc, &allowed) catch |e| switch (e) {
+        error.OutOfMemory => return WasiP2Error.OutOfMemory,
+        error.NoHostIo, error.HttpRequestDenied, error.HttpFailed => |x| return x,
     };
     var client: std.http.Client = .{ .allocator = ctx.alloc, .io = io };
     defer client.deinit();
-    const conn = connectInOrder(&client, io, addrs.items, name, port, http_connect_limit) catch return error.HttpFailed;
+    const conn = connectInOrder(&client, io, allowed.items, name, port, http_connect_limit) catch return error.HttpFailed;
     var hreq = client.request(method, uri, .{
         .headers = .{ .user_agent = .omit, .connection = .omit, .accept_encoding = .omit },
         .extra_headers = extra.items,
@@ -2057,6 +2096,90 @@ fn testConnectWithin(io: std.Io, addr: std.Io.net.IpAddress, bound: std.Io.Durat
 
 const test_ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// `addrs` as `NetworkIo.checkHttp` allows them for `localhost` on a host
+/// with the grant and no check.
+fn testCheckedForHttp(io: std.Io, comptime n: usize, addrs: [n]std.Io.net.IpAddress) ![n]wasi_host.CheckedAddress {
+    var host: wasi_host.Host = .{ .alloc = std.testing.allocator, .allow_network = true, .io = io };
+    const nio = try host.network();
+    var out: [n]wasi_host.CheckedAddress = undefined;
+    for (addrs, &out) |a, *o| o.* = try nio.checkHttp(a, try .init("localhost"));
+    return out;
+}
+
+/// Fails unless `got` is `want`, in order; prints both.
+fn testExpectAddresses(want: []const std.Io.net.IpAddress, got: []const wasi_host.CheckedAddress) !void {
+    var ok = want.len == got.len;
+    if (ok) for (want, got) |w, g| {
+        if (!w.eql(&g.address)) ok = false;
+    };
+    if (ok) return;
+    std.debug.print("addresses: expected {d}, saw {d}\n", .{ want.len, got.len });
+    for (want) |w| std.debug.print("  want {f}\n", .{w});
+    for (got) |g| std.debug.print("  saw  {f}\n", .{g.address});
+    return error.TestExpectedEqual;
+}
+
+test "allowedHttpAddresses keeps the addresses the check allows, in order, and skips a form wasi:sockets calls invalid without asking (#712)" {
+    const testing = std.testing;
+    const net = std.Io.net;
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = null, .address = "127.0.0.2" }} };
+    var host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = testing.io, .network_check = policy.check() };
+    const nio = try host.network();
+    var out: std.ArrayList(wasi_host.CheckedAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    const addrs = [_]net.IpAddress{ try .parse("127.0.0.2", 8080), try .parse("0.0.0.0", 8080), try .parse("127.0.0.1", 8080) };
+    try allowedHttpAddresses(nio, &addrs, try .init("example.com"), testing.allocator, &out);
+    try testExpectAddresses(&.{try .parse("127.0.0.1", 8080)}, out.items);
+    try policy.expectCalls(&.{
+        .{ .use = .http_connect, .text = "127.0.0.2", .port = 8080, .name = "example.com" },
+        .{ .use = .http_connect, .text = "127.0.0.1", .port = 8080, .name = "example.com" },
+    });
+}
+
+test "allowedHttpAddresses keeps every allowed address of a lookup with more than 32 (#712)" {
+    const testing = std.testing;
+    var policy: wasi_host.TestPolicy = .{};
+    var host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = testing.io, .network_check = policy.check() };
+    const nio = try host.network();
+    var addrs: [40]std.Io.net.IpAddress = undefined;
+    for (&addrs, 0..) |*a, i| a.* = .{ .ip4 = .loopback(@intCast(i + 1)) };
+    var out: std.ArrayList(wasi_host.CheckedAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    try allowedHttpAddresses(nio, &addrs, try .init("example.com"), testing.allocator, &out);
+    try testExpectAddresses(&addrs, out.items);
+    try testing.expectEqual(@as(usize, 40), policy.count);
+}
+
+test "allowedHttpAddresses with nothing kept: HTTP-request-denied when the check refused one, else a failure (#712)" {
+    const testing = std.testing;
+    const net = std.Io.net;
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = null, .address = null }} };
+    var host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = testing.io, .network_check = policy.check() };
+    const nio = try host.network();
+    var out: std.ArrayList(wasi_host.CheckedAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    const refused = [_]net.IpAddress{ try .parse("127.0.0.1", 8080), try .parse("0.0.0.0", 8080), try .parse("::1", 8080) };
+    try testing.expectError(error.HttpRequestDenied, allowedHttpAddresses(nio, &refused, try .init("example.com"), testing.allocator, &out));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expectEqual(@as(usize, 2), policy.count);
+    const invalid = [_]net.IpAddress{try .parse("0.0.0.0", 8080)};
+    try testing.expectError(error.HttpFailed, allowedHttpAddresses(nio, &invalid, try .init("example.com"), testing.allocator, &out));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expectEqual(@as(usize, 2), policy.count);
+}
+
+test "allowedHttpAddresses with no check set skips a form wasi:sockets calls invalid (#712)" {
+    const testing = std.testing;
+    const net = std.Io.net;
+    var host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = testing.io };
+    const nio = try host.network();
+    var out: std.ArrayList(wasi_host.CheckedAddress) = .empty;
+    defer out.deinit(testing.allocator);
+    const addrs = [_]net.IpAddress{ try .parse("0.0.0.0", 8080), try .parse("127.0.0.1", 8080) };
+    try allowedHttpAddresses(nio, &addrs, try .init("example.com"), testing.allocator, &out);
+    try testExpectAddresses(&.{try .parse("127.0.0.1", 8080)}, out.items);
+}
+
 test "connectInOrder: an address that refuses is passed over, and the request carries the guest's host (#712)" {
     const testing = std.testing;
     const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
@@ -2069,7 +2192,7 @@ test "connectInOrder: an address that refuses is passed over, and the request ca
     defer client.deinit();
 
     // Nothing listens on [::1]:P.
-    const addrs = [_]std.Io.net.IpAddress{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } };
+    const addrs = try testCheckedForHttp(io, 2, .{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } });
     const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
     try testing.expectEqualStrings("localhost", conn.host().bytes);
     try testGetOver(&client, conn, ep.port);
@@ -2091,7 +2214,7 @@ test "connectInOrder: the first address that answers is used, and the next is no
     var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
 
-    const addrs = [_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(ep.port) }, v6 };
+    const addrs = try testCheckedForHttp(io, 2, .{ .{ .ip4 = .loopback(ep.port) }, v6 });
     const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
     try testGetOver(&client, conn, ep.port);
     ep.stop();
@@ -2141,7 +2264,7 @@ test "connectInOrder: an address that does not answer is given up after the limi
 
     var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
-    const addrs = [_]std.Io.net.IpAddress{ v6, .{ .ip4 = .loopback(ep.port) } };
+    const addrs = try testCheckedForHttp(io, 2, .{ v6, .{ .ip4 = .loopback(ep.port) } });
     const start = std.Io.Clock.awake.now(io);
     const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, .fromMilliseconds(200));
     const took = start.durationTo(std.Io.Clock.awake.now(io));
@@ -2165,10 +2288,15 @@ test "lookupAddresses returns every address of a name with more than 32 when asy
     const lookup: p2sock.TestLookup = .init(threaded.io(), 33);
     var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
     defer addrs.deinit(testing.allocator);
-    const r = (try p2sock.testWithin(threaded.io(), .fromSeconds(10), lookupAddresses, .{ lookup.io(), try .init("many.test"), 80, testing.allocator, &addrs })) orelse return error.TestTimedOut;
+    const host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = lookup.io() };
+    const r = (try p2sock.testWithin(threaded.io(), .fromSeconds(10), lookupAddresses, .{ try host.network(), try .init("many.test"), 80, testing.allocator, &addrs })) orelse return error.TestTimedOut;
     try r;
     try testing.expectEqual(33, addrs.items.len);
-    for (addrs.items, 0..) |a, i| try testing.expect(a.eql(&p2sock.TestLookup.nth(@intCast(i))));
+    for (addrs.items, 0..) |a, i| {
+        var want = p2sock.TestLookup.nth(@intCast(i));
+        want.setPort(80);
+        try testing.expect(a.eql(&want));
+    }
     try testing.expectEqual(1, p2sock.TestLookup.calls);
 }
 
@@ -2179,9 +2307,11 @@ test "lookupAddresses refuses a name, without looking it up, on an Io without co
     const lookup: p2sock.TestLookup = .init(threaded.io(), 1);
     var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
     defer addrs.deinit(testing.allocator);
-    try testing.expectError(error.ConcurrencyUnavailable, lookupAddresses(lookup.io(), try .init("one.test"), 80, testing.allocator, &addrs));
+    const host: wasi_host.Host = .{ .alloc = testing.allocator, .allow_network = true, .io = lookup.io() };
+    const nio = try host.network();
+    try testing.expectError(error.ConcurrencyUnavailable, lookupAddresses(nio, try .init("one.test"), 80, testing.allocator, &addrs));
     try testing.expectEqual(0, p2sock.TestLookup.calls);
-    try lookupAddresses(lookup.io(), try .init("192.0.2.7"), 8080, testing.allocator, &addrs);
+    try lookupAddresses(nio, try .init("192.0.2.7"), 8080, testing.allocator, &addrs);
     try testing.expectEqual(0, p2sock.TestLookup.calls);
     try testing.expectEqual(1, addrs.items.len);
     try testing.expect(addrs.items[0].eql(&.{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 8080 } }));
@@ -2198,7 +2328,7 @@ test "connectInOrder: on an Io without concurrency the addresses are still tried
     var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
 
-    const addrs = [_]std.Io.net.IpAddress{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } };
+    const addrs = try testCheckedForHttp(io, 2, .{ .{ .ip6 = .loopback(ep.port) }, .{ .ip4 = .loopback(ep.port) } });
     const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, http_connect_limit);
     try testGetOver(&client, conn, ep.port);
     ep.stop();
@@ -2216,7 +2346,7 @@ test "connectInOrder: an address that answers at once is not held to the limit w
     var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
 
-    const addrs = [_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(ep.port) }, .{ .ip6 = .loopback(ep.port) } };
+    const addrs = try testCheckedForHttp(io, 2, .{ .{ .ip4 = .loopback(ep.port) }, .{ .ip6 = .loopback(ep.port) } });
     const start = std.Io.Clock.awake.now(io);
     const conn = try connectInOrder(&client, io, &addrs, try .init("localhost"), ep.port, .fromSeconds(5));
     const took = start.durationTo(std.Io.Clock.awake.now(io));
