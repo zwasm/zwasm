@@ -8,9 +8,10 @@
 //! The linker takes immutable per-function bytes (the emit pass's
 //! product) + their call_fixup tables and produces a runnable
 //! `JitModule`. Memory layout: function bodies are concatenated
-//! at 4-byte boundaries (their natural ARM64 instruction
-//! alignment) starting at the JitBlock origin; offsets recorded
-//! per-function in `func_offsets`.
+//! at 16-byte boundaries (so each body's 16-byte SIMD constant
+//! pool is aligned in memory, not just within the body) starting
+//! at the JitBlock origin; offsets recorded per-function in
+//! `func_offsets`.
 //!
 //! Zone 2 (`src/engine/codegen/shared/`) — shared across per-arch backends because
 //! the BL displacement encoding (imm26 word offset) is uniform on
@@ -263,6 +264,19 @@ pub const JitModule = struct {
 /// should treat it as "no body — call would trap".
 pub const IMPORT_SENTINEL_OFFSET: u32 = 0xFFFF_FFFF;
 
+/// Byte alignment of every function body start within the block.
+/// A function's SIMD constant pool is padded to 16 bytes relative to
+/// the function's own buffer (ADR-0042), so the pool is 16-byte
+/// aligned in memory only when the body itself starts 16-byte aligned.
+const function_alignment: usize = 16;
+
+/// Trap instruction used to fill the gap between function bodies.
+const body_gap_fill: u8 = switch (builtin_arch.target.cpu.arch) {
+    .aarch64 => 0x00, // UDF #0
+    .x86_64 => 0xCC, // INT3
+    else => @compileError("unsupported host arch for linker"),
+};
+
 /// Lay out and link `func_bodies` into a freshly-allocated
 /// `JitBlock`. The block returns in the executable state (caller
 /// can immediately invoke entry pointers).
@@ -301,9 +315,9 @@ pub fn link(allocator: Allocator, func_bodies: []const FuncBody, num_imports: u3
     // Imports occupy slots [0..num_imports); fill with sentinel.
     @memset(offsets[0..num_imports], IMPORT_SENTINEL_OFFSET);
     for (func_bodies, 0..) |body, i| {
+        total_size = std.mem.alignForward(usize, total_size, function_alignment);
         offsets[num_imports + i] = @intCast(total_size);
         total_size += body.bytes.len;
-        // Bodies emit only word-aligned content; no padding needed.
     }
     if (total_size == 0) return Error.AllocationFailed;
 
@@ -311,9 +325,12 @@ pub fn link(allocator: Allocator, func_bodies: []const FuncBody, num_imports: u3
     errdefer jit_mem.free(block);
 
     try jit_mem.setWritable(block);
+    var copied: usize = 0;
     for (func_bodies, 0..) |body, i| {
         const off = offsets[num_imports + i];
+        @memset(block.bytes[copied..off], body_gap_fill);
         @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
+        copied = off + body.bytes.len;
     }
 
     // Patch every CALL/BL placeholder. Each fixup's byte_offset
@@ -367,8 +384,9 @@ pub fn link(allocator: Allocator, func_bodies: []const FuncBody, num_imports: u3
     // wasm-space func_idx. Sorted by start_addr by construction
     // (func_offsets is monotonically increasing). frame_bytes is
     // a placeholder (0) until the SP-restore path consumes it
-    // for handler dispatch. `total_size` (the sum of body lengths,
-    // pre-page-alignment) is the upper bound for the last
+    // for handler dispatch. `total_size` (the sum of body lengths
+    // plus any padding added for 16-byte alignment, but before
+    // page alignment) is the upper bound for the last
     // function — `block.bytes.len` is page-aligned and would
     // overshoot.
     const code_map_entries = try buildCodeMapEntries(
@@ -444,7 +462,8 @@ fn buildAndRegisterTrapEntries(
 
 /// Derives `CodeMap.Entry`s from a linked JitBlock's
 /// `func_offsets`. Caller owns the returned slice. `code_total` is
-/// the sum of body lengths (= one-past-end offset of the last
+/// the sum of body lengths plus inter-function
+/// alignment padding (= one-past-end offset of the last
 /// defined function); `block.bytes.len` is page-aligned by
 /// `jit_mem.alloc` and overshoots the actual function range.
 /// `func_bodies` carries the per-function `frame_bytes`.
@@ -1035,6 +1054,52 @@ test "link: populates code_map entries for each defined function" {
 
     // lookup() past block → .outside.
     try testing.expectEqual(code_map.Lookup.outside, cmap.lookup(block_addr + 16 + 32));
+}
+
+test "link: bodies start 16-byte aligned; code_map includes inter-body padding" {
+    // A body's SIMD constant pool is 16-byte padded relative to its own
+    // start (ADR-0042), so the linker must place every body on a 16-byte
+    // boundary. Body lengths are multiples of 4 (the aarch64 instruction
+    // size) but not of 16, forcing padding after the first two bodies.
+    const body0: [20]u8 = @splat(0xAA);
+    const body1: [12]u8 = @splat(0xBB);
+    const body2: [16]u8 = @splat(0xCC);
+    const bodies = [_]FuncBody{
+        .{ .bytes = &body0, .call_fixups = &.{} },
+        .{ .bytes = &body1, .call_fixups = &.{} },
+        .{ .bytes = &body2, .call_fixups = &.{} },
+    };
+    var module = try link(testing.allocator, &bodies, 1);
+    defer module.deinit(testing.allocator);
+
+    const want_offsets = [_]u32{ IMPORT_SENTINEL_OFFSET, 0, 32, 48 };
+    try testing.expectEqualSlices(u32, &want_offsets, module.func_offsets);
+    for (module.func_offsets[1..]) |off| try testing.expectEqual(@as(u32, 0), off % 16);
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(module.block.bytes.ptr) % 16);
+
+    // Bodies are copied verbatim; the padding between them is gap-filled.
+    const block = module.block.bytes;
+    try testing.expectEqualSlices(u8, &body0, block[0..20]);
+    try testing.expectEqualSlices(u8, &body1, block[32..44]);
+    try testing.expectEqualSlices(u8, &body2, block[48..64]);
+    for (block[20..32]) |b| try testing.expectEqual(body_gap_fill, b);
+    for (block[44..48]) |b| try testing.expectEqual(body_gap_fill, b);
+
+    // The preceding code_map entry extends to the next function start,
+    // so the inter-body alignment padding remains attributed to it.
+    const cmap = module.codeMap();
+    try testing.expectEqual(@as(usize, 3), cmap.entries.len);
+    try testing.expectEqual(@as(u32, 32), cmap.entries[0].len);
+    try testing.expectEqual(@as(u32, 16), cmap.entries[1].len);
+    try testing.expectEqual(@as(u32, 16), cmap.entries[2].len);
+    const block_addr = @intFromPtr(block.ptr);
+    try testing.expectEqual(@as(u32, 1), cmap.lookup(block_addr + 19).inside.func_idx);
+    try testing.expectEqual(@as(u32, 20), cmap.lookup(block_addr + 20).inside.relative_pc);
+    try testing.expectEqual(@as(u32, 1), cmap.lookup(block_addr + 31).inside.func_idx);
+    try testing.expectEqual(@as(u32, 2), cmap.lookup(block_addr + 32).inside.func_idx);
+    try testing.expectEqual(@as(u32, 12), cmap.lookup(block_addr + 44).inside.relative_pc);
+    try testing.expectEqual(@as(u32, 2), cmap.lookup(block_addr + 44).inside.func_idx);
+    try testing.expectEqual(@as(u32, 3), cmap.lookup(block_addr + 48).inside.func_idx);
 }
 
 test "link: import-only module — code_map empty" {
