@@ -122,32 +122,50 @@ pub const NetworkIo = struct {
     /// `address` for `use`: refused in a form `wasi:sockets` calls invalid for
     /// the use, whether or not a check is set, then asked of the host's check.
     pub fn check(self: NetworkIo, use: NetworkUse, address: std.Io.net.IpAddress) error{ NoHostIo, InvalidArgument, AccessDenied }!CheckedAddress {
+        return self.ask(use, address, .{ .address = address });
+    }
+
+    /// `address` for `http_connect`, as `check` asks it, with the request's
+    /// host spelled as `checkName` hands it over.
+    pub fn checkHttp(self: NetworkIo, address: std.Io.net.IpAddress, name: std.Io.net.HostName) error{ NoHostIo, InvalidArgument, AccessDenied }!CheckedAddress {
+        return self.ask(.http_connect, address, .{ .http = .{ .address = address, .name = checkedName(name) } });
+    }
+
+    /// `name` for `name_lookup`, asked of the host's check.
+    pub fn checkName(self: NetworkIo, name: std.Io.net.HostName) error{ NoHostIo, AccessDenied }!void {
+        _ = try self.io();
+        if (self.host.network_check) |c| {
+            if (!c.func(c.ctx, .name_lookup, .{ .name = checkedName(name) })) return error.AccessDenied;
+        }
+    }
+
+    /// The one order an address is asked in: the io, then the form, then the
+    /// host's check.
+    fn ask(self: NetworkIo, use: NetworkUse, address: std.Io.net.IpAddress, target: NetworkTarget) error{ NoHostIo, InvalidArgument, AccessDenied }!CheckedAddress {
         _ = try self.io();
         try p2_sockets.checkForm(use, address);
         if (self.host.network_check) |c| {
-            if (!c.func(c.ctx, use, .{ .address = address })) return error.AccessDenied;
+            if (!c.func(c.ctx, use, target)) return error.AccessDenied;
         }
         return mint(address);
     }
-
-    /// `name` for `name_lookup`, asked of the host's check without its trailing
-    /// dot. A `HostName` has passed WASI's validation, so the check never sees a
-    /// name WASI refuses; it ends in at most one dot and is not a dot alone.
-    pub fn checkName(self: NetworkIo, name: std.Io.net.HostName) error{ NoHostIo, AccessDenied }!void {
-        _ = try self.io();
-        const bytes = if (std.mem.endsWith(u8, name.bytes, ".")) name.bytes[0 .. name.bytes.len - 1] else name.bytes;
-        if (self.host.network_check) |c| {
-            if (!c.func(c.ctx, .name_lookup, .{ .name = bytes })) return error.AccessDenied;
-        }
-    }
 };
+
+/// `name` as a check is handed it: without its trailing dot. A `HostName` has
+/// passed WASI's validation, so the check never sees a name WASI refuses; it
+/// ends in at most one dot and is not a dot alone.
+fn checkedName(name: std.Io.net.HostName) []const u8 {
+    return if (std.mem.endsWith(u8, name.bytes, ".")) name.bytes[0 .. name.bytes.len - 1] else name.bytes;
+}
 
 /// What a network operation is about to do with the address it names
 /// (ADR-0238). Adding a member is not a breaking change.
 pub const NetworkUse = enum(u8) { tcp_bind, tcp_listen, tcp_connect, tcp_accept, udp_bind, udp_send, udp_receive, http_connect, name_lookup, _ };
 
 /// What `NetworkCheck` is asked about: an address, a name, or for
-/// `http_connect` the address with the name it was looked up for.
+/// `http_connect` an address with the request's host, spelled as
+/// `name_lookup` gets it; an IP-literal host is not looked up and is its
+/// own name.
 pub const NetworkTarget = union(enum) {
     address: std.Io.net.IpAddress,
     name: []const u8,
@@ -186,7 +204,7 @@ pub const NetworkCheck = struct {
 /// the check; nothing guards that.
 pub const CheckedAddress = struct { address: std.Io.net.IpAddress };
 
-/// The only constructor of a `CheckedAddress`; only `NetworkIo.check` calls it.
+/// The only constructor of a `CheckedAddress`; only `NetworkIo.ask` calls it.
 fn mint(address: std.Io.net.IpAddress) CheckedAddress {
     return .{ .address = address };
 }
@@ -277,7 +295,7 @@ pub const Host = struct {
     /// Asked with the use and the address or name after `allow_network`
     /// grants an operation; `null` allows every address. Accept, which needs
     /// no grant, asks it whenever it is set. While it is set, UDP (receive
-    /// included) and HTTP are refused: they do not ask it yet.
+    /// included) is refused: it does not ask it yet.
     network_check: ?NetworkCheck = null,
     /// `std.Io` value the host calls do their I/O through (files,
     /// sockets, name lookup, HTTP). Set by the binding at instance
@@ -452,14 +470,16 @@ pub const Host = struct {
 // ============================================================
 
 /// A `NetworkCheck` for tests: refuses the uses `refuse` names (a rule with a
-/// port refuses that port only; a name has none) and allows the rest, and
-/// records each call. A test may change `refuse` between calls.
+/// port refuses that port only, one with an address, an IP literal, that
+/// address only; a name has neither) and allows the rest, and records each
+/// call. A test may change `refuse` between calls.
 pub const TestPolicy = struct {
-    pub const Rule = struct { use: NetworkUse, port: ?u16 = null };
+    pub const Rule = struct { use: NetworkUse, port: ?u16 = null, address: ?[]const u8 = null };
     pub const Call = struct { use: NetworkUse, target: NetworkTarget };
-    /// What `expectCalls` compares: the use, and the address or name. A
-    /// `null` port matches any port but 0.
-    pub const Want = struct { use: NetworkUse, text: []const u8, port: ?u16 = 0 };
+    /// What `expectCalls` compares: the use, the address or name, and for
+    /// `http_connect` the name it carries. A `null` port matches any port
+    /// but 0.
+    pub const Want = struct { use: NetworkUse, text: []const u8, port: ?u16 = 0, name: ?[]const u8 = null };
 
     refuse: []const Rule = &.{},
     /// Every call, recorded or not.
@@ -486,14 +506,21 @@ pub const TestPolicy = struct {
             } };
         }
         self.count += 1;
-        const port: ?u16 = switch (target) {
-            .address => |a| a.getPort(),
-            .http => |h| h.address.getPort(),
+        const addr: ?std.Io.net.IpAddress = switch (target) {
+            .address => |a| a,
+            .http => |h| h.address,
             .name => null,
         };
+        const port: ?u16 = if (addr) |a| a.getPort() else null;
         for (self.refuse) |r| {
             if (r.use != use) continue;
-            if (r.port == null or r.port == port) return false;
+            if (r.port != null and r.port != port) continue;
+            if (r.address) |text| {
+                const a = addr orelse continue;
+                const want = std.Io.net.IpAddress.parse(text, a.getPort()) catch @panic("TestPolicy: a rule's address is not an IP literal");
+                if (!want.eql(&a)) continue;
+            }
+            return false;
         }
         return true;
     }
@@ -513,7 +540,7 @@ pub const TestPolicy = struct {
         };
         if (ok) return;
         std.debug.print("network check: expected {d} calls, saw {d}\n", .{ want.len, self.count });
-        for (want) |w| std.debug.print("  want {t} {s} port {?d}\n", .{ w.use, w.text, w.port });
+        for (want) |w| std.debug.print("  want {t} {s} port {?d} for {?s}\n", .{ w.use, w.text, w.port, w.name });
         for (got) |g| switch (g.target) {
             .address => |a| std.debug.print("  saw  {t} {f}\n", .{ g.use, a }),
             .name => |n| std.debug.print("  saw  {t} name {s}\n", .{ g.use, n }),
@@ -526,7 +553,7 @@ pub const TestPolicy = struct {
         if (g.use != w.use) return false;
         const addr = switch (g.target) {
             .address => |a| a,
-            .http => |h| h.address,
+            .http => |h| if (std.mem.eql(u8, h.name, w.name orelse return false)) h.address else return false,
             .name => |n| return std.mem.eql(u8, n, w.text),
         };
         if (w.port) |p| {
@@ -734,6 +761,30 @@ test "NetworkIo.checkName asks without one trailing dot" {
     try nio.checkName(try std.Io.net.HostName.init("example.com."));
     try nio.checkName(try std.Io.net.HostName.init("example.com"));
     try policy.expectCalls(&.{ .{ .use = .name_lookup, .text = "example.com" }, .{ .use = .name_lookup, .text = "example.com" } });
+}
+
+test "NetworkIo.checkHttp: io first, then the form, then the host's check, with the name as checkName hands it over (#712)" {
+    const net = std.Io.net;
+    var policy: TestPolicy = .{};
+    var host: Host = .{ .alloc = testing.allocator, .allow_network = true, .network_check = policy.check() };
+    const nio = try host.network();
+    const lo80 = try net.IpAddress.parse("127.0.0.1", 80);
+    const dotted = try net.HostName.init("example.com.");
+    try testing.expectError(error.NoHostIo, nio.checkHttp(lo80, dotted));
+    try policy.expectCalls(&.{});
+
+    host.io = testing.io;
+    try testing.expectError(error.InvalidArgument, nio.checkHttp(try net.IpAddress.parse("0.0.0.0", 80), dotted));
+    try policy.expectCalls(&.{});
+    try testing.expect((try nio.checkHttp(lo80, dotted)).address.eql(&lo80));
+    policy.refuse = &.{.{ .use = .http_connect, .port = 80, .address = null }};
+    try testing.expectError(error.AccessDenied, nio.checkHttp(lo80, try net.HostName.init("example.com")));
+    try nio.checkName(dotted);
+    try policy.expectCalls(&.{
+        .{ .use = .http_connect, .text = "127.0.0.1", .port = 80, .name = "example.com" },
+        .{ .use = .http_connect, .text = "127.0.0.1", .port = 80, .name = "example.com" },
+        .{ .use = .name_lookup, .text = "example.com" },
+    });
 }
 
 test "allowsPeer: with no check every peer, in any form; with one, refused forms without asking" {

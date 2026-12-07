@@ -1464,6 +1464,40 @@ test "a 3xx reaches the 0.3 guest as the response, and the host sends no second 
     }
 }
 
+test "with a network check set, a 3xx to an address the check refuses reaches the 0.3 guest as the response, and the host does not follow it (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    const io = rig.host.io.?;
+    const mem = try ctx.memory();
+    const b = try RawEndpoint.start(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer b.destroy();
+    var location_buf: [64]u8 = undefined;
+    const location = try std.mem.print(&location_buf, "http://127.0.0.1:{d}/", .{b.port});
+    var resp_buf: [256]u8 = undefined;
+    const a = try RawEndpoint.start(io, try std.mem.print(&resp_buf, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{location}));
+    defer a.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = b.port, .address = null }} };
+    rig.host.network_check = policy.check();
+
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "127.0.0.1:{d}", .{a.port}));
+    a.stop();
+    b.stop();
+    try testing.expectEqual(@as(u8, 0), got[0]);
+    try a.expectConnections("A", 1);
+    try b.expectConnections("B", 0);
+    const resp = ctx.http_responses.items[try ctx.resources.rep(WasiP2Ctx.HTTP_RESPONSE_RT, try mem.read(u32, 136))];
+    try testing.expectEqual(@as(u16, 302), resp.status);
+    var values: std.ArrayList([]const u8) = .empty;
+    defer values.deinit(testing.allocator);
+    try ctx.http_fields.items[resp.headers_rep].get(&values, testing.allocator, "location");
+    try testing.expectEqual(@as(usize, 1), values.items.len);
+    try testing.expectEqualStrings(location, values.items[0]);
+    try policy.expectCalls(&.{.{ .use = .http_connect, .text = "127.0.0.1", .port = a.port, .name = "127.0.0.1" }});
+}
+
 test "a 0.3 request on the wire carries host, its framing and the guest's headers, each once, and none of the client's own (#711)" {
     const testing = std.testing;
     const rig = try Http3Rig.create();
@@ -1565,24 +1599,194 @@ test "a 0.3 send parked with the grant is refused when the grant is revoked befo
     try testing.expectEqualStrings("", ep.request());
 }
 
-test "while a network check is set, a 0.3 send is refused with HTTP-request-denied, even when the check would allow it, and nothing connects" {
+/// A 0.3 GET to `authority`, run to its result at 128: `{ 0 }` for ok, `{ 1,
+/// code }` for an error-code.
+fn testSendGet(rig: *Http3Rig, authority: []const u8) ![2]u8 {
+    const ctx = rig.ctx;
+    const mem = try ctx.memory();
+    const r = try rig.newRequest(0);
+    const req = &ctx.http_requests.items[r.rep];
+    req.method = .get;
+    ctx.alloc.free(req.authority.?);
+    req.authority = try ctx.alloc.dupe(u8, authority);
+    try rig.lowerTrailers(.none);
+    try mem.write(@as(u32, 136), @as(u8, 0));
+    try rig.send(r, "", 128);
+    return .{ try mem.read(u8, 128), try mem.read(u8, 136) };
+}
+
+/// Fails unless `policy` recorded `name_lookup` for `name`, then at least one
+/// `http_connect` and only those, each for `name` at `port` and a loopback
+/// address, 127.0.0.1 among them; how many follows the host's resolver.
+fn testExpectLocalhostAsked(policy: *const wasi_host.TestPolicy, name: []const u8, port: u16) !void {
+    const calls = policy.recorded();
+    var ok = calls.len >= 2 and policy.count == calls.len and calls[0].use == .name_lookup and
+        calls[0].target == .name and std.mem.eql(u8, calls[0].target.name, name);
+    var v4 = false;
+    if (ok) for (calls[1..]) |c| {
+        const h = switch (c.target) {
+            .http => |h| h,
+            else => {
+                ok = false;
+                break;
+            },
+        };
+        const lo4: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const lo6: std.Io.net.IpAddress = .{ .ip6 = .loopback(port) };
+        if (h.address.eql(&lo4)) v4 = true;
+        if (c.use != .http_connect or !std.mem.eql(u8, h.name, name) or !(h.address.eql(&lo4) or h.address.eql(&lo6))) ok = false;
+    };
+    if (ok and v4) return;
+    std.debug.print("network check: expected name_lookup {s}, then http_connect for {s} at loopback:{d}, 127.0.0.1 among them\n", .{ name, name, port });
+    for (calls) |c| switch (c.target) {
+        .address => |a| std.debug.print("  saw  {t} {f}\n", .{ c.use, a }),
+        .name => |n| std.debug.print("  saw  {t} name {s}\n", .{ c.use, n }),
+        .http => |h| std.debug.print("  saw  {t} {f} for {s}\n", .{ c.use, h.address, h.name }),
+    };
+    return error.TestExpectedEqual;
+}
+
+test "with a network check set, a 0.3 send whose name the check refuses answers HTTP-request-denied, and nothing connects (#712)" {
     const testing = std.testing;
     const rig = try Http3Rig.create();
     defer rig.destroy();
-    const ctx = rig.ctx;
-    const mem = try ctx.memory();
-    var policy: wasi_host.TestPolicy = .{};
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup, .port = null, .address = null }} };
+    rig.host.network_check = policy.check();
+    const ep, const ep6 = try RawEndpoint.startPair(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    defer ep6.destroy();
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "localhost:{d}", .{ep.port}));
+    ep.stop();
+    ep6.stop();
+    try testing.expectEqualSlices(u8, &.{ 1, 15 }, &got);
+    try ep.expectConnections("127.0.0.1", 0);
+    try ep6.expectConnections("[::1]", 0);
+    try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "localhost" }});
+}
+
+test "with a network check set, a 0.3 send whose every address the check refuses answers HTTP-request-denied, and nothing connects (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = null, .address = null }} };
+    rig.host.network_check = policy.check();
+    const ep, const ep6 = try RawEndpoint.startPair(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    defer ep6.destroy();
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "localhost:{d}", .{ep.port}));
+    ep.stop();
+    ep6.stop();
+    try testing.expectEqualSlices(u8, &.{ 1, 15 }, &got);
+    try ep.expectConnections("127.0.0.1", 0);
+    try ep6.expectConnections("[::1]", 0);
+    try testExpectLocalhostAsked(&policy, "localhost", ep.port);
+}
+
+test "with a network check set, a 0.3 send reaches the address the check allows when it refuses the other, whatever order the name resolves in, with the host header as the guest wrote it (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = null, .address = "::1" }} };
+    rig.host.network_check = policy.check();
+    const ep, const ep6 = try RawEndpoint.startPair(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    defer ep6.destroy();
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "LocalHost:{d}", .{ep.port}));
+    ep.stop();
+    ep6.stop();
+    try testing.expectEqual(@as(u8, 0), got[0]);
+    try ep.expectConnections("127.0.0.1", 1);
+    try ep6.expectConnections("[::1]", 0);
+    try testExpectLocalhostAsked(&policy, "localhost", ep.port);
+    var want_buf: [64]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, ep.request(), try std.mem.print(&want_buf, "GET / HTTP/1.1\r\nhost: LocalHost:{d}\r\n", .{ep.port})));
+}
+
+test "with a network check set, a 0.3 send to an IP literal asks http_connect with the literal as its name, and not name_lookup (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup, .port = null, .address = null }} };
     rig.host.network_check = policy.check();
     const ep = try RawEndpoint.start(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     defer ep.destroy();
-    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
-    _ = try http3ClientSend(rig.caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 128);
-    _ = try pollPendingClientSends(ctx);
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "127.0.0.1:{d}", .{ep.port}));
     ep.stop();
-    try testing.expectEqual(@as(u8, 1), try mem.read(u8, 128));
-    try testing.expectEqual(@as(u8, 15), try mem.read(u8, 136));
+    try testing.expectEqual(@as(u8, 0), got[0]);
+    try ep.expectConnections("127.0.0.1", 1);
+    try policy.expectCalls(&.{.{ .use = .http_connect, .text = "127.0.0.1", .port = ep.port, .name = "127.0.0.1" }});
+}
+
+test "with a network check set, a 0.3 send to a name a resolver may read as an address asks name_lookup for it (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup, .port = null, .address = null }} };
+    rig.host.network_check = policy.check();
+    const ep = try RawEndpoint.start(rig.host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    var authority_buf: [32]u8 = undefined;
+    const got = try testSendGet(rig, try std.mem.print(&authority_buf, "2130706433:{d}", .{ep.port}));
+    ep.stop();
+    try testing.expectEqualSlices(u8, &.{ 1, 15 }, &got);
     try ep.expectConnections("127.0.0.1", 0);
-    try testing.expectEqual(@as(usize, 0), policy.count);
+    try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "2130706433" }});
+}
+
+test "with a network check set, a 0.3 send to an upper-case host with a trailing dot asks name_lookup and http_connect with it lower-cased and without the dot (#712)" {
+    const testing = std.testing;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const TestLookup = @import("../wasi/p2_sockets.zig").TestLookup;
+    const lookup: TestLookup = .init(rig.threaded.io(), 1);
+    rig.host.io = lookup.io();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = null, .address = null }} };
+    rig.host.network_check = policy.check();
+    const got = try testSendGet(rig, "Example.COM.:8080");
+    try testing.expectEqualSlices(u8, &.{ 1, 15 }, &got);
+    try testing.expectEqual(@as(usize, 1), TestLookup.calls);
+    try policy.expectCalls(&.{
+        .{ .use = .name_lookup, .text = "example.com" },
+        .{ .use = .http_connect, .text = "192.0.2.1", .port = 8080, .name = "example.com" },
+    });
+}
+
+test "with a network check set, a 0.3 send to a name the check refuses answers HTTP-request-denied on an Io without concurrency, before any lookup (#712)" {
+    const testing = std.testing;
+    const TestLookup = @import("../wasi/p2_sockets.zig").TestLookup;
+    // Declared first, so the rig, whose host holds an `Io` over it, goes first.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const lookup: TestLookup = .init(threaded.io(), 1);
+    rig.host.io = lookup.io();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .name_lookup, .port = null, .address = null }} };
+    rig.host.network_check = policy.check();
+    const got = try testSendGet(rig, "one.test:8080");
+    try testing.expectEqualSlices(u8, &.{ 1, 15 }, &got);
+    try testing.expectEqual(@as(usize, 0), TestLookup.calls);
+    try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "one.test" }});
+}
+
+test "a 0.3 send whose lookup the resolver itself refuses with AccessDenied answers internal-error, not HTTP-request-denied (#712)" {
+    const testing = std.testing;
+    const TestLookup = @import("../wasi/p2_sockets.zig").TestLookup;
+    const rig = try Http3Rig.create();
+    defer rig.destroy();
+    const lookup: TestLookup = .init(rig.threaded.io(), 1);
+    TestLookup.fail = error.AccessDenied;
+    rig.host.io = lookup.io();
+    var policy: wasi_host.TestPolicy = .{};
+    rig.host.network_check = policy.check();
+    const got = try testSendGet(rig, "one.test:8080");
+    try testing.expectEqualSlices(u8, &.{ 1, 38 }, &got);
+    try testing.expectEqual(@as(usize, 1), TestLookup.calls);
+    try policy.expectCalls(&.{.{ .use = .name_lookup, .text = "one.test" }});
 }
 
 test "with the grant and no Host.io, a 0.3 client.send parks and its exchange fails to the embedder" {

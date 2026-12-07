@@ -600,22 +600,35 @@ test "wasi:http@0.2: without the network grant handle returns HTTP-request-denie
     try testing.expectEqualStrings("handle: ErrorCode::HttpRequestDenied\n", out);
 }
 
-test "wasi:http@0.2: while a network check is set, get answers HTTP-request-denied, even when the check would allow it, and nothing connects" {
+test "wasi:http@0.2: with a network check set, handle succeeds and get answers HTTP-request-denied when the check refuses the name or every address, and nothing connects (#712)" {
     const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const ep = try RawEndpoint.start(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    defer ep.destroy();
-    var addr_buf: [32]u8 = undefined;
-    var policy: wasi_host.TestPolicy = .{};
-    const r = try runHttpGuestAt(io, "get", .{ .allow_network = true, .network_check = policy.check() }, try std.mem.print(&addr_buf, "127.0.0.1:{d}", .{ep.port}), null);
-    defer testing.allocator.free(r.out);
-    if (r.err) |e| return e;
-    ep.stop();
-    try testing.expectEqualStrings("get: ErrorCode::HttpRequestDenied\n", r.out);
-    try ep.expectConnections("127.0.0.1", 0);
-    try testing.expectEqual(@as(usize, 0), policy.count);
+    const refusals = [_]wasi_host.TestPolicy.Rule{
+        .{ .use = .name_lookup, .port = null, .address = null },
+        .{ .use = .http_connect, .port = null, .address = null },
+    };
+    for (refusals) |rule| {
+        const ep, const ep6 = try RawEndpoint.startPair(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        defer ep.destroy();
+        defer ep6.destroy();
+        var addr_buf: [32]u8 = undefined;
+        var policy: wasi_host.TestPolicy = .{ .refuse = &.{rule} };
+        const r = try runHttpGuestAt(io, "get", .{ .allow_network = true, .network_check = policy.check() }, try std.mem.print(&addr_buf, "localhost:{d}", .{ep.port}), null);
+        defer testing.allocator.free(r.out);
+        if (r.err) |e| return e;
+        ep.stop();
+        ep6.stop();
+        try testing.expectEqualStrings("get: ErrorCode::HttpRequestDenied\n", r.out);
+        try ep.expectConnections("127.0.0.1", 0);
+        try ep6.expectConnections("[::1]", 0);
+        // The name is asked first; past it, each address the lookup gave.
+        const calls = policy.recorded();
+        try testing.expect(calls.len >= 1 and calls[0].use == .name_lookup and calls[0].target == .name and std.mem.eql(u8, calls[0].target.name, "localhost"));
+        for (calls[1..]) |c| try testing.expect(c.use == .http_connect and c.target == .http and std.mem.eql(u8, c.target.http.name, "localhost"));
+        try testing.expectEqual(rule.use == .http_connect, calls.len >= 2);
+    }
 }
 
 test "wasi:http@0.2: handle refuses a scheme other than http rather than send it in the clear" {
@@ -778,6 +791,57 @@ test "wasi:http@0.2: a 3xx reaches the guest as the response, and the host sends
         } else return error.TestUnexpectedResult;
         try testing.expectEqualStrings(c.body, body);
     }
+}
+
+test "wasi:http@0.2: with a network check set, a 3xx to an address the check refuses reaches the guest as the response, and the host does not follow it (#712)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    const b = try RawEndpoint.start(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer b.destroy();
+    var location_buf: [64]u8 = undefined;
+    const location = try std.mem.print(&location_buf, "http://127.0.0.1:{d}/", .{b.port});
+    var resp_buf: [256]u8 = undefined;
+    const a = try RawEndpoint.start(io, try std.mem.print(&resp_buf, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{location}));
+    defer a.destroy();
+    var policy: wasi_host.TestPolicy = .{ .refuse = &.{.{ .use = .http_connect, .port = b.port, .address = null }} };
+    host.network_check = policy.check();
+
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{a.port}) });
+    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+    try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
+    a.stop();
+    b.stop();
+    try a.expectConnections("A", 1);
+    try b.expectConnections("B", 0);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16) });
+    const resp = ctx.http_responses.items[try ctx.resources.rep(WasiP2Ctx.HTTP_RESPONSE_RT, try mem.read(u32, 24))];
+    try testing.expectEqual(@as(u16, 302), resp.status);
+    var values: std.ArrayList([]const u8) = .empty;
+    defer values.deinit(testing.allocator);
+    try ctx.http_fields.items[resp.headers_rep].get(&values, testing.allocator, "location");
+    try testing.expectEqual(@as(usize, 1), values.items.len);
+    try testing.expectEqualStrings(location, values.items[0]);
+    try policy.expectCalls(&.{.{ .use = .http_connect, .text = "127.0.0.1", .port = a.port, .name = "127.0.0.1" }});
 }
 
 test "wasi:http@0.2: the request on the wire carries host and the guest's headers, each once, and none of the client's own (#711)" {

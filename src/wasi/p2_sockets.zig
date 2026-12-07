@@ -1255,15 +1255,16 @@ fn grantedHost(io: std.Io) host_mod.Host {
     return .{ .alloc = testing.allocator, .allow_network = true, .io = io };
 }
 
-/// An `Io` whose `netLookup` queues `answers` addresses, 192.0.2.1 up, one
-/// `putOne` each as std's does, then closes the queue. `calls` counts the
-/// lookups; `done` is set when one has returned. One at a time: the state is
-/// global.
+/// An `Io` whose `netLookup` queues `answers` addresses, 192.0.2.1 up at the
+/// port asked, one `putOne` each as std's does, then closes the queue; or
+/// answers `fail` when it is set. `calls` counts the lookups; `done` is set
+/// when one has returned. One at a time: the state is global.
 pub const TestLookup = struct {
     var base: std.Io = undefined;
     var answers: u8 = 0;
     pub var calls: usize = 0;
     pub var done: std.Io.Event = .unset;
+    pub var fail: ?net.HostName.LookupError = null;
     vtable: std.Io.VTable,
 
     pub fn init(base_io: std.Io, n: u8) TestLookup {
@@ -1271,6 +1272,7 @@ pub const TestLookup = struct {
         answers = n;
         calls = 0;
         done = .unset;
+        fail = null;
         var vtable = base_io.vtable.*;
         vtable.netLookup = netLookup;
         return .{ .vtable = vtable };
@@ -1284,14 +1286,19 @@ pub const TestLookup = struct {
         return .{ .ip4 = .{ .bytes = .{ 192, 0, 2, i + 1 }, .port = 0 } };
     }
 
-    fn netLookup(_: ?*anyopaque, _: net.HostName, q: *std.Io.Queue(net.HostName.LookupResult), _: net.HostName.LookupOptions) net.HostName.LookupError!void {
+    fn netLookup(_: ?*anyopaque, _: net.HostName, q: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
         calls += 1;
         defer done.set(base);
         defer q.close(base);
-        for (0..answers) |i| q.putOne(base, .{ .address = nth(@intCast(i)) }) catch |e| return switch (e) {
-            error.Canceled => error.Canceled,
-            error.Closed => unreachable, // only this closes it
-        };
+        if (fail) |e| return e;
+        for (0..answers) |i| {
+            var a = nth(@intCast(i));
+            a.setPort(options.port);
+            q.putOne(base, .{ .address = a }) catch |e| return switch (e) {
+                error.Canceled => error.Canceled,
+                error.Closed => unreachable, // only this closes it
+            };
+        }
     }
 };
 
