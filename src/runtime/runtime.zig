@@ -24,6 +24,7 @@
 //! `wasi/`, `c_api/`, `cli/`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const zir = @import("../ir/zir.zig");
 pub const dispatch_table = @import("../ir/dispatch_table.zig");
@@ -369,13 +370,13 @@ pub const Runtime = struct {
     /// `CallStackExhausted`. Set per `Runtime`.
     max_frame_depth: u32 = default_max_frame_depth,
 
-    /// D-288 / ADR-0167: cached native-stack low limit for the interp's
-    /// deep-recursion guard. `null` until lazily computed on the first
-    /// `checkNativeStackLimit` (captures the RUNNING thread's stack);
-    /// `0` once computed means the platform query is unsupported →
-    /// the check is skipped and `max_frame_depth` is the only guard.
-    /// The limit is the first calling thread's and is not recomputed
-    /// when the instance is called from another thread (#695).
+    /// D-288 / ADR-0167: explicit override of the native-stack low limit
+    /// for the interp's deep-recursion guard (tests). `null` (default)
+    /// uses the CALLING thread's own limit, cached per thread in
+    /// `stack_limit.interpStackLimitForCurrentThread` — never on the
+    /// Runtime, because an embedder may call one instance from several
+    /// threads and each has its own stack. `0` disables the check and
+    /// leaves `max_frame_depth` as the only guard.
     native_stack_limit: ?usize = null,
 
     /// ADR-0179 #3a: cooperative interruption flag, host-owned (lives on the
@@ -662,15 +663,13 @@ pub const Runtime = struct {
     /// Windows, 8 MiB Mac/Linux) the real ceiling sits BELOW the
     /// `max_frame_depth` guard, so without this deep recursion crashes
     /// instead of trapping.
-    /// `sp` is the caller's `@frameAddress()`. The limit is computed
-    /// lazily once on the running thread; a `0` (unsupported-platform)
-    /// limit disables the check, leaving `max_frame_depth` as the guard.
+    /// `sp` is the caller's `@frameAddress()`. The limit is the CALLING
+    /// thread's, computed lazily once per thread and never cached on the
+    /// Runtime: several threads may call one instance, each with its own
+    /// stack. A `0` (unsupported-platform) limit disables the check, leaving
+    /// `max_frame_depth` as the guard.
     pub fn checkNativeStackLimit(self: *Runtime, sp: usize) Trap!void {
-        const limit = self.native_stack_limit orelse blk: {
-            const l = stack_limit_mod.computeStackLimit(stack_limit_mod.INTERP_STACK_HEADROOM);
-            self.native_stack_limit = l;
-            break :blk l;
-        };
+        const limit = self.native_stack_limit orelse stack_limit_mod.interpStackLimitForCurrentThread();
         if (limit != 0 and sp <= limit) return Trap.CallStackExhausted;
     }
 
@@ -898,6 +897,37 @@ test "Runtime: native stack-limit check traps CallStackExhausted below the limit
     // even sp==0 passes, leaving max_frame_depth as the sole guard.
     r.native_stack_limit = 0;
     try r.checkNativeStackLimit(0);
+}
+
+test "Runtime: native stack-limit check is per calling thread, not cached from the first caller" {
+    // musl reports the MAIN thread's bounds for a worker thread (#533), so the
+    // worker below would see a limit above its own stack and trap on the first
+    // call. glibc answers per thread and is what this test exercises.
+    if (comptime builtin.abi.isMusl()) return;
+
+    // A Runtime first invoked on one thread and later on another (an embedder
+    // handing an instance to a worker) must check the SECOND thread's own
+    // stack. Caching the first thread's low limit on the Runtime made every
+    // call from a thread whose stack lies below it trap CallStackExhausted.
+    var r = Runtime.init(testing.allocator);
+    defer r.deinit();
+
+    try r.checkNativeStackLimit(@frameAddress());
+
+    const Worker = struct {
+        fn run(rt: *Runtime, out: *?anyerror) void {
+            rt.checkNativeStackLimit(@frameAddress()) catch |e| {
+                out.* = e;
+            };
+        }
+    };
+    var err: ?anyerror = null;
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ &r, &err });
+    t.join();
+    try testing.expectEqual(@as(?anyerror, null), err);
+
+    // And back on this thread after the worker ran.
+    try r.checkNativeStackLimit(@frameAddress());
 }
 
 test "Runtime: checkInterrupt traps Interrupted only when the host flag is raised (ADR-0179 #3a)" {
