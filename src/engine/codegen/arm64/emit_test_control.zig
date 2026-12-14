@@ -303,10 +303,63 @@ fn compileBrIfOverConsts(n: u32) Error!emit.EmitOutput {
     return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
 }
 
-test "compile: a function whose branches all reach compiles; one a conditional branch cannot span is declined" {
-    const decline_note = @import("../shared/decline_note.zig");
-    decline_note.clear();
-    defer decline_note.clear();
+/// `(if (i32.const 0) (then <n × i64.const>))` — `if`'s `CBZ` skip spans `n × 16`
+/// bytes over the then-arm to `end`.
+fn compileIfOverConsts(n: u32) Error!emit.EmitOutput {
+    const a = testing.allocator;
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(a);
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 0 });
+    try f.instrs.append(a, .{ .op = .@"if" });
+    const ranges = try a.alloc(zir.LiveRange, n + 1);
+    defer a.free(ranges);
+    const slots = try a.alloc(u16, n + 1);
+    defer a.free(slots);
+    @memset(slots, 0);
+    ranges[0] = .{ .def_pc = 0, .last_use_pc = 1 };
+    for (ranges[1..], 2..) |*range, pc| {
+        try f.instrs.append(a, .{ .op = .@"i64.const", .payload = 0x1111_2222, .extra = 0x3333_4444 });
+        range.* = .{ .def_pc = @intCast(pc), .last_use_pc = @intCast(pc) };
+    }
+    try f.instrs.append(a, .{ .op = .end });
+    try f.instrs.append(a, .{ .op = .end });
+    f.liveness = .{ .ranges = ranges };
+    const alloc: regalloc.Allocation = .{ .slots = slots, .n_slots = 1 };
+    return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+}
+
+/// `(loop (i32.const 1) <n × i64.const> (i32.const 0) (br_if 0) end)` —
+/// backward `CBNZ` at the end of the loop spans `-(n × 16 + poll + const)`
+/// bytes back to the loop header.
+fn compileLoopBrIfOverConsts(n: u32) Error!emit.EmitOutput {
+    const a = testing.allocator;
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(a);
+    try f.instrs.append(a, .{ .op = .loop });
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 1 });
+    const ranges = try a.alloc(zir.LiveRange, n + 2);
+    defer a.free(ranges);
+    const slots = try a.alloc(u16, n + 2);
+    defer a.free(slots);
+    @memset(slots, 0);
+    ranges[0] = .{ .def_pc = 1, .last_use_pc = 1 };
+    for (ranges[1 .. n + 1], 2..) |*range, pc| {
+        try f.instrs.append(a, .{ .op = .@"i64.const", .payload = 0x1111_2222, .extra = 0x3333_4444 });
+        range.* = .{ .def_pc = @intCast(pc), .last_use_pc = @intCast(pc) };
+    }
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 0 });
+    ranges[n + 1] = .{ .def_pc = n + 2, .last_use_pc = n + 3 };
+    try f.instrs.append(a, .{ .op = .br_if, .payload = 0 });
+    try f.instrs.append(a, .{ .op = .end });
+    try f.instrs.append(a, .{ .op = .end });
+    f.liveness = .{ .ranges = ranges };
+    const alloc: regalloc.Allocation = .{ .slots = slots, .n_slots = 1 };
+    return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+}
+
+test "compile: conditional branches beyond imm19 reach are relaxed" {
     const reach = inst.reachBytes(i19);
 
     // 60000 constants: 960000 bytes, under imm19's 1 MiB.
@@ -317,12 +370,332 @@ test "compile: a function whose branches all reach compiles; one a conditional b
     const cbnz = std.mem.readInt(u32, out.bytes[body0 + 4 ..][0..4], .little);
     try testing.expectEqual(inst.encCbnzW(9, 1 + 60000 * 4), cbnz);
 
-    // 70000 constants: 1120000 bytes, past it.
-    try testing.expectError(Error.UnsupportedOp, compileBrIfOverConsts(70000));
-    const note = decline_note.take().?;
-    try testing.expectEqualStrings("imm19", note.op);
-    try testing.expect(note.reason.out_of_reach.distance > reach);
-    try testing.expectEqual(reach, note.reason.out_of_reach.reach);
+    // 70000 constants: 1120000 bytes, past it. The long form is
+    // CBZ over an unconditional B whose imm26 reaches the label.
+    const long_out = try compileBrIfOverConsts(70000);
+    defer deinit(testing.allocator, long_out);
+    try testing.expect(long_out.bytes.len > reach);
+    var long_branch_at: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 4 <= long_out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, long_out.bytes[byte_offset..][0..4], .little) == inst.encCbzW(9, 2)) {
+            long_branch_at = byte_offset;
+            break;
+        }
+    }
+    try testing.expect(long_branch_at != null);
+    const long_cbz = std.mem.readInt(u32, long_out.bytes[long_branch_at.?..][0..4], .little);
+    const long_b = std.mem.readInt(u32, long_out.bytes[long_branch_at.? + 4 ..][0..4], .little);
+    try testing.expectEqual(inst.encCbzW(9, 2), long_cbz);
+    try testing.expectEqual(inst.encB(1 + 70000 * 4), long_b);
+}
+
+test "compile: long if skip and backward loop br_if are relaxed" {
+    // 66_000 constants = 1_056_000 bytes (> imm19 1 MiB reach):
+    //   `if` skip `CBZ W9, target` relaxes to `CBNZ W9, +2 ; B target`.
+    const if_out = try compileIfOverConsts(66_000);
+    defer deinit(testing.allocator, if_out);
+    var if_branch_at: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 4 <= if_out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, if_out.bytes[byte_offset..][0..4], .little) == inst.encCbnzW(9, 2)) {
+            if_branch_at = byte_offset;
+            break;
+        }
+    }
+    try testing.expect(if_branch_at != null);
+    const if_long_b = std.mem.readInt(u32, if_out.bytes[if_branch_at.? + 4 ..][0..4], .little);
+    try testing.expectEqual(inst.encB(1 + 66_000 * 4), if_long_b);
+
+    // Backward loop `CBNZ W9, header` relaxes to `CBZ W9, +2 ; B header`
+    // with a negative `imm26` displacement back to the loop header (`MOVZ W9, #1`).
+    const loop_out = try compileLoopBrIfOverConsts(66_000);
+    defer deinit(testing.allocator, loop_out);
+    const loop_target_word = inst.encMovzImm16(9, 1);
+    var loop_target: ?usize = null;
+    var branch_at: ?usize = null;
+    byte_offset = 0;
+    while (byte_offset + 4 <= loop_out.bytes.len) : (byte_offset += 4) {
+        const word = std.mem.readInt(u32, loop_out.bytes[byte_offset..][0..4], .little);
+        if (word == loop_target_word and loop_target == null) loop_target = byte_offset;
+        if (word == inst.encCbzW(9, 2)) branch_at = byte_offset;
+    }
+    try testing.expect(loop_target != null);
+    try testing.expect(branch_at != null);
+    const loop_b = std.mem.readInt(u32, loop_out.bytes[branch_at.? + 4 ..][0..4], .little);
+    const loop_disp = inst.wordDisp(i26, @intCast(branch_at.? + 4), @intCast(loop_target.?)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(inst.encB(loop_disp), loop_b);
+}
+
+test "compile: >1 MiB function with v128.const, i8x16.shuffle, and i8x16.bitmask compiles" {
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{.i32} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+
+    f.simd_consts = try testing.allocator.dupe([16]u8, &.{
+        [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+        [_]u8{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    });
+
+    try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 1 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i8x16.shuffle", .payload = 2 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i8x16.bitmask" });
+    try f.instrs.append(testing.allocator, .{ .op = .drop });
+
+    const n_consts: usize = 70_000;
+    for (0..n_consts) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 42 });
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+
+    const n_vregs: usize = 4 + n_consts + 1;
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n_vregs);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n_vregs);
+    defer testing.allocator.free(slots);
+    const tags = try testing.allocator.alloc(regalloc.ShapeTag, n_vregs);
+    defer testing.allocator.free(tags);
+    for (0..n_vregs) |i| {
+        ranges[i] = .{ .def_pc = 0, .last_use_pc = 1 };
+        slots[i] = if (i < 3) @intCast(i) else 0;
+        tags[i] = if (i < 3) .v128 else .scalar;
+    }
+    f.liveness = .{ .ranges = ranges };
+
+    const out = try compile(
+        testing.allocator,
+        &f,
+        .{ .slots = slots, .n_slots = 3, .shape_tags = tags },
+        &.{sig},
+        &.{sig},
+        0,
+        &.{},
+        &.{},
+        .i32,
+        &.{},
+        false,
+        false,
+    );
+    defer deinit(testing.allocator, out);
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
+}
+
+test "compile: 14000 widened v128.consts push an initially <90% br_if past imm19 (3-pass cascade)" {
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+
+    f.simd_consts = try testing.allocator.dupe([16]u8, &.{
+        [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+    });
+
+    const n_simd: usize = 14_000;
+    const n_inner: usize = 55_200; // 14000*4 + 55200*16 = 939_200 < 90% of imm19
+    const n_outer: usize = 10_000; // +160_000 after block -> v128.const pool > imm19
+
+    try f.instrs.append(testing.allocator, .{ .op = .block });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 1 });
+    try f.instrs.append(testing.allocator, .{ .op = .br_if, .payload = 0 });
+    for (0..n_simd) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    for (0..n_inner) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+    for (0..n_outer) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+
+    const n_vregs: usize = 1 + n_simd + n_inner + n_outer;
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n_vregs);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n_vregs);
+    defer testing.allocator.free(slots);
+    const tags = try testing.allocator.alloc(regalloc.ShapeTag, n_vregs);
+    defer testing.allocator.free(tags);
+    for (0..n_vregs) |i| {
+        ranges[i] = .{ .def_pc = 0, .last_use_pc = 1 };
+        slots[i] = 0;
+        tags[i] = if (i >= 1 and i < 1 + n_simd) .v128 else .scalar;
+    }
+    f.liveness = .{ .ranges = ranges };
+
+    const trace = @import("../../../diagnostic/trace.zig");
+    trace.clear();
+
+    const out = try compile(
+        testing.allocator,
+        &f,
+        .{ .slots = slots, .n_slots = 1, .shape_tags = tags },
+        &.{sig},
+        &.{sig},
+        0,
+        &.{},
+        &.{},
+        .i32,
+        &.{},
+        false,
+        false,
+    );
+    defer deinit(testing.allocator, out);
+    // Pass 1 widens 14_000 v128.consts (+112 KiB), pushing br_if from ~939 KiB
+    // past imm19 (~1051 KiB), so pass 2 widens br_if as well.
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
+
+    var widened_br_if: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 8 <= out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, out.bytes[byte_offset..][0..4], .little) == inst.encCbzW(9, 2)) {
+            const b_word = std.mem.readInt(u32, out.bytes[byte_offset + 4 ..][0..4], .little);
+            if ((b_word >> 26) == 0b000101) {
+                widened_br_if = byte_offset;
+                break;
+            }
+        }
+    }
+    try testing.expect(widened_br_if != null);
+
+    if (comptime trace.enabled) {
+        var raw_buf: [trace.capacity]trace.TraceEntry = undefined;
+        const n = trace.drain(&raw_buf, trace.capacity);
+        var passes: usize = 0;
+        var long_counts: [4]u32 = undefined;
+        var breaches: [4]u32 = undefined;
+        for (raw_buf[0..n]) |entry| {
+            if (entry.category != .branch_relax) continue;
+            long_counts[passes] = entry.payload_a;
+            breaches[passes] = entry.payload_b & 0xFFFF;
+            passes += 1;
+        }
+        try testing.expectEqual(@as(usize, 3), passes);
+        try testing.expectEqual(@as(u32, 0), long_counts[0]);
+        try testing.expectEqual(long_counts[0] + breaches[0], long_counts[1]);
+        try testing.expectEqual(@as(u32, 1), breaches[1]);
+        try testing.expectEqual(long_counts[1] + breaches[1], long_counts[2]);
+        try testing.expectEqual(@as(u32, 0), breaches[2]);
+    }
+}
+
+test "compile: 3-stage cascade hits pass-4 all-long fallback" {
+    // Pass 1 widens 28_000 `v128.const` loads (+224 KiB), pushing ~27_250 of
+    // the 28_000 `br_if $mid`s past >=90% / imm19 while backward `br_if $outer`
+    // stays below 90% (~717 KiB -> ~941 KiB < 943.7 KiB).
+    // Pass 2 widens those ~27_250 `br_if $mid`s (+109 KiB), pushing backward
+    // `br_if $outer` past imm19 (~941 KiB -> ~1050 KiB).
+    // Pass 3 sees that breach and invokes pass 4's all-long fallback.
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+
+    f.simd_consts = try testing.allocator.dupe([16]u8, &.{
+        [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+    });
+
+    const n_mid_br: usize = 28_000;
+    const n_simd: usize = 28_000;
+    const n_outer_fill: usize = 23_800;
+    const n_mid_tail: usize = 13_900;
+    const n_pool_tail: usize = 29_000;
+
+    try f.instrs.append(testing.allocator, .{ .op = .block }); // $mid (depth 1 inside $outer)
+    try f.instrs.append(testing.allocator, .{ .op = .loop }); // $outer (depth 0 inside $outer)
+    for (0..n_mid_br) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 1 });
+        try f.instrs.append(testing.allocator, .{ .op = .br_if, .payload = 1 }); // $mid
+    }
+    for (0..n_simd) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    for (0..n_outer_fill) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 1 });
+    try f.instrs.append(testing.allocator, .{ .op = .br_if, .payload = 0 }); // $outer (backward)
+    try f.instrs.append(testing.allocator, .{ .op = .end }); // end $outer
+    for (0..n_mid_tail) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end }); // end $mid
+    for (0..n_pool_tail) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end }); // end func
+
+    const n_vregs: usize = n_mid_br + n_simd + n_outer_fill + 1 + n_mid_tail + n_pool_tail;
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n_vregs);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n_vregs);
+    defer testing.allocator.free(slots);
+    const tags = try testing.allocator.alloc(regalloc.ShapeTag, n_vregs);
+    defer testing.allocator.free(tags);
+    const simd_start = n_mid_br;
+    const simd_end = simd_start + n_simd;
+    for (0..n_vregs) |i| {
+        ranges[i] = .{ .def_pc = 0, .last_use_pc = 1 };
+        slots[i] = 0;
+        tags[i] = if (i >= simd_start and i < simd_end) .v128 else .scalar;
+    }
+    f.liveness = .{ .ranges = ranges };
+
+    const trace = @import("../../../diagnostic/trace.zig");
+    trace.clear();
+
+    const out = try compile(
+        testing.allocator,
+        &f,
+        .{ .slots = slots, .n_slots = 1, .shape_tags = tags },
+        &.{sig},
+        &.{sig},
+        0,
+        &.{},
+        &.{},
+        .i32,
+        &.{},
+        false,
+        false,
+    );
+    defer deinit(testing.allocator, out);
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
+
+    if (comptime trace.enabled) {
+        var raw_buf: [trace.capacity]trace.TraceEntry = undefined;
+        const n = trace.drain(&raw_buf, trace.capacity);
+        var passes: usize = 0;
+        var totals: [4]u32 = undefined;
+        var long_counts: [4]u32 = undefined;
+        var breaches: [4]u32 = undefined;
+        var fallbacks: [4]bool = undefined;
+        for (raw_buf[0..n]) |entry| {
+            if (entry.category != .branch_relax) continue;
+            const ev: u4 = @backingInt(entry.event);
+            totals[passes] = entry.payload_b >> 16;
+            long_counts[passes] = entry.payload_a;
+            breaches[passes] = entry.payload_b & 0xFFFF;
+            fallbacks[passes] = (ev & 0x8) != 0;
+            passes += 1;
+        }
+        try testing.expectEqual(@as(usize, 4), passes);
+        try testing.expectEqual(@as(u32, 0), long_counts[0]);
+        try testing.expect(!fallbacks[0]);
+        try testing.expect(!fallbacks[1]);
+        try testing.expect(!fallbacks[2]);
+        try testing.expect(fallbacks[3]);
+        try testing.expectEqual(totals[3], long_counts[3]);
+        try testing.expectEqual(@as(u32, 0), breaches[3]);
+    }
 }
 
 test "compile: try_table emit populates EmitOutput.exception_handlers" {

@@ -34,7 +34,7 @@ const build_options = @import("build_options");
 pub const enabled: bool = build_options.trace_ringbuffer;
 
 /// Trace event category. 4-bit encoding (16 slots reserved;
-/// 7 used today, 9 spare).
+/// 8 used today, 8 spare).
 pub const Category = enum(u4) {
     /// Per-memory-op emit (M3-a-1: bounds-check site offset).
     bounds = 0,
@@ -50,6 +50,8 @@ pub const Category = enum(u4) {
     regir = 5,
     /// Per-pass enter / exit (§9.8a / 8a.1; ADR-0033).
     pass = 6,
+    /// Per-attempt AArch64 branch relaxation (emit.zig retry loop).
+    branch_relax = 7,
     _,
 };
 
@@ -220,6 +222,29 @@ pub inline fn passExit(func_idx: u32, pass: PassId, summary: PassSummary) void {
         .event = @fromBackingInt(@intCast(@backingInt(PassEvent.pass_exit))),
         .payload_a = packPass(func_idx, pass),
         .payload_b = summary.digest(),
+    });
+}
+
+/// Record one AArch64 branch-relaxation compile attempt into the ringbuffer.
+/// `event` packs 1-based `pass` (low 3 bits) and `all_long_fallback` (bit 3);
+/// `payload_a` carries `long_fixups`; `payload_b` packs `total_fixups` (high 16)
+/// and `short_breaches` (low 16). Compile-time no-op when `enabled == false`.
+pub inline fn writeBranchRelaxAttempt(
+    pass: u8,
+    total_fixups: u32,
+    long_fixups: u32,
+    short_breaches: u32,
+    all_long_fallback: bool,
+) void {
+    if (comptime !enabled) return;
+    const ev: u4 = (@as(u4, @truncate(pass)) & 0x7) | (if (all_long_fallback) @as(u4, 0x8) else 0);
+    const total_hi: u32 = @min(total_fixups, std.math.maxInt(u16));
+    const breaches_lo: u32 = @min(short_breaches, std.math.maxInt(u16));
+    writeEntry(.{
+        .category = .branch_relax,
+        .event = @fromBackingInt(@intCast(ev)),
+        .payload_a = @truncate(@min(long_fixups, std.math.maxInt(u24))),
+        .payload_b = (total_hi << 16) | breaches_lo,
     });
 }
 
@@ -560,7 +585,7 @@ test "trace: JIT emit invokes writeBounds for i32.load (integration, both backen
     } };
     const slots = [_]u16{ 0, 0 };
     const alloc: regalloc.Allocation = .{ .slots = &slots, .n_slots = 1 };
-    const out = try compile(testing.allocator, &f, alloc, &.{}, &.{}, 0);
+    const out = try compile(testing.allocator, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
     defer deinit(testing.allocator, out);
 
     try testing.expectEqual(@as(u64, 1), writeCount());
@@ -571,4 +596,19 @@ test "trace: JIT emit invokes writeBounds for i32.load (integration, both backen
     try testing.expectEqual(Event.emit_check, buf[0].event);
     try testing.expectEqual(@as(u24, 42), buf[0].payload_a);
     try testing.expect(buf[0].payload_b > 0); // some non-trivial fixup byte offset
+}
+
+test "trace: writeBranchRelaxAttempt packs and drains attempt metadata" {
+    if (!enabled) return error.SkipZigTest;
+    clear();
+    writeBranchRelaxAttempt(4, 12, 12, 0, true);
+    var buf: [1]TraceEntry = undefined;
+    try testing.expectEqual(@as(usize, 1), drain(&buf, 1));
+    try testing.expectEqual(Category.branch_relax, buf[0].category);
+    const ev: u4 = @backingInt(buf[0].event);
+    try testing.expectEqual(@as(u8, 4), ev & 0x7);
+    try testing.expect((ev & 0x8) != 0);
+    try testing.expectEqual(@as(u24, 12), buf[0].payload_a);
+    try testing.expectEqual(@as(u32, 12), buf[0].payload_b >> 16);
+    try testing.expectEqual(@as(u32, 0), buf[0].payload_b & 0xFFFF);
 }

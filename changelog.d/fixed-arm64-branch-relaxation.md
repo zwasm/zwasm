@@ -1,0 +1,2 @@
+- **Relaxed out-of-range AArch64 JIT conditional branches and SIMD literal loads instead of declining large functions (#790).** Conditional branches (`B.cond`, `CBZ`, `CBNZ`) whose targets exceed the ±1 MiB `imm19` range are widened to an inverted short branch over an unconditional `B` (`imm26`), and out-of-range `LDR Q` literal loads are widened to `ADR + ADD + LDR Q` (16 MiB reach), via bounded retry passes so large functions compile and run on the ARM64 JIT.
+

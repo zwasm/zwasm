@@ -96,10 +96,9 @@ fn v128MemPrologue(ctx: *EmitCtx, addr_vreg: u32, offset_imm: u64, access_size: 
     // a same-machinery perf follow-up (debt D-514).
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddImm12(ip1, ip0, access_size));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(ip1, 27));
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hi, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hi });
     try ctx.oob_fixups.append(ctx.allocator, fixup_at); // ADR-0164 A3 / D-292 (v128 load oob)
-    trace.writeBounds(ctx.func.func_idx, fixup_at);
+    trace.writeBounds(ctx.func.func_idx, fixup_at.byte_offset);
 }
 
 /// `v128.load`: pop i32 address (Wn), push v128 result (Vd.16B).
@@ -815,13 +814,8 @@ pub fn emitV128Const(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     if (result_vreg >= ctx.alloc.slots.len) return Error.SlotOverflow;
     const result_v = try gpr.qDefSpilled(ctx.alloc, result_vreg, 0);
 
-    // Emit LDR-Q-literal placeholder (imm19=0) and record fixup.
-    const fixup_byte: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst_neon.encLdrLiteralQ(result_v, 0));
-    try ctx.simd_const_fixups.append(ctx.allocator, .{
-        .byte_offset = fixup_byte,
-        .const_idx = @intCast(ins.payload),
-    });
+    // Emit relaxable LDR-Q-literal placeholder (or ADR+ADD+LDR-Q when selected) and record fixup.
+    try ctx.emitSimdConstLoad(result_v, @intCast(ins.payload));
 
     try gpr.qStoreSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, result_vreg, 0);
     try ctx.pushed_vregs.append(ctx.allocator, result_vreg);

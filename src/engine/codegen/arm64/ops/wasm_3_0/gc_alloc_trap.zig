@@ -21,7 +21,6 @@ const inst = @import("../../inst.zig");
 /// function-close stub patch. Call with the helper's return value live in W0.
 pub fn emit(ctx: *ctx_mod.EmitCtx) ctx_mod.Error!void {
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(0, 0));
-    const fixup: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+    const fixup = try ctx.emitBranchRelax(.{ .b_cond = .eq });
     try ctx.oom_fixups.append(ctx.allocator, fixup);
 }

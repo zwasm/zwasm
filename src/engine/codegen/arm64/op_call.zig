@@ -297,22 +297,19 @@ fn emitCallIndirectSubtype(
     // + wasmtime/wasmer, instead of the generic sig-mismatch the 0-trap reports.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(0, 1));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
         try ctx.uninit_elem_fixups.append(ctx.allocator, fixup_at);
     }
     // CMP X0,#2 ; B.EQ → call_indirect bounds stub (trap_kind 2, #357).
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(0, 2));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
         try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at);
     }
     // CMP X0,#0 (64-bit) ; B.EQ → call_indirect sig-trap stub (trap_kind 3).
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(0, 0));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
         try ctx.cind_sig_fixups.append(ctx.allocator, fixup_at);
     }
     // Stash funcptr in X17 (reserved scratch; survives marshalCallArgs).
@@ -406,8 +403,7 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // is byte-identical in outcome.
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(17, 25));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
             try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at);
         }
 
@@ -423,14 +419,12 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // reports uninitialized_elem (code 13). CMN leaves W16 intact for the CMP.
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmnImmW(16, 1));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
             try ctx.uninit_elem_fixups.append(ctx.allocator, fixup_at); // D-294 uninitialized_elem (code 13)
         }
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(16, @intCast(expected_typeidx)));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ne });
             try ctx.cind_sig_fixups.append(ctx.allocator, fixup_at);
         }
 
@@ -441,8 +435,7 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // cleared the slot via `tableSetRef` (typeidx still valid).
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(17, 0));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
             try ctx.cind_sig_fixups.append(ctx.allocator, fixup_at);
         }
     } else {
@@ -470,8 +463,7 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // CMP X17, X16 (X-width, D-475: len is u64)
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(17, 16));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.hs, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .hs });
             try ctx.cind_bounds_fixups.append(ctx.allocator, fixup_at);
         }
 
@@ -487,14 +479,12 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // D-294: null slot's typeidx is the maxInt(u32) sentinel — CMN W16,#1 + B.EQ before sig.
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmnImmW(16, 1));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
             try ctx.uninit_elem_fixups.append(ctx.allocator, fixup_at); // D-294 uninitialized_elem (code 13)
         }
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(16, @intCast(expected_typeidx)));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ne });
             try ctx.cind_sig_fixups.append(ctx.allocator, fixup_at);
         }
 
@@ -511,8 +501,7 @@ pub fn emitCallIndirect(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         // cleared the slot via `tableSetRef` (typeidx still valid).
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(17, 0));
         {
-            const fixup_at: u32 = @intCast(ctx.buf.items.len);
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+            const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
             try ctx.cind_sig_fixups.append(ctx.allocator, fixup_at);
         }
     }
@@ -573,8 +562,7 @@ pub fn emitCallRef(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // mis-routed to cind_bounds_fixups → mis-reported trap_kind 2).
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmX(17, 0));
     {
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.eq, 0));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .eq });
         try ctx.null_ref_fixups.append(ctx.allocator, fixup_at);
     }
 

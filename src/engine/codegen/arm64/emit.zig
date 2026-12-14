@@ -58,8 +58,10 @@ const computeOutgoingMaxBytes = setup.computeOutgoingMaxBytes;
 const computeLocalLayout = setup.computeLocalLayout;
 const jit_abi = @import("../shared/jit_abi.zig");
 const exception_table = @import("../shared/exception_table.zig");
+const decline_note = @import("../shared/decline_note.zig");
 const trap_registry = @import("../../../platform/trap_registry.zig"); // ADR-0202 D3
 const build_options = @import("build_options");
+const trace = @import("../../../diagnostic/trace.zig");
 
 /// EH / tail-call / func-references ops (Wasm 3.0) are dispatched manually here
 /// (not via dispatch_collector, which is build-level-DCE'd) because arm64 EmitCtx
@@ -81,6 +83,7 @@ const op_br_on_null = @import("ops/wasm_3_0/br_on_null.zig");
 const op_br_on_non_null = @import("ops/wasm_3_0/br_on_non_null.zig");
 const op_ref_as_non_null = @import("ops/wasm_3_0/ref_as_non_null.zig");
 const ctx_mod = @import("ctx.zig");
+const branch_relax = @import("branch_relax.zig");
 const gpr = @import("gpr.zig");
 const op_const = @import("op_const.zig");
 const op_memory = @import("op_memory.zig");
@@ -178,12 +181,90 @@ pub fn compile(
     /// non-qualifying modules, the `.explicit` knob, and test helpers.
     bounds_elided: bool,
 ) Error!EmitOutput {
+    var selected: std.ArrayList(u32) = .empty;
+    defer selected.deinit(allocator);
+    var next_selected: std.ArrayList(u32) = .empty;
+    defer next_selected.deinit(allocator);
+    // Bounded 4-pass branch-relaxation driver: pass 0 emits all relaxable
+    // conditional branches as 1-word `imm19` placeholders; passes 1..2 widen
+    // only prior overflows; pass 3 widens every relaxable branch to break
+    // cascades. Each failed pass frees `out` before retrying.
+    var pass: u8 = 0;
+    while (true) : (pass += 1) {
+        next_selected.clearRetainingCapacity();
+        var has_real_breach = false;
+        var total_branches: u32 = 0;
+        var long_branches: u32 = 0;
+        const out = try compilePass(
+            allocator,
+            func,
+            alloc,
+            func_sigs,
+            module_types,
+            num_imports,
+            globals_offsets,
+            globals_valtypes,
+            memory0_idx_type,
+            tag_typeidxs,
+            uses_type_subtyping,
+            bounds_elided,
+            selected.items,
+            &next_selected,
+            &has_real_breach,
+            &total_branches,
+            &long_branches,
+        );
+        if (pass > 0 or has_real_breach) {
+            trace.writeBranchRelaxAttempt(
+                pass + 1,
+                total_branches,
+                long_branches,
+                if (has_real_breach) @intCast(next_selected.items.len - long_branches) else 0,
+                pass == 3,
+            );
+        }
+        if (!has_real_breach) {
+            return out;
+        }
+        deinit(allocator, out);
+
+        if (pass >= 3) return Error.UnsupportedOp;
+        try branch_relax.selectNext(allocator, &selected, next_selected.items, pass, total_branches);
+    }
+}
+
+/// Single emission attempt with `selected` branch ordinals widened to 2 words.
+fn compilePass(
+    allocator: Allocator,
+    func: *const ZirFunc,
+    alloc: regalloc.Allocation,
+    func_sigs: []const zir.FuncType,
+    module_types: []const zir.FuncType,
+    num_imports: u32,
+    globals_offsets: []const u32,
+    globals_valtypes: []const zir.ValType,
+    memory0_idx_type: sections.MemoryEntry.IdxType,
+    tag_typeidxs: []const u32,
+    uses_type_subtyping: bool,
+    bounds_elided: bool,
+    selected: []const u32,
+    next_selected: *std.ArrayList(u32),
+    has_real_breach_out: *bool,
+    total_branches_out: *u32,
+    long_branches_out: *u32,
+) Error!EmitOutput {
     if (alloc.slots.len != (func.liveness orelse return Error.AllocationMissing).ranges.len) {
         return Error.AllocationMissing;
     }
 
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    var branch_relaxation: branch_relax.State = .{
+        .allocator = allocator,
+        .buf = &buf,
+        .selected = selected,
+        .next_selected = next_selected,
+    };
 
     // ============================================================
     // Prologue: STP FP, LR, [SP, #-16]! ; MOV FP, SP ; SUB SP, SP, #frame
@@ -353,35 +434,41 @@ pub fn compile(
         try gpr.writeU32(allocator, &buf, inst.encSubImm12(17, 31, frame_lo));
     }
     try gpr.writeU32(allocator, &buf, inst.encCmpRegX(17, 16));
-    const stack_probe_fixup: u32 = @intCast(buf.items.len);
-    try gpr.writeU32(allocator, &buf, inst.encBCond(.ls, 0));
+    const stack_probe_fixup = try branch_relaxation.emit(.{ .b_cond = .ls });
     // ADR-0179 #3a / D-314 — cooperative-interruption poll. Same pre-frame
     // position as the stack probe (stub fb=0). `LDR X16 ← interrupt_ptr;
     // CBZ X16, skip` (null = not configured → no per-call cost beyond the
     // load+not-taken branch); `LDR W17 ← [X16]; CMP W17, WZR; B.NE` → the
     // interrupted stub. CMP+B.NE (not CBNZ) so EmitCindStub's B.cond patcher
     // re-targets the fixup correctly. X16/X17 = IP0/IP1 caller-saved scratch
-    // (body not started). Skip disp = 4 words (over LDR/CMP/B.NE).
+    // (body not started). Skip disp = 4 words (over LDR/CMP/B.NE), or 5 words
+    // when B.NE expands to the 2-word long form.
     try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+    const interrupt_skip_byte: u32 = @intCast(buf.items.len);
     try gpr.writeU32(allocator, &buf, inst.encCbz(16, 4));
     try gpr.writeU32(allocator, &buf, inst.encLdrImmW(17, 16, 0));
     try gpr.writeU32(allocator, &buf, inst.encCmpRegW(17, 31));
-    const interrupt_probe_fixup: u32 = @intCast(buf.items.len);
-    try gpr.writeU32(allocator, &buf, inst.encBCond(.ne, 0));
+    const interrupt_probe_fixup = try branch_relaxation.emit(.{ .b_cond = .ne });
+    if (interrupt_probe_fixup.is_long) {
+        std.mem.writeInt(u32, buf.items[interrupt_skip_byte..][0..4], inst.encCbz(16, 5), .little);
+    }
     // ADR-0179 #3b / D-314 — fuel poll (prologue crossing). `LDR W16 ←
     // fuel_metered; CBZ W16, skip (unmetered → load + not-taken branch only);
     // LDR X17 ← fuel_cell; SUB X17, #1; STR X17 → fuel_cell; CMP X17, XZR;
     // B.MI` → the out-of-fuel stub (code 17, fb=0 pre-frame). Plain SUB (not
     // SUBS) + CMP so the patcher sees the canonical CMP+B.cond pair. Skip
-    // disp = 6 words (over LDR/SUB/STR/CMP/B.MI).
+    // disp = 6 words (over LDR/SUB/STR/CMP/B.MI), or 7 when B.MI expands.
     try gpr.writeU32(allocator, &buf, inst.encLdrImmW(16, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+    const fuel_skip_byte: u32 = @intCast(buf.items.len);
     try gpr.writeU32(allocator, &buf, inst.encCbzW(16, 6));
     try gpr.writeU32(allocator, &buf, inst.encLdrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
     try gpr.writeU32(allocator, &buf, inst.encSubImm12(17, 17, 1));
     try gpr.writeU32(allocator, &buf, inst.encStrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
     try gpr.writeU32(allocator, &buf, inst.encCmpRegX(17, 31));
-    const fuel_probe_fixup: u32 = @intCast(buf.items.len);
-    try gpr.writeU32(allocator, &buf, inst.encBCond(.mi, 0));
+    const fuel_probe_fixup = try branch_relaxation.emit(.{ .b_cond = .mi });
+    if (fuel_probe_fixup.is_long) {
+        std.mem.writeInt(u32, buf.items[fuel_skip_byte..][0..4], inst.encCbzW(16, 7), .little);
+    }
     // JIT-execution sentinel (ADR-0034): write 1 to
     // `JitRuntime.jit_executed_flag` so post-call readers can
     // distinguish "JIT body actually ran" from "compile-passed but
@@ -647,13 +734,13 @@ pub fn compile(
     // their own trap stubs that write distinct `trap_kind` codes
     // (2 / 3) so a post-mortem `printCallTrap` can disambiguate
     // call_indirect trap source from memory bounds / unreachable.
-    var cind_bounds_fixups: std.ArrayList(u32) = .empty;
+    var cind_bounds_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer cind_bounds_fixups.deinit(allocator);
-    var cind_sig_fixups: std.ArrayList(u32) = .empty;
+    var cind_sig_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer cind_sig_fixups.deinit(allocator);
     // D-294 — call_indirect null-element (uninitialized_elem, code 13); checked
     // before the sig CMP so a null slot reports code 13, not the sig code 3.
-    var uninit_elem_fixups: std.ArrayList(u32) = .empty;
+    var uninit_elem_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer uninit_elem_fixups.deinit(allocator);
 
     // ADR-0164 A / D-292 — dedicated fixup list for `unreachable`
@@ -666,36 +753,36 @@ pub fn compile(
 
     // ADR-0164 A2 / D-292 — div-by-zero (code 7) + div_s overflow (code 8)
     // demuxed from bounds_fixups so each reaches a precise per-kind trap stub.
-    var divzero_fixups: std.ArrayList(u32) = .empty;
+    var divzero_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer divzero_fixups.deinit(allocator);
-    var overflow_fixups: std.ArrayList(u32) = .empty;
+    var overflow_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer overflow_fixups.deinit(allocator);
     // D-303 — atomic load/store unaligned-access (code 14 = unaligned_atomic).
-    var unaligned_atomic_fixups: std.ArrayList(u32) = .empty;
+    var unaligned_atomic_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer unaligned_atomic_fixups.deinit(allocator);
     // D-293 slice-3 — trapping-trunc NaN (code 9 = invalid_conversion) demuxed from bounds_fixups.
-    var invalid_conv_fixups: std.ArrayList(u32) = .empty;
+    var invalid_conv_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer invalid_conv_fixups.deinit(allocator);
     // D-293 slice-4b — call_ref-null + ref.as_non_null (code 10 = null_reference).
-    var null_ref_fixups: std.ArrayList(u32) = .empty;
+    var null_ref_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer null_ref_fixups.deinit(allocator);
     // D-293 slice-4d — ref.cast / ref.cast_null subtype mismatch (code 11 = cast_failure).
-    var cast_fail_fixups: std.ArrayList(u32) = .empty;
+    var cast_fail_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer cast_fail_fixups.deinit(allocator);
     // D-292 C — throw / throw_ref uncaught exception (code 12 = uncaught_exception).
     var uncaught_exc_fixups: std.ArrayList(u32) = .empty;
     defer uncaught_exc_fixups.deinit(allocator);
     // #364 — GC allocation helper returned 0 (code 20 = out_of_memory).
-    var oom_fixups: std.ArrayList(u32) = .empty;
+    var oom_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer oom_fixups.deinit(allocator);
     // ADR-0164 A3 / D-292 — memory oob (code 6) demuxed from bounds_fixups.
-    var oob_fixups: std.ArrayList(u32) = .empty;
+    var oob_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer oob_fixups.deinit(allocator);
     // ADR-0179 #3a / D-314 — loop back-edge interrupt poll (code 16, fb=frame_bytes).
-    var back_edge_interrupt_fixups: std.ArrayList(u32) = .empty;
+    var back_edge_interrupt_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer back_edge_interrupt_fixups.deinit(allocator);
     // ADR-0179 #3b / D-314 — loop back-edge fuel poll (code 17, fb=frame_bytes).
-    var back_edge_fuel_fixups: std.ArrayList(u32) = .empty;
+    var back_edge_fuel_fixups: std.ArrayList(ctx_mod.BranchFixup) = .empty;
     defer back_edge_fuel_fixups.deinit(allocator);
 
     // Return fixup list: each `return` op
@@ -782,6 +869,7 @@ pub fn compile(
         .pushed_vregs = &pushed_vregs,
         .next_vreg = &next_vreg,
         .labels = &labels,
+        .branch_relaxation = &branch_relaxation,
         .bounds_fixups = &bounds_fixups,
         .cind_bounds_fixups = &cind_bounds_fixups,
         .cind_sig_fixups = &cind_sig_fixups,
@@ -863,7 +951,7 @@ pub fn compile(
             // matching frame and surface as
             // `emitEndIntra`/`emitElse without if_then`.
             // Placeholders carry no real CBZ / branch fixup
-            // (if_skip_byte = null marks the "no CBZ to patch"
+            // (if_skip_fixup = null marks the "no CBZ to patch"
             // case so emitElse skips the patch step).
             switch (ins.op) {
                 .block => try labels.append(allocator, .{
@@ -880,7 +968,7 @@ pub fn compile(
                     .kind = .if_then,
                     .target_byte_offset = 0,
                     .pending = .empty,
-                    .if_skip_byte = null,
+                    .if_skip_fixup = null,
                 }),
                 // try_table is block-like: its matching `end` pops one label.
                 // In dead code it skips the real emit (handler registration),
@@ -1941,40 +2029,9 @@ pub fn compile(
                 // reading runtime.trap_flag, NOT by inspecting the
                 // returned value (so a trap doesn't confuse with
                 // "returned 0").
-                if (bounds_fixups.items.len > 0) {
-                    const trap_byte: u32 = @intCast(buf.items.len);
-                    try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
-                    try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.trap_flag_off));
-                    // D-144 — generic kind=1
-                    // mirror (every trap variant writes trap_kind so
-                    // stale values from earlier invocations cannot
-                    // poison the next FAIL's diagnostic).
-                    try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.trap_kind_off));
-                    try gpr.writeU32(allocator, &buf, inst.encMovzImm16(0, 0));
-                    if (frame_bytes > 0) {
-                        const fb_high: u12 = @intCast((frame_bytes >> 12) & 0xFFF);
-                        const fb_low: u12 = @intCast(frame_bytes & 0xFFF);
-                        if (fb_high != 0) try gpr.writeU32(allocator, &buf, inst.encAddImm12Lsl12(31, 31, fb_high));
-                        if (fb_low != 0) try gpr.writeU32(allocator, &buf, inst.encAddImm12(31, 31, fb_low));
-                    }
-                    try gpr.writeU32(allocator, &buf, encLdpFpLrPostIdx());
-                    try gpr.writeU32(allocator, &buf, inst.encRet(abi.link_register));
-                    for (bounds_fixups.items) |fx_byte| {
-                        const orig = std.mem.readInt(u32, buf.items[fx_byte..][0..4], .little);
-                        // Distinguish the placeholder shape by opcode:
-                        //   bits 31..26 == 0b000101 → unconditional B
-                        //                  (`unreachable` op, no condition).
-                        //   bits 31..24 == 0x54     → B.cond (bounds /
-                        //                  sig-mismatch / trap variants).
-                        const new_word: u32 = if ((orig >> 26) == 0b000101)
-                            inst.encB(try gpr.rel(i26, fx_byte, trap_byte))
-                        else blk: {
-                            const cond: inst.Cond = @fromBackingInt(@intCast(@as(u4, @intCast(orig & 0xF))));
-                            break :blk inst.encBCond(cond, try gpr.rel(i19, fx_byte, trap_byte));
-                        };
-                        std.mem.writeInt(u32, buf.items[fx_byte..][0..4], new_word, .little);
-                    }
-                }
+                // Legacy `bounds_fixups` channel has no remaining writers;
+                // all trap branches route through `EmitCindStub` + `branch_relaxation`.
+                std.debug.assert(bounds_fixups.items.len == 0);
 
                 // D-144 — dedicated trap stubs
                 // for call_indirect bounds (kind=2) + sig (kind=3).
@@ -1985,28 +2042,12 @@ pub fn compile(
                 // call_indirect trap localises to bounds vs sig vs
                 // SIGSEGV-recovery without per-bug instrumentation.
                 const EmitCindStub = struct {
-                    fn emit(
+                    fn emitStubBody(
                         a: std.mem.Allocator,
                         b: *std.ArrayList(u8),
-                        fixups: []const u32,
                         kind: u16,
                         fb: u32,
-                    ) !void {
-                        return emitForce(a, b, fixups, kind, fb, false);
-                    }
-
-                    /// `force` (ADR-0202 D4): emit the stub even with zero
-                    /// fixups — an elided-bounds function has no B.HI sites
-                    /// but the guard-fault PC-redirect needs the stub body.
-                    fn emitForce(
-                        a: std.mem.Allocator,
-                        b: *std.ArrayList(u8),
-                        fixups: []const u32,
-                        kind: u16,
-                        fb: u32,
-                        force: bool,
-                    ) !void {
-                        if (fixups.len == 0 and !force) return;
+                    ) !u32 {
                         const stub_byte: u32 = @intCast(b.items.len);
                         try gpr.writeU32(a, b, inst.encMovzImm16(17, 1));
                         try gpr.writeU32(a, b, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.trap_flag_off));
@@ -2021,42 +2062,78 @@ pub fn compile(
                         }
                         try gpr.writeU32(a, b, encLdpFpLrPostIdx());
                         try gpr.writeU32(a, b, inst.encRet(abi.link_register));
+                        return stub_byte;
+                    }
+
+                    fn emit(
+                        a: std.mem.Allocator,
+                        b: *std.ArrayList(u8),
+                        fixups: []const ctx_mod.BranchFixup,
+                        kind: u16,
+                        fb: u32,
+                        relaxation: *branch_relax.State,
+                    ) !void {
+                        return emitForce(a, b, fixups, kind, fb, false, relaxation);
+                    }
+
+                    /// `force` (ADR-0202 D4): emit the stub even with zero
+                    /// fixups — an elided-bounds function has no B.HI sites
+                    /// but the guard-fault PC-redirect needs the stub body.
+                    fn emitForce(
+                        a: std.mem.Allocator,
+                        b: *std.ArrayList(u8),
+                        fixups: []const ctx_mod.BranchFixup,
+                        kind: u16,
+                        fb: u32,
+                        force: bool,
+                        relaxation: *branch_relax.State,
+                    ) !void {
+                        if (fixups.len == 0 and !force) return;
+                        const stub_byte = try emitStubBody(a, b, kind, fb);
+                        for (fixups) |fx| {
+                            try relaxation.patch(fx, stub_byte);
+                        }
+                    }
+
+                    /// Patch unconditional `B` (`imm26`) trap fixups (`unreachable`,
+                    /// `uncaught_exception`) directly; unlike `B.cond` (`imm19`),
+                    /// `B` already spans 128 MiB and needs no branch relaxation.
+                    fn emitUncond(
+                        a: std.mem.Allocator,
+                        b: *std.ArrayList(u8),
+                        fixups: []const u32,
+                        kind: u16,
+                        fb: u32,
+                    ) !void {
+                        if (fixups.len == 0) return;
+                        const stub_byte = try emitStubBody(a, b, kind, fb);
                         for (fixups) |fx_byte| {
-                            const orig = std.mem.readInt(u32, b.items[fx_byte..][0..4], .little);
-                            // Opcode-shape dispatch (mirror of the generic stub patch):
-                            //   bits 31..26 == 0b000101 → unconditional B (`unreachable`);
-                            //   else                    → B.cond (call_indirect variants).
-                            const new_word: u32 = if ((orig >> 26) == 0b000101)
-                                inst.encB(try gpr.rel(i26, fx_byte, stub_byte))
-                            else blk: {
-                                const cond: inst.Cond = @fromBackingInt(@intCast(@as(u4, @intCast(orig & 0xF))));
-                                break :blk inst.encBCond(cond, try gpr.rel(i19, fx_byte, stub_byte));
-                            };
+                            const new_word = inst.encB(try gpr.rel(i26, fx_byte, stub_byte));
                             std.mem.writeInt(u32, b.items[fx_byte..][0..4], new_word, .little);
                         }
                     }
                 };
-                try EmitCindStub.emit(allocator, &buf, cind_bounds_fixups.items, 2, frame_bytes);
-                try EmitCindStub.emit(allocator, &buf, cind_sig_fixups.items, 3, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, cind_bounds_fixups.items, 2, frame_bytes, &branch_relaxation);
+                try EmitCindStub.emit(allocator, &buf, cind_sig_fixups.items, 3, frame_bytes, &branch_relaxation);
                 // D-294 — call_indirect null-element (uninitialized_elem, code 13).
-                try EmitCindStub.emit(allocator, &buf, uninit_elem_fixups.items, 13, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, uninit_elem_fixups.items, 13, frame_bytes, &branch_relaxation);
                 // ADR-0164 A / D-292 — `unreachable` (5) + div-by-zero (7) +
                 // div_s signed-overflow (8) stubs (interp-parity per-kind codes).
-                try EmitCindStub.emit(allocator, &buf, unreach_fixups.items, 5, frame_bytes);
-                try EmitCindStub.emit(allocator, &buf, divzero_fixups.items, 7, frame_bytes);
-                try EmitCindStub.emit(allocator, &buf, overflow_fixups.items, 8, frame_bytes);
+                try EmitCindStub.emitUncond(allocator, &buf, unreach_fixups.items, 5, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, divzero_fixups.items, 7, frame_bytes, &branch_relaxation);
+                try EmitCindStub.emit(allocator, &buf, overflow_fixups.items, 8, frame_bytes, &branch_relaxation);
                 // D-303 — atomic load/store unaligned-access (B.NE → code 14 = unaligned_atomic).
-                try EmitCindStub.emit(allocator, &buf, unaligned_atomic_fixups.items, 14, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, unaligned_atomic_fixups.items, 14, frame_bytes, &branch_relaxation);
                 // D-293 slice-3 — trapping-trunc NaN (B.VS → code 9 = invalid_conversion).
-                try EmitCindStub.emit(allocator, &buf, invalid_conv_fixups.items, 9, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, invalid_conv_fixups.items, 9, frame_bytes, &branch_relaxation);
                 // D-293 slice-4b — call_ref-null + ref.as_non_null (B.EQ → code 10 = null_reference).
-                try EmitCindStub.emit(allocator, &buf, null_ref_fixups.items, 10, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, null_ref_fixups.items, 10, frame_bytes, &branch_relaxation);
                 // D-293 slice-4d — ref.cast / ref.cast_null subtype mismatch (B.EQ → code 11 = cast_failure).
-                try EmitCindStub.emit(allocator, &buf, cast_fail_fixups.items, 11, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, cast_fail_fixups.items, 11, frame_bytes, &branch_relaxation);
                 // D-292 C — throw / throw_ref uncaught exception (unconditional B → code 12).
-                try EmitCindStub.emit(allocator, &buf, uncaught_exc_fixups.items, 12, frame_bytes);
+                try EmitCindStub.emitUncond(allocator, &buf, uncaught_exc_fixups.items, 12, frame_bytes);
                 // #364 — GC allocation helper returned 0 (B.EQ → code 20 = out_of_memory).
-                try EmitCindStub.emit(allocator, &buf, oom_fixups.items, 20, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, oom_fixups.items, 20, frame_bytes, &branch_relaxation);
                 // ADR-0202 D3 — capture the oob (kind=6) stub's byte offset for
                 // the trap registry's PC-redirect target. `EmitCindStub.emit`
                 // sets stub_byte = b.items.len on entry then skips emission when
@@ -2066,26 +2143,26 @@ pub fn compile(
                 // but the fault handler still needs the redirect target.
                 const force_oob_stub = bounds_elided;
                 if (oob_fixups.items.len > 0 or force_oob_stub) oob_stub_off = @intCast(buf.items.len);
-                try EmitCindStub.emitForce(allocator, &buf, oob_fixups.items, 6, frame_bytes, force_oob_stub);
+                try EmitCindStub.emitForce(allocator, &buf, oob_fixups.items, 6, frame_bytes, force_oob_stub, &branch_relaxation);
                 // ADR-0179 #3a / D-314 — loop back-edge interrupt poll stub
                 // (code 16, POST-frame → fb=frame_bytes; distinct from the
                 // prologue interrupt stub which is fb=0).
-                try EmitCindStub.emit(allocator, &buf, back_edge_interrupt_fixups.items, 16, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, back_edge_interrupt_fixups.items, 16, frame_bytes, &branch_relaxation);
                 // ADR-0179 #3b / D-314 — loop back-edge fuel poll stub
                 // (code 17, POST-frame → fb=frame_bytes).
-                try EmitCindStub.emit(allocator, &buf, back_edge_fuel_fixups.items, 17, frame_bytes);
+                try EmitCindStub.emit(allocator, &buf, back_edge_fuel_fixups.items, 17, frame_bytes, &branch_relaxation);
                 // ADR-0105 D3 — stack-overflow trap stub. Probe fired
                 // BEFORE `SUB SP, SP, frame_bytes`, so the stub must
                 // NOT add frame_bytes back (SP is still at the post-
                 // STP-FP/LR position). Mirrors EmitCindStub shape with
                 // fb=0 + kind=4 (new code; 0=unmarked, 1=generic, 2=
                 // cind-bounds, 3=cind-sig, 4=stack-overflow).
-                try EmitCindStub.emit(allocator, &buf, &.{stack_probe_fixup}, 4, 0);
+                try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{stack_probe_fixup}, 4, 0, &branch_relaxation);
                 // ADR-0179 #3a / D-314 — cooperative-interruption stub (code 16).
                 // Fires at the same pre-frame position as the stack probe → fb=0.
-                try EmitCindStub.emit(allocator, &buf, &.{interrupt_probe_fixup}, 16, 0);
+                try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{interrupt_probe_fixup}, 16, 0, &branch_relaxation);
                 // ADR-0179 #3b / D-314 — prologue out-of-fuel stub (code 17, fb=0).
-                try EmitCindStub.emit(allocator, &buf, &.{fuel_probe_fixup}, 17, 0);
+                try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{fuel_probe_fixup}, 17, 0, &branch_relaxation);
                 // SIMD const-pool flush +
                 // LDR-Q-literal imm19 fixups (per ADR-0042 + ADR-0051).
                 // After the trap stub, if any v128.const / i8x16.shuffle
@@ -2108,13 +2185,10 @@ pub fn compile(
                         for (consts) |c| try buf.appendSlice(allocator, &c);
                     }
                     for (extra_consts.items) |c| try buf.appendSlice(allocator, &c);
-                    // Patch each LDR-Q-literal's imm19 to point at
-                    // its const-pool entry (signed offset / 4 bytes).
+                    // Patch each LDR-Q-literal's imm19 (or ADR+ADD+LDR-Q when widened).
                     for (simd_const_fixups.items) |fx| {
                         const target_byte: u32 = pool_byte + fx.const_idx * 16;
-                        const orig = std.mem.readInt(u32, buf.items[fx.byte_offset..][0..4], .little);
-                        const patched = inst_neon.patchLdrLiteralQImm19(orig, try gpr.rel(i19, fx.byte_offset, target_byte));
-                        std.mem.writeInt(u32, buf.items[fx.byte_offset..][0..4], patched, .little);
+                        try branch_relaxation.patchLdrQ(fx.fixup, target_byte);
                     }
                 }
                 break;
@@ -2305,6 +2379,21 @@ pub fn compile(
     else
         &[_]exception_table.HandlerEntry{};
 
+    // Enforce the ±128 MiB `imm26` function-size ceiling explicitly so any
+    // >128 MiB function is cleanly declined.
+    if (buf.items.len > inst.reachBytes(i26)) {
+        decline_note.set("imm26", .{
+            .out_of_reach = .{
+                .distance = buf.items.len,
+                .reach = inst.reachBytes(i26),
+            },
+        });
+        return Error.UnsupportedOp;
+    }
+
+    has_real_breach_out.* = branch_relaxation.has_real_breach;
+    total_branches_out.* = branch_relaxation.total;
+    long_branches_out.* = branch_relaxation.long_count;
     return .{
         .bytes = try buf.toOwnedSlice(allocator),
         .n_slots = alloc.n_slots,

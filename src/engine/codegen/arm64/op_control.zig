@@ -258,29 +258,37 @@ pub fn emitBackEdgeInterruptPoll(ctx: *EmitCtx, read_after: ?inst.Xn) Error!void
             return Error.UnsupportedOp;
         }
     }
+    // Skip disp = 4 words (LDR W17 / CMP W17 / B.NE), or 5 when B.NE expands.
     const a = poll_scratch[0];
     const b = poll_scratch[1];
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(a, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+    const interrupt_skip: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbz(a, 4));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(b, a, 0));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(b, 31));
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ne });
     try ctx.back_edge_interrupt_fixups.append(ctx.allocator, fixup_at);
+    if (fixup_at.is_long) {
+        std.mem.writeInt(u32, ctx.buf.items[interrupt_skip..][0..4], inst.encCbz(a, 5), .little);
+    }
     // ADR-0179 #3b / D-314 — fuel poll, beside the interrupt poll at every
     // back-edge (prologue sibling in emit.zig). `LDR W16 ← fuel_metered;
-    // CBZ W16, +6 (unmetered); LDR X17 ← fuel_cell; SUB X17, #1; STR X17;
-    // CMP X17, XZR; B.MI → back_edge_fuel_fixups` (code 17, POST-frame stub).
-    // 7 instrs / 28 bytes; total back-edge poll block = 48 bytes.
+    // CBZ W16, +6 (unmetered, +7 when B.MI expands); LDR X17 ← fuel_cell;
+    // SUB X17, #1; STR X17; CMP X17, XZR; B.MI → back_edge_fuel_fixups`
+    // (code 17, POST-frame stub). 7 instrs / 28 bytes (32 when long); total
+    // back-edge poll block = 48 bytes.
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(a, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+    const fuel_skip: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(a, 6));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubImm12(b, b, 1));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encStrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(b, 31));
-    const fuel_fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.mi, 0));
+    const fuel_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .mi });
     try ctx.back_edge_fuel_fixups.append(ctx.allocator, fuel_fixup_at);
+    if (fuel_fixup_at.is_long) {
+        std.mem.writeInt(u32, ctx.buf.items[fuel_skip..][0..4], inst.encCbzW(a, 7), .little);
+    }
 }
 
 /// result and append to `return_fixups` so the final `end`
@@ -329,7 +337,7 @@ pub fn emitBr(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
-    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .b_uncond });
+    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .b_uncond = fixup_at });
 }
 
 /// `br_if N` — pop cond; branch to label at depth N if non-zero.
@@ -401,9 +409,9 @@ pub fn branchOnReg(ctx: *EmitCtx, ins: *const ZirInstr, wn: inst.Xn) Error!void 
         // D-314 — back-edge poll before the conditional backward CBNZ. Runs
         // each iteration check (one harmless extra poll on the exit pass).
         try emitBackEdgeInterruptPoll(ctx, wn);
-        const fixup_at: u32 = @intCast(ctx.buf.items.len);
         const tgt_byte = ctx.labels.items[tgt_idx].target_byte_offset;
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbnzW(wn, try gpr.rel(i19, fixup_at, tgt_byte)));
+        const fixup_at = try ctx.emitBranchRelax(.{ .cbnz_w = wn });
+        try ctx.branch_relaxation.patch(fixup_at, tgt_byte);
         return;
     }
     // Forward branch. D-093: for a block or `if` with merge already
@@ -424,7 +432,7 @@ pub fn branchOnReg(ctx: *EmitCtx, ins: *const ZirInstr, wn: inst.Xn) Error!void 
         _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
         const b_at: u32 = @intCast(ctx.buf.items.len);
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
-        try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = b_at, .kind = .b_uncond });
+        try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .b_uncond = b_at });
         const skip_byte: u32 = @intCast(ctx.buf.items.len);
         const cbz_disp_words = try gpr.rel(i19, cbz_at, skip_byte);
         std.mem.writeInt(u32, ctx.buf.items[cbz_at..][0..4], inst.encCbzW(wn, cbz_disp_words), .little);
@@ -434,9 +442,8 @@ pub fn branchOnReg(ctx: *EmitCtx, ins: *const ZirInstr, wn: inst.Xn) Error!void 
     // target (no MOV). A frame with no results captures nothing. The CBNZ
     // below still reads `wn`, so a move here would be refused.
     _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, wn);
-    const fixup_at: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbnzW(wn, 0));
-    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .cbnz_w });
+    const fixup_at = try ctx.emitBranchRelax(.{ .cbnz_w = wn });
+    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .cbnz_w = fixup_at });
 }
 
 /// Emit a `B target_for_depth` for a single br_table case (or
@@ -490,7 +497,7 @@ fn emitBranchToDepth(ctx: *EmitCtx, depth: u32) Error!void {
     _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
-    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .b_uncond });
+    try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .b_uncond = fixup_at });
 }
 
 /// `br_table` — pop index; emit a CMP+B.NE+B chain for each
@@ -566,8 +573,7 @@ pub fn emitIf(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     if (ar.params > merge_top_vregs_cap) return Error.UnsupportedOp;
     const cond = ctx.pushed_vregs.pop().?;
     const wn = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, cond, 0);
-    const skip_byte: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(wn, 0));
+    const skip_fixup = try ctx.emitBranchRelax(.{ .cbz_w = wn });
     // D-093 — capture top `param_arity` vregs so emitElse
     // can re-push them onto the operand stack at else-arm entry
     // (Wasm spec §3.4.4 specifies the else-arm starts with the
@@ -586,7 +592,7 @@ pub fn emitIf(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         .kind = .if_then,
         .target_byte_offset = 0,
         .pending = .empty,
-        .if_skip_byte = skip_byte,
+        .if_skip_fixup = skip_fixup,
         .merge_top_vregs = if (params_are_merge) param_top_vregs else undefined,
         .merge_captured = params_are_merge,
         .result_arity = ar.results,
@@ -657,21 +663,17 @@ pub fn emitElse(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
             try ctx.pushed_vregs.append(ctx.allocator, lbl.param_top_vregs[i]);
         }
     }
-    // Patch the matching `if`'s CBZ skip — but only if the
-    // if_then frame had one. Dead-code-pushed placeholder
-    // frames carry
-    // `if_skip_byte = null` to mark "no CBZ to patch"; in
-    // that case the if itself never emitted bytes, so the
+    // Patch the matching `if`'s CBZ skip (short `imm19` or relaxed 2-word
+    // `CBNZ +2 ; B`) — but only if the if_then frame had one. Dead-code-pushed
+    // placeholder frames carry `if_skip_fixup = null` to mark "no CBZ to
+    // patch"; in that case the if itself never emitted bytes, so the
     // skip-patch step is a no-op.
-    if (lbl.if_skip_byte) |skip_byte| {
-        const orig_cbz = std.mem.readInt(u32, ctx.buf.items[skip_byte..][0..4], .little);
-        const cbz_rt: inst.Xn = @intCast(orig_cbz & 0x1F);
-        const new_cbz = inst.encCbzW(cbz_rt, try gpr.rel(i19, skip_byte, else_start));
-        std.mem.writeInt(u32, ctx.buf.items[skip_byte..][0..4], new_cbz, .little);
+    if (lbl.if_skip_fixup) |skip_fixup| {
+        try ctx.branch_relaxation.patch(skip_fixup, else_start);
     }
-    lbl.if_skip_byte = null;
+    lbl.if_skip_fixup = null;
     lbl.kind = .else_open;
-    try lbl.pending.append(ctx.allocator, .{ .byte_offset = b_byte, .kind = .b_uncond });
+    try lbl.pending.append(ctx.allocator, .{ .b_uncond = b_byte });
 }
 
 /// Intra-function `end`: pops a label, patches its forward
@@ -823,28 +825,23 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
         return Error.UnsupportedOp;
     }
     const target_byte: u32 = @intCast(ctx.buf.items.len);
-    // Patch the if-then's skip-CBZ if it's still pending (no
-    // `else` was encountered).
-    if (lbl.if_skip_byte) |skip_byte| {
-        const orig = std.mem.readInt(u32, ctx.buf.items[skip_byte..][0..4], .little);
-        const rt: inst.Xn = @intCast(orig & 0x1F);
-        const new_cbz = inst.encCbzW(rt, try gpr.rel(i19, skip_byte, target_byte));
-        std.mem.writeInt(u32, ctx.buf.items[skip_byte..][0..4], new_cbz, .little);
+    // Patch the if-then's skip-CBZ (short or relaxed) if it's still pending
+    // (no `else` was encountered).
+    if (lbl.if_skip_fixup) |skip_fixup| {
+        try ctx.branch_relaxation.patch(skip_fixup, target_byte);
     }
     // Patch all forward br fixups that targeted this label
     // (block, if_then with br inside, else_open including the
     // else-end B). Loop labels have no pending fixups.
     if (lbl.kind == .block or lbl.kind == .if_then or lbl.kind == .else_open) {
         for (lbl.pending.items) |fx| {
-            const new_word: u32 = switch (fx.kind) {
-                .b_uncond => inst.encB(try gpr.rel(i26, fx.byte_offset, target_byte)),
-                .cbnz_w => blk: {
-                    const orig = std.mem.readInt(u32, ctx.buf.items[fx.byte_offset..][0..4], .little);
-                    const rt: inst.Xn = @intCast(orig & 0x1F);
-                    break :blk inst.encCbnzW(rt, try gpr.rel(i19, fx.byte_offset, target_byte));
+            switch (fx) {
+                .cbnz_w => |branch| try ctx.branch_relaxation.patch(branch, target_byte),
+                .b_uncond => |byte_offset| {
+                    const new_word = inst.encB(try gpr.rel(i26, byte_offset, target_byte));
+                    std.mem.writeInt(u32, ctx.buf.items[byte_offset..][0..4], new_word, .little);
                 },
-            };
-            std.mem.writeInt(u32, ctx.buf.items[fx.byte_offset..][0..4], new_word, .little);
+            }
         }
     }
 

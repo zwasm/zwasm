@@ -14,24 +14,19 @@
 //! Zone 2 (`src/engine/codegen/arm64/`).
 
 const std = @import("std");
+const branch_relax = @import("branch_relax.zig");
 
 /// Why a Label was pushed on the control stack. Distinguishes
 /// forward-resolving block / if branches from backward-resolving
 /// loop branches.
 pub const LabelKind = enum { block, loop, if_then, else_open };
 
-/// Patching mechanism for an unresolved branch instruction.
-/// `b_uncond` = unconditional `B` (br); `cbnz_w` = conditional
-/// `CBNZ W` (br_if).
-pub const FixupKind = enum { b_uncond, cbnz_w };
-
-/// One pending branch awaiting target resolution. `byte_offset`
-/// names the branch instruction's position in the emitted
-/// buffer; the patcher recomputes its disp19 / disp26 when the
-/// owning Label resolves.
-pub const Fixup = struct {
-    byte_offset: u32,
-    kind: FixupKind,
+/// One pending branch awaiting target resolution. `b_uncond` carries
+/// the `B` (`imm26`) byte offset; `cbnz_w` carries the relaxable
+/// `branch_relax.Fixup` so `emitEndIntra` can patch or widen it.
+pub const Fixup = union(enum) {
+    b_uncond: u32,
+    cbnz_w: branch_relax.Fixup,
 };
 
 /// One frame on the per-function control stack. The kind +
@@ -44,10 +39,9 @@ pub const Fixup = struct {
 ///       until `end` (or `else`) lands; pending fixups patch
 ///       at that point.
 ///   pending — branch fixups waiting on target resolution.
-///   if_skip_byte — when `.if_then`, the byte offset of the
-///       CBZ that skips the then-body. Patched at `else` (to
-///       else-body start) or at `end` (to end of if). Cleared
-///       when transitioning to `.else_open`.
+///   if_skip_fixup — when `.if_then`, the relaxable CBZ that
+///       skips the then-body. Patched at `else` (to else-body
+///       start) or at `end` (to end of if), then cleared.
 ///   merge_top_vregs — D-027 fix extended to
 ///       Wasm 2.0 multi-value (D-035): for `(if
 ///       (result T1 .. TN))` blocks, the then arm's top N
@@ -66,7 +60,7 @@ pub const Label = struct {
     kind: LabelKind,
     target_byte_offset: u32,
     pending: std.ArrayList(Fixup),
-    if_skip_byte: ?u32 = null,
+    if_skip_fixup: ?branch_relax.Fixup = null,
     merge_top_vregs: [8]u32 = undefined,
     result_arity: u8 = 0,
     /// Whether `merge_top_vregs` names the frame's merge. Set by the
