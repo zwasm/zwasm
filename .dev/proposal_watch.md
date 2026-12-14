@@ -5,7 +5,7 @@
 > re-evaluated when they advance. Phase 4 non-web proposals are the
 > v0.2.0 line.
 
-Last reviewed: **2026-10-21**. Next WASI release train (ADR-0205 D6): **0.3.3, 2026-12-08**.
+Last reviewed: **2026-12-11**. Next WASI release train (ADR-0205 D6): **0.3.4, 2027-02-09**.
 
 > **WASI 0.3.0 RATIFIED 2026-06-11** (Bytecode Alliance; Wasmtime 43+). It
 > rebases WASI onto the **Component Model async primitives** (`async` func,
@@ -85,8 +85,22 @@ Text Encoding Builtins` (skip).
 |----------------|---------------|-----------------------------------------|
 | 0.1 (preview1) | ✅ COMPLETE   | de-facto baseline; complete since Phase 11 |
 | 0.2 (preview2) | ✅ COMPLETE (default-ON) | Component Model campaign done 2026-06-13 (ADR-0170); official corpus 158/0/0 |
-| 0.3            | ✅ 0.3.0 COMPLETE (opt-in `-Dwasi=p3`) | 0.3.0 **released 2026-06-11**; rebases WASI on CM async (async func / `stream<T>` / `future<T>` — NOT core stack-switching, see callout). Full-coverage campaign done (ADR-0205 Accepted); official corpus green on all three OSes (count: README's WASI 0.3 row). 0.3.1 / 0.3.2 rename only, but their CM `map` / `implements` are refused (#611, #612; 2026-10-21 entry below) |
+| 0.3            | ✅ 0.3.0 COMPLETE (opt-in `-Dwasi=p3`) | 0.3.0 **released 2026-06-11**; rebases WASI on CM async (async func / `stream<T>` / `future<T>` — NOT core stack-switching, see callout). Full-coverage campaign done (ADR-0205 Accepted); official corpus green on all three OSes (count: README's WASI 0.3 row). 0.3.1 – 0.3.3 rename only (stable WIT); the CM `map` / `implements` they adopted are accepted (#611, #612). 0.3.3's 🧵 thread built-ins are refused at decode (2026-12-11 entry below) |
 
+- **2026-12-11** — **WASI 0.3.3 (12-08)** adopts the CM cooperative-threading
+  built-ins (🧵, not 🧵②; WASI#971 / WASI#972): `thread.index`,
+  `thread.new-indirect`, `thread.resume-later`, `thread.suspend`,
+  `thread.{suspend,yield}-then-{resume,promote}` (canon opcodes 0x26–0x2d) and
+  `context.{get,set}` slot 1. A 0.3.3+ runtime must accept them whether or not a
+  WIT uses them; no stable WIT uses them, and the only other WIT change is the
+  `@unstable(feature = http-filter)` world. zwasm (938729582) runs a `@0.3.3`
+  component that uses none (official corpus rewritten to `@0.3.3`: 55/55) and
+  refuses one that uses any at decode (`UnsupportedCanon`); `thread.yield` (🔀,
+  0.3.0) decodes and links but fails at call (#823). Toolchains: wasi-sdk-34
+  ships the 🧵 sysroot opt-in; wasm-tools enables `cm-threading` by default on
+  `main` (wasm-tools#2863, after 1.264.0); Wasmtime keeps it behind
+  `-W component-model-threading` (51.0.1, 52.0.0-rc.1). Tracked in #822. Next
+  train: 0.3.4 on 2027-02-09.
 - **2026-10-21** — **WASI 0.3.1 (08-11) and 0.3.2 (10-13)**: the `.wit` diff
   from `v0.3.0` is the version strings plus one doc comment in
   `http/types.wit`. 0.3.1 adopted the CM `map<K, V>` type and the
