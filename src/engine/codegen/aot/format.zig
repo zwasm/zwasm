@@ -33,7 +33,11 @@ pub const version_v0_4: u32 = 0x0004_0000; // superseded: + imports-metadata sec
 // module-level exception table (compiler output the full-fidelity
 // deserializer cannot re-derive; everything else IS re-derived from the
 // embedded bytes with the same section decoders compileWasm uses).
-pub const version_v0_5: u32 = 0x0005_0000; // current
+pub const version_v0_5: u32 = 0x0005_0000; // superseded: pre-16-byte linker body alignment (#788)
+// v0.6 (#788): identical layout to v0.5 (embedded wasm_bytes + func_extras +
+// eh); bumped because the linker now 16-byte-aligns each function body start,
+// shifting module-relative exception-table PCs in pre-existing artifacts.
+pub const version_v0_6: u32 = 0x0006_0000; // current
 
 pub const arch_arm64: u32 = 1;
 pub const arch_x86_64: u32 = 2;
@@ -125,11 +129,11 @@ pub const CwasmHeader = struct {
     // (`func_extra_size` each, func-idx order; oob sentinel = no_stub).
     func_extras_offset: u32 = 0,
     func_extras_size: u32 = 0,
-    // v0.5: the module-level exception table (`[n: u32]` + n ×
+    // v0.5+: the module-level exception table (`[n: u32]` + n ×
     // `eh_entry_size`). pcs are module-relative and stay valid because
-    // `linkWithThunks` layout is a pure function of the (identical)
-    // serialized bodies — the deserializer asserts the re-linked
-    // `func_offsets` match the artifact's as the nondeterminism tripwire.
+    // the re-linked layout follows deterministically from the serialized
+    // bodies and the linker's 16-byte body alignment; `version_v0_6`
+    // rejects artifacts produced under the old unaligned layout.
     eh_offset: u32 = 0,
     eh_size: u32 = 0,
 };
@@ -217,7 +221,7 @@ pub const CwasmReloc = struct {
 pub fn writeHeader(buf: []u8, h: CwasmHeader) Error!void {
     if (buf.len < header_size) return Error.TruncatedHeader;
     @memcpy(buf[0..4], &magic);
-    std.mem.writeInt(u32, buf[4..8], version_v0_5, .little);
+    std.mem.writeInt(u32, buf[4..8], version_v0_6, .little);
     std.mem.writeInt(u32, buf[8..12], h.arch, .little);
     std.mem.writeInt(u32, buf[12..16], h.flags, .little);
     std.mem.writeInt(u32, buf[16..20], h.n_funcs, .little);
@@ -256,7 +260,7 @@ pub fn parseHeader(buf: []const u8) Error!CwasmHeader {
     if (buf.len < header_size) return Error.TruncatedHeader;
     if (!std.mem.eql(u8, buf[0..4], &magic)) return Error.BadMagic;
     const version = std.mem.readInt(u32, buf[4..8], .little);
-    if (version != version_v0_5) return Error.UnsupportedVersion;
+    if (version != version_v0_6) return Error.UnsupportedVersion;
     const arch = std.mem.readInt(u32, buf[8..12], .little);
     if (arch != arch_arm64 and arch != arch_x86_64) return Error.UnknownArch;
     return .{
@@ -557,12 +561,12 @@ test "parseHeader: rejects bad magic" {
 test "parseHeader: rejects unsupported version" {
     var buf: [header_size]u8 = undefined;
     @memcpy(buf[0..4], &magic);
-    std.mem.writeInt(u32, buf[4..8], 0x0006_0000, .little); // v0.6 (future, unsupported)
+    std.mem.writeInt(u32, buf[4..8], 0x0007_0000, .little); // v0.7 (future, unsupported)
     @memset(buf[8..], 0);
     try testing.expectError(Error.UnsupportedVersion, parseHeader(&buf));
 }
 
-test "parseHeader: rejects the superseded v0.1 / v0.2 / v0.3 / v0.4 versions" {
+test "parseHeader: rejects the superseded v0.1 / v0.2 / v0.3 / v0.4 / v0.5 versions" {
     var buf: [header_size]u8 = undefined;
     @memcpy(buf[0..4], &magic);
     @memset(buf[8..], 0);
@@ -576,6 +580,10 @@ test "parseHeader: rejects the superseded v0.1 / v0.2 / v0.3 / v0.4 versions" {
     // full-fidelity loader requires — a stale artifact is a clean
     // regenerate, never a partial read (ADR-0203 D3).
     std.mem.writeInt(u32, buf[4..8], version_v0_4, .little);
+    try testing.expectError(Error.UnsupportedVersion, parseHeader(&buf));
+    // v0.5 predates 16-byte linker body alignment (#788), so its
+    // module-relative exception-table PCs do not match the re-linked layout.
+    std.mem.writeInt(u32, buf[4..8], version_v0_5, .little);
     try testing.expectError(Error.UnsupportedVersion, parseHeader(&buf));
 }
 
@@ -600,7 +608,7 @@ test "writeFuncExtra/parseFuncExtra + writeEhEntry/parseEhEntry: round-trip" {
 test "parseHeader: rejects unknown arch" {
     var buf: [header_size]u8 = undefined;
     @memcpy(buf[0..4], &magic);
-    std.mem.writeInt(u32, buf[4..8], version_v0_5, .little);
+    std.mem.writeInt(u32, buf[4..8], version_v0_6, .little);
     std.mem.writeInt(u32, buf[8..12], 99, .little); // unknown arch
     @memset(buf[12..], 0);
     try testing.expectError(Error.UnknownArch, parseHeader(&buf));

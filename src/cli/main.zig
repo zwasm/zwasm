@@ -25,7 +25,7 @@
 //!                             selection. Typed `--invoke NAME=a,b,...`
 //!                             arg marshalling + result printing are
 //!                             handled in `cli/invoke_args.zig` (D-273).
-//!   compile <path.wasm>       Produce a `.cwasm` v0.5 full-fidelity artifact
+//!   compile <path.wasm>       Produce a `.cwasm` v0.6 full-fidelity artifact
 //!     -o <out.cwasm>          (per ADR-0203). Generator side; `run
 //!                             <file.cwasm>` loads + executes it.
 //!   serve <component.wasm>    Answer HTTP/1.1 with a WASI 0.3
