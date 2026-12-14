@@ -133,7 +133,7 @@ pub const Engine = struct {
         self.c_engine.hooks.memory_growth_user_data = user_data;
     }
 
-    /// Convenience factory for a `Linker` bound to this engine —
+    /// Convenience factory for a `Linker` bound to this engine's c_store —
     /// `eng.linker()` reads cleaner than `Linker.init(&eng)` and matches
     /// the embedding examples in `docs/zig_api_design.md`. The caller owns
     /// the returned `Linker` (call `.deinit()`).
@@ -144,10 +144,10 @@ pub const Engine = struct {
 
 const testing = std.testing;
 
-test "Engine.linker(): factory binds a Linker to this engine" {
+test "Engine.linker(): factory binds a Linker to this engine's c_store" {
     var eng = try Engine.init(testing.allocator, .{});
     defer eng.deinit();
     var lk = eng.linker();
     defer lk.deinit();
-    try testing.expectEqual(&eng, lk.engine);
+    try testing.expectEqual(eng.c_store, lk.c_store);
 }
