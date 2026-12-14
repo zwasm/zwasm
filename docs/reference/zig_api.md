@@ -31,6 +31,12 @@ zones (ADR-0024 D-3), and any release may change or remove what is in them
 without notice. If you depend on one of them, open an issue naming what the
 facade is missing.
 
+`Caller.rt`, `Memory.backing` and `Engine.c_engine` exist for the library's
+own use. SemVer does not cover these three fields, and any release may change
+or remove them or what is declared behind them, such as the fields of the
+`runtime.Runtime` that `Caller.rt` points to. A type a facade method takes or
+returns stays covered even where one of these fields also reaches it.
+
 `Linker.wasi_host` points to a `wasi.Host`, so its `network_check` field, and
 `NetworkCheck`, `NetworkUse` and `NetworkTarget`, are covered as facade types.
 The check acts only on a component's network calls, and a component runs on
