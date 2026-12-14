@@ -86,7 +86,8 @@ pub const WasiConfig = struct {
 };
 
 pub const Linker = struct {
-    engine: *_engine.Engine,
+    alloc: Allocator,
+    c_store: *_api_instance.Store,
     entries: std.ArrayList(Entry) = .empty,
     ctx_storage: std.ArrayList(CtxEntry) = .empty,
     /// WASI host registered by `defineWasi`. Linker owns the
@@ -196,7 +197,7 @@ pub const Linker = struct {
     };
 
     pub fn init(engine: *_engine.Engine) Linker {
-        return .{ .engine = engine };
+        return .{ .alloc = engine.alloc, .c_store = engine.c_store };
     }
 
     /// Frees the Linker's import registry + the cross-module/host
@@ -204,23 +205,24 @@ pub const Linker = struct {
     /// through this Linker that imports a host or cross-module function
     /// MUST already be deinit'd — their runtimes hold raw pointers into
     /// the `ctx_storage` freed here (see the file-header lifetime
-    /// contract). Deinit the Linker LAST.
+    /// contract). Deinit the Linker after every Instance that used it
+    /// and before the Engine.
     pub fn deinit(self: *Linker) void {
-        for (self.ctx_storage.items) |e| e.destroy_fn(self.engine.alloc, e.ptr);
-        self.ctx_storage.deinit(self.engine.alloc);
-        self.entries.deinit(self.engine.alloc);
+        for (self.ctx_storage.items) |e| e.destroy_fn(self.alloc, e.ptr);
+        self.ctx_storage.deinit(self.alloc);
+        self.entries.deinit(self.alloc);
         if (self.wasi_host) |h| {
-            const hosts = &self.engine.c_store.linker_wasi_hosts;
+            const hosts = &self.c_store.linker_wasi_hosts;
             for (hosts.items, 0..) |r, i| if (r == @as(*anyopaque, @ptrCast(h))) {
                 _ = hosts.swapRemove(i);
                 break;
             };
             if (hosts.items.len == 0) {
-                hosts.deinit(self.engine.alloc);
+                hosts.deinit(self.alloc);
                 hosts.* = .empty; // the Store still walks it
             }
             h.deinit();
-            self.engine.alloc.destroy(h);
+            self.alloc.destroy(h);
             self.wasi_host = null;
         }
     }
@@ -233,9 +235,9 @@ pub const Linker = struct {
     /// (they need `cfg.io`). At-most-once per Linker.
     pub fn defineWasi(self: *Linker, cfg: WasiConfig) !void {
         if (self.wasi_host != null) return error.WasiAlreadyDefined;
-        const h = try self.engine.alloc.create(_wasi_host.Host);
-        errdefer self.engine.alloc.destroy(h);
-        h.* = try _wasi_host.Host.init(self.engine.alloc);
+        const h = try self.alloc.create(_wasi_host.Host);
+        errdefer self.alloc.destroy(h);
+        h.* = try _wasi_host.Host.init(self.alloc);
         errdefer h.deinit();
 
         h.io = cfg.io;
@@ -248,10 +250,10 @@ pub const Linker = struct {
         if (cfg.envs.len > 0) {
             // setEnvs takes parallel key/value slices; split the pair list
             // into two temporaries (setEnvs dupes, so they need not persist).
-            const keys = try self.engine.alloc.alloc([]const u8, cfg.envs.len);
-            defer self.engine.alloc.free(keys);
-            const vals = try self.engine.alloc.alloc([]const u8, cfg.envs.len);
-            defer self.engine.alloc.free(vals);
+            const keys = try self.alloc.alloc([]const u8, cfg.envs.len);
+            defer self.alloc.free(keys);
+            const vals = try self.alloc.alloc([]const u8, cfg.envs.len);
+            defer self.alloc.free(vals);
             for (cfg.envs, 0..) |e, i| {
                 keys[i] = e.name;
                 vals[i] = e.value;
@@ -260,7 +262,7 @@ pub const Linker = struct {
         }
 
         // Where `Instance.invoke` clears and `wasiExitCode` finds the status (#490).
-        try self.engine.c_store.linker_wasi_hosts.append(self.engine.alloc, @ptrCast(h));
+        try self.c_store.linker_wasi_hosts.append(self.alloc, @ptrCast(h));
         self.wasi_host = h;
     }
 
@@ -317,16 +319,16 @@ pub const Linker = struct {
             @compileError("Linker.defineFunc: host fn must take *Caller as first param");
         }
         const Ctx = _marshal.HostFnCtx(Sig);
-        const ctx_ptr = try self.engine.alloc.create(Ctx);
-        errdefer self.engine.alloc.destroy(ctx_ptr);
+        const ctx_ptr = try self.alloc.create(Ctx);
+        errdefer self.alloc.destroy(ctx_ptr);
         ctx_ptr.* = .{ .user_fn = user_fn, .host_data = host_data, .err_map = err_map };
-        try self.ctx_storage.append(self.engine.alloc, .{
+        try self.ctx_storage.append(self.alloc, .{
             .ptr = ctx_ptr,
             .destroy_fn = destroyForCtx(Ctx),
         });
 
         const sig = comptime _marshal.signatureOf(Sig);
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .host_func = .{
@@ -368,8 +370,8 @@ pub const Linker = struct {
         user_fn: _marshal.RawHostFn,
         err_map: ?_marshal.HostErrorMap,
     ) !void {
-        const ctx_ptr = try self.engine.alloc.create(_marshal.RawHostFnCtx);
-        errdefer self.engine.alloc.destroy(ctx_ptr);
+        const ctx_ptr = try self.alloc.create(_marshal.RawHostFnCtx);
+        errdefer self.alloc.destroy(ctx_ptr);
         ctx_ptr.* = .{
             .user_fn = user_fn,
             .host_data = host_data,
@@ -377,11 +379,11 @@ pub const Linker = struct {
             .n_params = params.len,
             .n_results = results.len,
         };
-        try self.ctx_storage.append(self.engine.alloc, .{
+        try self.ctx_storage.append(self.alloc, .{
             .ptr = ctx_ptr,
             .destroy_fn = destroyForCtx(_marshal.RawHostFnCtx),
         });
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .host_func = .{
@@ -398,7 +400,7 @@ pub const Linker = struct {
         // importers see growth. Requires the source to have a
         // materialised `rt.memories[0]` (every memory-bearing module
         // does post-instantiate).
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .memory_alias = .{ .inst = mem.backing.interp.memories[0] } },
@@ -411,7 +413,7 @@ pub const Linker = struct {
     /// shared instance pointer, not a copied slice). Caller keeps the
     /// source instance alive.
     pub fn defineMemoryInstance(self: *Linker, module: []const u8, name: []const u8, inst: *_runtime.MemoryInstance) !void {
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .memory_alias = .{ .inst = inst } },
@@ -427,7 +429,7 @@ pub const Linker = struct {
     /// only: a grow by the exporter leaves the importer reading a freed
     /// buffer (#449). `defineTableInstance` declines it on both.
     pub fn defineTable(self: *Linker, module: []const u8, name: []const u8, inst: _runtime.TableInstance) !void {
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .table_alias = .{ .inst = inst } },
@@ -437,7 +439,7 @@ pub const Linker = struct {
     /// `defineTable` over the exporter's own `&rt.tables[idx]`, so that once
     /// the import is bound neither side grows the table (#449).
     pub fn defineTableInstance(self: *Linker, module: []const u8, name: []const u8, inst: *_runtime.TableInstance) !void {
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .table_alias = .{ .inst = inst.*, .source = inst } },
@@ -472,7 +474,7 @@ pub const Linker = struct {
         if (glob_idx == std.math.maxInt(u32)) return error.UnknownImport;
         if (glob_idx >= source_rt.globals.len) return error.UnknownImport;
 
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .global_alias = .{
@@ -524,14 +526,14 @@ pub const Linker = struct {
         if (src_funcidx == std.math.maxInt(u32)) return error.UnknownImport;
         const src_sig = source_inst.exportFuncSig(source_name) orelse return error.SignatureMismatch;
 
-        const ctx_ptr = try self.engine.alloc.create(_cross_module.CallCtx);
-        errdefer self.engine.alloc.destroy(ctx_ptr);
+        const ctx_ptr = try self.alloc.create(_cross_module.CallCtx);
+        errdefer self.alloc.destroy(ctx_ptr);
         ctx_ptr.* = .{
             .source_rt = source_rt,
             .source_funcidx = src_funcidx,
             .dispatch_table = _api_instance.dispatchTable(),
         };
-        try self.ctx_storage.append(self.engine.alloc, .{
+        try self.ctx_storage.append(self.alloc, .{
             .ptr = @ptrCast(ctx_ptr),
             .destroy_fn = struct {
                 fn d(a: Allocator, p: *anyopaque) void {
@@ -541,7 +543,7 @@ pub const Linker = struct {
             }.d,
         });
 
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .cross_module_func = .{
@@ -569,7 +571,7 @@ pub const Linker = struct {
         source_tag_index: u32,
     ) !void {
         const source_rt = source_inst.handle.runtime orelse return error.SignatureMismatch;
-        try self.entries.append(self.engine.alloc, .{
+        try self.entries.append(self.alloc, .{
             .module = module,
             .name = name,
             .payload = .{ .cross_module_tag = .{
@@ -615,7 +617,7 @@ pub const Linker = struct {
     /// as named errors before any runtime state is allocated.
     pub fn instantiate(self: *Linker, mod: *_module.Module, opts: _module.Module.InstantiateOpts) LinkError!_zwasm.Instance {
         const arena = std.heap.ArenaAllocator;
-        var scratch_arena = arena.init(self.engine.alloc);
+        var scratch_arena = arena.init(self.alloc);
         defer scratch_arena.deinit();
         const scratch = scratch_arena.allocator();
 
@@ -1354,6 +1356,24 @@ test "Instance.wasiExitCode: an import-free instance outlives its Linker's WASI 
     var results = [_]_zwasm.Value{.{ .i32 = 0 }};
     try inst.invoke("f", &.{}, &results);
     try testing.expectEqual(@as(?u32, null), inst.wasiExitCode());
+}
+
+test "Linker.defineWasi: linker survives Engine move" {
+    var eng: _engine.Engine = undefined;
+    var lk: Linker = undefined;
+
+    {
+        var _eng = try _engine.Engine.init(std.testing.allocator, .{});
+        errdefer _eng.deinit();
+        lk = _eng.linker();
+        errdefer lk.deinit();
+        try lk.defineWasi(.{});
+        eng = _eng;
+        _eng = undefined;
+    }
+
+    lk.deinit();
+    eng.deinit();
 }
 
 test "Linker.defineWasi: the host registry is allocated from the Engine's allocator (#490)" {

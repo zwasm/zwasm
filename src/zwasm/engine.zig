@@ -300,7 +300,7 @@ pub const Engine = struct {
         @compileError(off_msg);
     }
 
-    /// Convenience factory for a `Linker` bound to this engine —
+    /// Convenience factory for a `Linker` bound to this engine's c_store —
     /// `eng.linker()` reads cleaner than `Linker.init(&eng)` and matches
     /// the embedding examples in `docs/zig_api_design.md`. The caller owns
     /// the returned `Linker` (call `.deinit()`).
@@ -317,10 +317,10 @@ test "Engine: every declaration compiles, with or without -Ddebugger (ADR-0240 D
     testing.refAllDecls(Engine);
 }
 
-test "Engine.linker(): factory binds a Linker to this engine" {
+test "Engine.linker(): factory binds a Linker to this engine's c_store" {
     var eng = try Engine.init(testing.allocator, .{});
     defer eng.deinit();
     var lk = eng.linker();
     defer lk.deinit();
-    try testing.expectEqual(&eng, lk.engine);
+    try testing.expectEqual(eng.c_store, lk.c_store);
 }

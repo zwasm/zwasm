@@ -1,0 +1,1 @@
+- **A Linker keeps working after its Engine value is moved**. `Linker` held a pointer to the `Engine`, so moving the `Engine` value left the linker dangling. It now keeps the allocator and store by value (like `Module`), so an existing linker remains valid after a move, and the `engine` field is gone.
