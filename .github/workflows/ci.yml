@@ -439,7 +439,10 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           cd "$HOME/.local/bin"
           if [ "$ext" = "zip" ]; then
-            curl -fsSL "$url" -o wasmtime.zip && unzip -j -o wasmtime.zip
+            # Git for Windows 2.56.1.windows.2 no longer ships `unzip`; 7-Zip is
+            # on the image. `'*/*'` skips the top directory entry, which `7z e`
+            # would otherwise create empty.
+            curl -fsSL "$url" -o wasmtime.zip && 7z e -y wasmtime.zip '*/*'
           else
             curl -fsSL "$url" -o wasmtime.tar.xz && tar -xJf wasmtime.tar.xz --strip-components=1 "${asset}/wasmtime"
           fi
@@ -468,7 +471,7 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           cd "$HOME/.local/bin"
           if [ "$ext" = "zip" ]; then
-            curl -fsSL "$url" -o wt.zip && unzip -j -o wt.zip
+            curl -fsSL "$url" -o wt.zip && 7z e -y wt.zip '*/*'
           else
             curl -fsSL "$url" -o wt.tar.gz && tar -xzf wt.tar.gz --strip-components=1 "${asset}/wasm-tools"
           fi
