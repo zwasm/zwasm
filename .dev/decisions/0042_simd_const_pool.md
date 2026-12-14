@@ -80,6 +80,16 @@ Adopt **hybrid const-pool with post-emit fixup**:
    ZirInstr in linear order; the fixup pass is bookkeeping over
    already-emitted bytes (no re-lowering).
 
+   > **2026-12-08 note (ADR-0239)**: ADR-0239 decides that a function in
+   > which a relaxable branch or an `LDR Q` (literal) cannot reach its target
+   > with `imm19` may be emitted again, with the loads it selects in a
+   > three-instruction long form. ADR-0042 does not define "re-lowering":
+   > read as "the function's machine code is not generated again", "(no
+   > re-lowering)" stops holding for such a function; read as "the Lowerer
+   > does not run again", it still holds. The Consequence "Single LDR-literal
+   > per use site" stops holding at a widened load. D1 and D3 are unchanged;
+   > at a widened site, D2's placeholder and D4's patch take the long form.
+
 Bundle v128.const + i8x16.shuffle codegen into a single chunk
 (§9.6/9.6-f-ii implementation; both ops share the same simd_consts
 + fixup machinery).
@@ -189,3 +199,9 @@ Bundle v128.const + i8x16.shuffle codegen into a single chunk
   that framework with const-pool plumbing.
 - Arm IHI 0055 §C7.2.198 (LDR (literal, SIMD&FP)) — encoding for
   the LDR-literal-Q instruction.
+
+## Revision history
+
+| Date       | Commit       | Summary                                                   |
+|------------|--------------|-----------------------------------------------------------|
+| 2026-12-08 | `<backfill>` | Dated note at D5: ADR-0239 allows a re-emit past `imm19`. |

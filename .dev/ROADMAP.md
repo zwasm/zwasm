@@ -165,7 +165,7 @@ These do not change between phases. Changing one requires an ADR.
 | P3  | **Cold-start is the primary metric**         | Compile pipeline is single-pass (no SSA optimisation passes). AOT mode (Phase 12) is the second answer.                                                                                        |
 | P4  | **Zig 0.16 idioms**                          | `std.Io` DI, `*std.Io.Writer`, `packed struct`, `comptime`, `@branchHint`. No `std.Thread.Mutex`, no `std.io.AnyWriter`.                                                                       |
 | P5  | **link_libc=false, host-side**               | All host math via Zig builtins (LLVM intrinsics). No libm. No MSVCRT.                                                                                                                          |
-| P6  | **Single-pass compilation**                  | Decode → ZIR → regalloc → emit, four linear passes per function. No multi-pass IR optimisation.                                                                                             |
+| P6  | **Single-pass compilation**                  | Decode → ZIR → regalloc → emit, four linear stages per function. Emit runs once per compiled function, except that a function whose code exceeds the reach of an arm64 `imm19` branch or literal load may be emitted again over the same ZIR and register allocation, four emits in total at most, and a repeat may change only which of those branches and loads take their long form (ADR-0239). No multi-pass IR optimisation. |
 | P7  | **Both backends are equal**                  | Any feature that exists in `jit_arm64/` exists in `jit_x86/`. No "ARM64-only" or "x86-only" implementations.                                                                                   |
 | P8  | **wasm-c-api is the C ABI primary**          | `zwasm.h` extensions are subordinate. ABI breakage requires an ADR (with deprecation window).                                                                                                  |
 | P9  | **Knowledge compression by ROADMAP and ADR** | ROADMAP narrates the project; ADRs justify deviations from it. There is no per-task / per-concept chapter cadence.                                                                             |
@@ -2283,7 +2283,8 @@ that's fine, but the act of typing it is the act of re-deciding.
 - **Three-OS** — macOS aarch64, Linux x86_64, Windows x86_64; all
   first-class (P11).
 - **Single-pass** — decode → ZIR → regalloc → emit, four linear
-  passes per function. Not "no IR" (the cranelift winch sense).
+  stages per function; only the emit stage may repeat, as P6 bounds it.
+  Not "no IR" (the cranelift winch sense).
 - **Dispatch table** — central registry mapping `ZirOp` to handler
   function pointers; the mechanism by which feature modules add
   ops without pervasive `if`-branching (§4.5).
