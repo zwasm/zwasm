@@ -7,7 +7,7 @@
 //! do justify their own files are extracted to siblings:
 //!
 //! - `value.zig` — `Value`, `FuncEntity`
-//! - `trap.zig`  — `Trap`, `TraceEvent`, `TraceCallback`
+//! - `trap.zig`  — `Trap`
 //! - `frame.zig` — `Frame`, `Label`, `max_*` stack-bound constants
 //!
 //! Module / Engine / Store / per-instance types follow in
@@ -55,8 +55,6 @@ pub const Value = value_mod.Value;
 pub const FuncEntity = @import("instance/func.zig").FuncEntity;
 
 pub const Trap = trap_mod.Trap;
-pub const TraceEvent = trap_mod.TraceEvent;
-pub const TraceCallback = trap_mod.TraceCallback;
 
 pub const Frame = frame_mod.Frame;
 pub const Label = frame_mod.Label;
@@ -421,12 +419,6 @@ pub const Runtime = struct {
     /// poll-site crossings). The facade and `zwasm_instance_set_fuel` route to
     /// whichever engine backs the instance, so both are reachable from a host.
     fuel: ?u64 = null,
-
-    /// Optional per-instruction trace hook (ADR-0013), called with
-    /// `trace_ctx` after each handler. When a change to it takes
-    /// effect: `dispatch.run`.
-    trace_cb: ?TraceCallback = null,
-    trace_ctx: ?*anyopaque = null,
 
     /// #216 — where a successful `memory.grow` is reported, derived rather
     /// than stored. `instance` is already the back-pointer this file keeps for
