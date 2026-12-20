@@ -43,6 +43,18 @@ pub const Engine = extern struct {
     /// Plain integer: a Store is single-threaded by design, and an Engine is
     /// used from one thread (`include/zwasm.h`, "Threads").
     next_instance_id: u64 = 0,
+    /// ADR-0240 — the attached debugger. `dispatch.run` reads it on entry
+    /// through its `Runtime`'s instance and Store (`debug.attachedTo`), so
+    /// every `Runtime` of the Engine sees an attach at its next entry. A
+    /// pointer because this struct is `extern`.
+    /// These three are `void` without `-Ddebugger` (D12).
+    debugger: if (debug.enabled) ?*debug.Debugger else void = if (debug.enabled) null else debug.off,
+    /// ADR-0240 D7 — source of the debugger session tokens, never reused.
+    debug_generation: if (debug.enabled) u64 else void = if (debug.enabled) 0 else debug.off,
+    /// ADR-0240 D9 — calls into a guest in progress; the exit that brings it
+    /// to 0 completes a pending detach and clears the abort flag.
+    debug_depth: if (debug.enabled) u32 else void = if (debug.enabled) 0 else debug.off,
 };
 
 const hooks_mod = @import("hooks.zig");
+const debug = @import("debug.zig");

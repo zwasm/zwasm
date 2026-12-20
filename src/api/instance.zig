@@ -35,6 +35,7 @@ const wasi_host = @import("../wasi/host.zig");
 const wasi = @import("wasi.zig");
 const trap_surface = @import("trap_surface.zig");
 const hooks = @import("../runtime/hooks.zig");
+const debug = @import("../runtime/debug.zig");
 const vec = @import("vec.zig");
 const trap_trace = @import("../interp/trap_trace.zig");
 const interp_mvp = @import("../interp/mvp.zig");
@@ -118,7 +119,8 @@ pub const Module = extern struct {
     /// descriptors point into it, per `setup.zig`'s contract that `wasm_bytes`
     /// outlives the runtime), so while this is non-zero `wasm_module_delete`
     /// hands the bytes to `Store.orphaned_module_bytes` instead of freeing
-    /// them.
+    /// them. With `-Ddebugger` every interpreter instance borrows them too,
+    /// for a debugger to read (ADR-0240 D5).
     ///
     /// A borrow ends in exactly one way. A JIT instance is never freed at
     /// `wasm_instance_delete` — it is PARKED on `Store.jit_zombies`
@@ -1527,6 +1529,8 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
         // dropped on the way out instead of standing in for the start's.
         store.wasi_call_depth +|= 1;
         defer store.wasi_call_depth -|= 1;
+        debug.enterCall(store.engine);
+        defer debug.exitCall(store.engine);
         jit.runStart() catch |err| {
             // An imported start is `UnsupportedEntrySignature`: a decline the
             // interpreter can run, so no trap is left for it to return beside
@@ -1622,6 +1626,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     // parked included (`Module.jit_borrowers`). Taken last, after every
     // fallible step, so no failure path can leave it held — nothing to
     // errdefer.
+    if (comptime debug.enabled) inst.module_bytes = bytes;
     @constCast(module).jit_borrowers += 1;
     return inst;
 }
@@ -1849,6 +1854,14 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
         failBuiltInstance(alloc, store, inst);
         return null;
     };
+    // ADR-0240 D5 — with `-Ddebugger`, from here every failure parks the
+    // instance, so it lives until `wasm_store_delete`, and a debugger can read
+    // the bytes it was made from as long as it lives. The borrow is
+    // `Module.jit_borrowers`'.
+    if (comptime debug.enabled) {
+        inst.module_bytes = bytes;
+        @constCast(module).jit_borrowers += 1;
+    }
 
     // Wasm §4.5.4 — run the start function (if any) AFTER all sections
     // (incl. data segments) are initialised. A trap fails instantiation.
@@ -1861,6 +1874,8 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
         // makes from inside the start a NESTED entry (ADR-0224).
         store.wasi_call_depth +|= 1;
         defer store.wasi_call_depth -|= 1;
+        debug.enterCall(store.engine);
+        defer debug.exitCall(store.engine);
         if (sfx < inst.func_ptrs_storage.len) {
             // The start function may be an IMPORTED func (wit-component's
             // start-shim wraps `_initialize` exactly this way); its
@@ -2017,8 +2032,12 @@ test "runFrame and every interp handler sit in one section (#548)" {
     };
     const lo = @intFromPtr(&bounds.__start_zwasm_interp);
     const hi = @intFromPtr(&bounds.__stop_zwasm_interp);
-    const run_frame = interp_dispatch.runFrameAddress();
-    try testing.expect(run_frame >= lo and run_frame < hi);
+    // The hooked copy exists only with `-Ddebugger` (ADR-0240 D12).
+    const copies = if (runtime.debug.enabled) .{ false, true } else .{false};
+    inline for (copies) |hooked| {
+        const run_frame = interp_dispatch.runFrameAddress(hooked);
+        try testing.expect(run_frame >= lo and run_frame < hi);
+    }
     var outside: usize = 0;
     for (dispatchTable().interp, 0..) |slot, i| {
         const h = @intFromPtr(slot orelse continue);
@@ -2872,8 +2891,10 @@ pub export fn wasm_func_call(
     if (call_store) |store| {
         clearWasiExitStatus(store);
         store.wasi_call_depth +|= 1;
+        debug.enterCall(store.engine);
     }
     defer if (call_store) |store| {
+        debug.exitCall(store.engine);
         store.wasi_call_depth -|= 1;
         if (nested_call) clearWasiExitStatus(store);
     };

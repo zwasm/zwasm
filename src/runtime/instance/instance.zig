@@ -19,6 +19,7 @@
 const std = @import("std");
 
 const runtime_mod = @import("../runtime.zig");
+const debug = @import("../debug.zig");
 const store_mod = @import("../store.zig");
 const sections = @import("../../parse/sections.zig");
 const zir = @import("../../ir/zir.zig");
@@ -118,6 +119,11 @@ pub const Instance = struct {
     /// `exports_storage` — read on every C-path call — at the offsets they had
     /// before this slot existed.
     id: u64 = 0,
+    /// ADR-0240 D5 — the bytes the module was made from, borrowed from the
+    /// module handle (`Module.jit_borrowers`) until `wasm_store_delete`, for a
+    /// debugger to read. Empty for an Instance built outside instantiation.
+    /// `void` without `-Ddebugger` (D12).
+    module_bytes: if (debug.enabled) []const u8 else void = if (debug.enabled) &.{} else debug.off,
 };
 
 /// Structural type of an exported entity. Mirrors the four

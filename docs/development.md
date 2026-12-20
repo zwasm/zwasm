@@ -40,6 +40,7 @@ The complete `-D` surface (`zig build --help` is always authoritative):
 | `-Dcompiler-rt` | `false` / `true` | Bundle Zig compiler-rt into `libzwasm.a` for non-Zig linkers (`__zig_probe_stack` etc.) |
 | `-Dtrace-ringbuffer` | `false` / `true` | Compile in the diagnostic trace ringbuffer |
 | `-Dtrace-stackprobe` | `false` / `true` | Compile in the JIT stack-probe diagnostic prints |
+| `-Ddebugger` | `false` / `true` | Compile in the interpreter debugger and its Zig API (ADR-0240). The default build is byte for byte the one without it |
 | `-Dtest-filter` | (string) | Run only matching tests in every unit suite (`zig build test`, `test-wasi-p2`) |
 
 There is no separate GC flag: WasmGC ships with `-Dwasm=v3_0` (the default),
@@ -102,7 +103,8 @@ gets the *core* gate: fmt
 + `test-all` + the rust-host consumer + the test-discovery guard + the
 ReleaseSafe-runner floor guard (ADR-0177) + the unit tests built
 ReleaseSafe (Linux and Windows legs; the mode every release binary is built
-in) — plus
+in) + the check that the default CLI holds no debugger function (Linux legs;
+ADR-0240 D12) — plus
 `test-wasi-p1-official`, which blocks from a step of its own rather than from
 inside the script (ADR-0225). The extended
 static/build checks (lint, the build-option DCE matrix, AOT cross-compile,

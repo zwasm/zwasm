@@ -52,6 +52,11 @@ pub fn record(frame: *const runtime.Frame) void {
     current.len += 1;
 }
 
+/// Whether the failure unwinding now has recorded no frame yet.
+pub fn isEmpty() bool {
+    return current.len == 0;
+}
+
 pub const Target = union(enum) {
     body: struct { table: *const dispatch_table.DispatchTable, instrs: []const zir.ZirInstr },
     host: runtime.HostCall,

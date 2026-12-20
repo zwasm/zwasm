@@ -23,6 +23,7 @@ const ZirOp = zir.ZirOp;
 const DispatchTable = dispatch_table.DispatchTable;
 const Runtime = runtime.Runtime;
 const Trap = runtime.Trap;
+const debug = runtime.debug;
 
 /// Run a single instruction by looking up its handler in `table` and
 /// invoking it. An unbound slot returns `Trap.Unreachable` per
@@ -35,7 +36,6 @@ pub fn step(
     return stepInline(rt, table, instr);
 }
 
-/// `step`'s body, inlined into `runFrame`'s loop.
 inline fn stepInline(
     rt: *Runtime,
     table: *const DispatchTable,
@@ -47,45 +47,62 @@ inline fn stepInline(
     return handler(rt.toOpaque(), instr);
 }
 
-/// `run`'s per-instruction loop over one frame's `instrs`.
+/// What the hooked loop passes to the controller.
+const Hook = struct { d: *debug.Debugger, instance_id: u64 };
+
+fn HookArg(comptime hooked: bool) type {
+    return if (hooked) Hook else void;
+}
+
+/// `run`'s per-instruction loop over one frame's `instrs`, in two
+/// copies: `RunFrame(true)` asks the attached debugger before each
+/// instruction (ADR-0240), `RunFrame(false)` has no debugger work at all.
 /// The interpreter's speed moves by up to 13% with where this loop sits
 /// against a 64-byte boundary (#541, Zen 3). `noinline` keeps a change
 /// to `run` from moving it; `align(64)` keeps a change to code laid
 /// out before it from moving it. The handlers move it by up to 12%
-/// with their distance from this loop (#548), so the loop and every
+/// with their distance from this loop (#548), so both copies and every
 /// handler sit in `dispatch_table.text_section`, where only
 /// interpreter code lies between them.
-noinline fn runFrame(
-    rt: *Runtime,
-    table: *const DispatchTable,
-    f: *runtime.Frame,
-    instrs: []const ZirInstr,
-) align(64) linksection(dispatch_table.text_section) anyerror!void {
-    while (f.pc < instrs.len and !f.done) {
-        // ADR-0179 #3a: throttled cooperative-interrupt poll so a tight
-        // `(loop (br 0))` with no calls is still interruptible. Zero cost
-        // when no flag is configured (one predictable optional-unwrap).
-        if (rt.interrupt) |flag| {
-            rt.interrupt_tick +%= 1;
-            if (rt.interrupt_tick & runtime.Runtime.INTERRUPT_CHECK_MASK == 0 and
-                flag.load(.monotonic) != 0) return Trap.Interrupted;
+fn RunFrame(comptime hooked: bool) type {
+    return struct {
+        noinline fn runFrame(
+            rt: *Runtime,
+            table: *const DispatchTable,
+            f: *runtime.Frame,
+            instrs: []const ZirInstr,
+            hook: HookArg(hooked),
+        ) align(64) linksection(dispatch_table.text_section) anyerror!void {
+            while (f.pc < instrs.len and !f.done) {
+                // ADR-0179 #3a: throttled cooperative-interrupt poll so a tight
+                // `(loop (br 0))` with no calls is still interruptible. Zero cost
+                // when no flag is configured (one predictable optional-unwrap).
+                if (rt.interrupt) |flag| {
+                    rt.interrupt_tick +%= 1;
+                    if (rt.interrupt_tick & runtime.Runtime.INTERRUPT_CHECK_MASK == 0 and
+                        flag.load(.monotonic) != 0) return Trap.Interrupted;
+                }
+                // ADR-0179 #3b: deterministic fuel — exact per-instruction decrement
+                // (no throttle, unlike the interrupt poll), trap at exhaustion.
+                if (rt.fuel) |*remaining| {
+                    if (remaining.* == 0) return Trap.OutOfFuel;
+                    remaining.* -= 1;
+                }
+                const cur = f.pc;
+                if (comptime hooked) {
+                    if (debug.atInstruction(hook.d, hook.instance_id, f) == .abort) return Trap.Interrupted;
+                }
+                try stepInline(rt, table, &instrs[cur]);
+                if (f.pc == cur) f.pc += 1;
+            }
         }
-        // ADR-0179 #3b: deterministic fuel — exact per-instruction decrement
-        // (no throttle, unlike the interrupt poll), trap at exhaustion.
-        if (rt.fuel) |*remaining| {
-            if (remaining.* == 0) return Trap.OutOfFuel;
-            remaining.* -= 1;
-        }
-        const cur = f.pc;
-        try stepInline(rt, table, &instrs[cur]);
-        if (f.pc == cur) f.pc += 1;
-    }
+    };
 }
 
-/// `runFrame`'s address, for `api/instance.zig`'s test that the loop and
-/// the handlers share one section.
-pub fn runFrameAddress() usize {
-    return @intFromPtr(&runFrame);
+/// A `RunFrame` copy's address, for `api/instance.zig`'s test that the
+/// loop and the handlers share one section.
+pub fn runFrameAddress(comptime hooked: bool) usize {
+    return @intFromPtr(&RunFrame(hooked).runFrame);
 }
 
 /// Walk an instruction sequence linearly. The loop tracks `pc`
@@ -98,11 +115,22 @@ pub fn runFrameAddress() usize {
 /// (empty sig + empty locals) is pushed for the duration. This
 /// keeps small handler tests green without forcing every test to
 /// stage a full frame.
+///
+/// `run` reads the Engine's debugger once, on entry, and the tail calls it
+/// switches to keep that choice (ADR-0240 D3): a debugger attached while
+/// `run` is on the stack is seen from the next `run` entry.
 pub fn run(
     rt: *Runtime,
     table: *const DispatchTable,
     initial_instrs: []const ZirInstr,
 ) anyerror!void {
+    // Tested before anything else, so that without a debugger `run` is the
+    // body below and nothing of the hooked path is in its frame. Without
+    // `-Ddebugger` there is no test (ADR-0240 D12).
+    if (comptime debug.enabled) {
+        if (debug.attachedTo(rt)) |d| return runHooked(d, rt, table, initial_instrs);
+    }
+
     const saved_table = rt.table;
     rt.table = table;
     defer rt.table = saved_table;
@@ -133,7 +161,65 @@ pub fn run(
     var prev_trampoline_locals: ?[]runtime.Value = null;
     defer if (prev_trampoline_locals) |l| rt.alloc.free(l);
 
-    runTrampoline(rt, table, initial_instrs, &prev_trampoline_locals) catch |err| return leave(rt, entry_depth, err);
+    runTrampoline(false, rt, table, initial_instrs, &prev_trampoline_locals, {}) catch |err| return leave(rt, entry_depth, err);
+}
+
+/// ADR-0240 D4: `run` with a debugger attached. It owns the same table
+/// save, ephemeral frame and trampoline state as `run`, in the same order.
+/// The link lives in this frame and is on the chain while `on_trap` runs.
+/// The depth is counted so that no callback runs at depth 0 (D9); its
+/// decrement comes after the link is popped, and the outermost exit may
+/// free `d`, which nothing after it reads.
+noinline fn runHooked(
+    d: *debug.Debugger,
+    rt: *Runtime,
+    table: *const DispatchTable,
+    initial_instrs: []const ZirInstr,
+) anyerror!void {
+    const saved_table = rt.table;
+    rt.table = table;
+    defer rt.table = saved_table;
+
+    const entry_depth = rt.frame_len;
+    const ephemeral = rt.frame_len == 0;
+    if (ephemeral) {
+        const empty_sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+        try rt.pushFrame(.{
+            .sig = empty_sig,
+            .locals = &.{},
+            .operand_base = rt.operand_len,
+            .pc = 0,
+        });
+    }
+    defer if (ephemeral) {
+        _ = rt.popFrame();
+    };
+
+    var prev_trampoline_locals: ?[]runtime.Value = null;
+    defer if (prev_trampoline_locals) |l| rt.alloc.free(l);
+
+    const engine = d.engine;
+    debug.enterCall(engine);
+    defer debug.exitCall(engine);
+
+    var link: debug.Link = .{ .rt = rt, .entry_depth = entry_depth, .instance_id = debug.instanceId(rt), .prev = d.chain };
+    const push = if (d.chain) |top| top.rt != rt else true;
+    if (push) d.chain = &link;
+    defer if (push) {
+        d.chain = link.prev;
+    };
+
+    const hook: Hook = .{ .d = d, .instance_id = link.instance_id };
+    runTrampoline(true, rt, table, initial_instrs, &prev_trampoline_locals, hook) catch |err| {
+        if (owns(rt, entry_depth, err)) {
+            const first = trap_trace.isEmpty();
+            const f = rt.currentFrame();
+            trap_trace.record(f);
+            // ADR-0240 D6: once per failure, at the frame that began its trace.
+            if (first and !trap_trace.isEmpty() and err != error.ProcExit) debug.atTrap(d, hook.instance_id, f, err);
+        }
+        return err;
+    };
 }
 
 /// ADR-0232 D2: the frame `run` owns joins the trap trace as an error
@@ -142,23 +228,28 @@ pub fn run(
 /// `run` pushed for itself, or a tail switch that failed after popping).
 /// An exception may yet be caught, so it records nothing.
 inline fn leave(rt: *Runtime, entry_depth: u32, err: anyerror) anyerror {
-    if (err != error.UncaughtException and entry_depth > 0 and rt.frame_len == entry_depth)
-        trap_trace.record(rt.currentFrame());
+    if (owns(rt, entry_depth, err)) trap_trace.record(rt.currentFrame());
     return err;
 }
 
+inline fn owns(rt: *Runtime, entry_depth: u32, err: anyerror) bool {
+    return err != error.UncaughtException and entry_depth > 0 and rt.frame_len == entry_depth;
+}
+
 fn runTrampoline(
+    comptime hooked: bool,
     rt: *Runtime,
     table: *const DispatchTable,
     initial_instrs: []const ZirInstr,
     prev_trampoline_locals: *?[]runtime.Value,
+    hook: HookArg(hooked),
 ) anyerror!void {
     var instrs = initial_instrs;
     while (true) {
         const f = rt.currentFrame();
         f.pc = 0;
         f.done = false;
-        try runFrame(rt, table, f, instrs);
+        try RunFrame(hooked).runFrame(rt, table, f, instrs, hook);
 
         const next_callee = rt.pending_tail_call orelse break;
         rt.pending_tail_call = null;
@@ -233,7 +324,7 @@ const StubHandlers = struct {
     }
 };
 
-fn buildSmokeTable() DispatchTable {
+pub fn buildSmokeTable() DispatchTable {
     var t = DispatchTable.init();
     t.interp[@backingInt(ZirOp.nop)] = StubHandlers.nop;
     t.interp[@backingInt(ZirOp.@"i32.const")] = StubHandlers.pushI32Const;
@@ -241,7 +332,10 @@ fn buildSmokeTable() DispatchTable {
 }
 
 test "runFrame stays 64-byte aligned (#541)" {
-    try testing.expectEqual(@as(?usize, 64), @typeInfo(@TypeOf(&runFrame)).pointer.attrs.@"align");
+    const copies = if (debug.enabled) .{ false, true } else .{false};
+    inline for (copies) |hooked| {
+        try testing.expectEqual(@as(?usize, 64), @typeInfo(@TypeOf(&RunFrame(hooked).runFrame)).pointer.attrs.@"align");
+    }
 }
 
 test "step: unbound op slot returns Trap.Unreachable" {

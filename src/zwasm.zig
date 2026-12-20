@@ -409,6 +409,13 @@ test {
     _ = @import("runtime/runtime.zig");
     _ = @import("runtime/value.zig");
     _ = @import("runtime/trap.zig");
+    _ = @import("runtime/debug.zig");
+    // ADR-0240 D12: the debugger's tests read fields that are `void` without
+    // `-Ddebugger`; `core_debugger` (build.zig) runs them.
+    if (comptime @import("runtime/debug.zig").enabled) {
+        _ = @import("zwasm/debug_test.zig");
+        _ = @import("interp/dispatch_debug_test.zig");
+    }
     _ = @import("runtime/frame.zig");
     _ = @import("interp/dispatch.zig");
     _ = @import("interp/mvp.zig");

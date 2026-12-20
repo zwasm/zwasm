@@ -1,6 +1,6 @@
 # 0240 — an interpreter debugger behind `-Ddebugger`: one slot in the loop, a controller on the Engine
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-20)
 - **Date**: 2026-12-11
 - **Author**: Junji Takakura
 - **Tags**: interp, api, observability, build
@@ -56,14 +56,14 @@ and neither the CLI nor the C API has a debugger surface.
    ADR-0231's hooks; an Engine is LLDB's one process.
    - **Where it lives.** `runtime/debug.zig` (Zone 1, new) holds `Debugger` and the callback types.
    - **What the Engine gains.** `debugger: ?*Debugger` (a pointer: the Engine is `extern`), Decision 9's depth word, and a `u64` generation for Decision 7's tokens.
-   - **Allocation.** The `Debugger` is allocated with `zwasm.Engine.alloc`, recorded in it, and freed with it.
+   - **Allocation.** The `Debugger` is allocated with `zwasm.Engine.alloc`, recorded in it, and freed with it: `Engine.deinit` frees an attached one first, and no callback tells the embedder, as the registration ends with the Engine. A `deinit` during a call, from a callback, is misuse, as a `deinit` before the Engine's modules and instances is.
    - **Why no lock.** No two threads are inside zwasm at once, and a call is inside zwasm until it returns, host functions included (#796; `zwasm.h` "Threads" is stricter). Setting the interrupt flag is the one exception.
    - **When it is written.** `debugger` is written during a call, on the guest's thread, only by an attach in the no-controller state and by the clear at the outermost exit (Decision 9).
 
-3. **`run` tests a pointer to the Engine's slot.** `Runtime.debug_slot:
-   *const ?*Debugger` defaults to a static null slot and is set to
-   `&engine.debugger` at instantiate. `run` tests `rt.debug_slot.* != null`
-   on entry and picks the hooked or the unhooked copy. An attach is seen by
+3. **`run` reaches the Engine's slot through the instance.** On entry `run`
+   walks `rt.instance → store → engine`, tests `engine.debugger != null`, and
+   picks the hooked or the unhooked copy; a `Runtime` with no instance runs
+   unhooked. `Runtime` gains no field. An attach is seen by
    every `Runtime` of the Engine at its next `run` entry; frames already
    running, and their tail calls, keep the choice made on entry.
 
@@ -76,7 +76,7 @@ and neither the CLI nor the C API has a debugger surface.
 
    Nothing is allocated. A link's frames run from the frame `run` was entered for to below the next link on the same `Runtime`, so after A → B → A no frame is listed twice. A host function between two links does not appear.
 
-   The design leans on #538's fix (cross-instance tail calls), with no special case. A `Site` carries ADR-0231's instance id; the GDB stub maps it to LLDB's module id.
+   Cross-instance tail calls get no special case: until #538 is fixed, a tail call to another instance nests a frame, so the tail caller stays in the backtrace. A `Site` carries ADR-0231's instance id; the GDB stub maps it to LLDB's module id.
 
 5. **In a `-Ddebugger` build, an interpreter instance keeps its module's
    bytes.** LLDB reads them, and `wasm_module_delete` frees them unless a
@@ -96,8 +96,8 @@ and neither the CLI nor the C API has a debugger surface.
 7. **The surface is the Zig facade's `Engine`.**
    - **Attach and detach.** `attachDebugger(ctx, callbacks)` returns a per-Engine `u64` session token. `detachDebugger(token)` acts only on the attached session's token. A second attach is refused. The error set (refusal, out-of-memory) may grow.
    - **Callbacks.** `on_instruction(ctx, site) Verdict` runs before each instruction of the hooked loop; `on_trap(ctx, site, err)` runs on a failure.
-   - **Types.** `Site` is `{ instance_id: u64, func_idx: u32, module_offset: u32 }`; `Verdict` is `.run` or `.abort`. They are declared in `runtime/debug.zig` and are under SemVer through the facade. No `Runtime` pointer and no ZIR `pc` cross the surface.
-   - **Frames with no module offset** get no `on_instruction` and no backtrace entry; a set abort flag still ends them. There are three kinds: an import's placeholder, a frame `run` pushes for itself, and the frame that starts a cross-instance tail chain.
+   - **Types.** `Site` is `{ instance_id: u64, func_idx: u32, module_offset: u32 }`; `Verdict` is `.run` or `.abort`. They are declared in `runtime/debug.zig` and are under SemVer through the facade. No `Runtime` pointer and no ZIR `pc` cross the surface. A `Site` does not name its Engine: a process may attach to several, and the GDB stub serves one.
+   - **Frames with no module offset** get no `on_instruction` and no backtrace entry; a set abort flag still ends them. There are two kinds: an import's placeholder and a frame `run` pushes for itself.
    - **Without `-Ddebugger`** the methods are declared and a call does not compile (Decision 12).
    - **Stopping is not returning.** The guest is stopped while a callback runs, on the guest's thread. From there the embedder reads the frames across the chain (as `Site`s), a frame's locals and operand stack, and an instance's globals, memory and module bytes. An instance off the chain is read through the facade `Instance` the embedder passes. Reads after a detach are allowed until the callback returns. A guest a callback calls is not stopped and calls no callback; guest-to-guest, cross-instance and host-called guests stay hooked. A guest called from inside `on_trap` leaves the outer failure's trace and origin unchanged, and `on_trap` is not called again for it.
    - **The reads' names are not under SemVer.** What a callback can read while the guest is stopped is promised; the names of the facade's read methods (`debugFrame` … `debugModuleBytes`) are not, and are fixed when a consumer exists.
@@ -132,7 +132,8 @@ and neither the CLI nor the C API has a debugger surface.
 10. **Interpreter only.** A JIT-backed instance calls no callback, as
     ADR-0232 leaves its trace empty. The `Linker` and component cores
     always use the interpreter; `.auto` prefers the JIT, so an embedder that
-    debugs those passes `.engine = .interp`. A JIT debug point is a
+    debugs those passes `.engine = .interp`. An attach does not change what
+    `.auto` picks. A JIT debug point is a
     different design this ADR does not pre-empt.
 
 11. **Cost, and no performance condition on a `-Ddebugger` build.** A build
@@ -141,11 +142,11 @@ and neither the CLI nor the C API has a debugger surface.
 
     | Added | Decision | Measured |
     |---|---|---|
-    | `run`'s entry test (two dependent loads) and the hand-over to the hooked function | 3, 4 | +4 instructions per `run` entry, Fast and Safe |
+    | `run`'s entry walk and test and the hand-over to the hooked function | 3, 4 | +14 instructions per `run` entry Fast, +15 Safe (against `22e18fd99`) |
     | per call from the C API or the facade, JIT-backed ones included: the depth count | 9 | +11 instructions per call Fast, +17 Safe |
     | 24 bytes per `runtime.Engine`, 16 per `Instance` | 2, 5, 9 | later heap blocks move 32 bytes |
 
-    Cycles against three placebo builds aligned at the same address mod 64, `cycles:u` median per-round difference, two boots (◆: slower than every placebo):
+    Cycles against three placebo builds aligned at the same address mod 64, `cycles:u` median per-round difference, two boots, measured before Decision 3 took its present form, when the entry test was +4 instructions (◆: slower than every placebo):
 
     | cell | ReleaseFast | ReleaseSafe |
     |---|---|---|
@@ -159,14 +160,17 @@ and neither the CLI nor the C API has a debugger surface.
     budget: no change to a fenced site is gated on them. A released
     artifact that carries `-Ddebugger` (a CLI debug command) puts the cost
     on everyone who runs it, and reopens the question in its own ADR.
+    The debugger is not reachable from the `zwasm` command (`run`,
+    `serve`) or the C API; whether a `-Ddebugger` build gains a CLI entry
+    is a later step, not decided here.
 
 12. **The debugger is compiled in only with `-Ddebugger`, off by default.**
     `runtime/debug.zig` reads the option once, as `pub const enabled`, the
     way `-Dtrace-ringbuffer` is read (ADR-0028).
-    - **Fenced when off.** The fields of Decisions 2, 3 and 5 are `void`, so a use outside a fence is a compile error. `run`'s slot test and the hooked function are not compiled. The depth count returns before its first statement. Decision 5's borrow is not taken.
+    - **Fenced when off.** The fields of Decisions 2 and 5 are `void`, so a use outside a fence is a compile error. `run`'s walk and test and the hooked function are not compiled. The depth count returns before its first statement. Decision 5's borrow is not taken.
     - **The default build is identical to `main`.** In the PR that adds the debugger, the default build's `.text`, `.rodata` and `.data` equal its merge-base's, for the CLI and `libzwasm`, ReleaseSafe and ReleaseFast, with equal allocation sizes. This replaces a statistical gate: it shows no cost rather than bounding one.
-    - **Every PR, every leg.** Comptime tests check that the fenced fields are `void` and that `runtime.Engine`, `Instance` and `Runtime` keep their sizes. An `nm` row checks that the CLI has no `runtime.debug.` and no `interp.dispatch.runHooked`, with the `-Ddebugger` test build as positive control.
-    - **On the Linux legs.** The `-Ddebugger` unit suite runs in `test-all`, as a second build pinned to the option (like `core_p2` / `core_p3`). The suite's added time is read from the PR's own CI runs against recent `main` runs of the Linux legs; past about 2 minutes it moves to a job of its own, which `ci-required` and the doc-only skip must then name.
+    - **Every PR, every leg.** Comptime tests check that the fenced fields are `void` and that `runtime.Engine`, `Instance` and `Runtime` have the layout of the same struct without its zero-bit fields; `Runtime` has none, and the identity check shows its layout is `main`'s.
+    - **On the Linux legs.** An `nm` row checks that the CLI has no `runtime.debug.` and no `interp.dispatch.runHooked` function, with the `-Ddebugger` CLI build as positive control. A PE executable carries no symbols for `nm` (they are in the .pdb), and the fences are comptime and the same for every target, so one target shows it. The `-Ddebugger` unit suite runs in `test-all`, as a second build pinned to the option (like `core_p2` / `core_p3`). The suite's added time is read from the PR's own CI runs against recent `main` runs of the Linux legs; past about 2 minutes it moves to a job of its own, which `ci-required` and the doc-only skip must then name.
     - **Opting in.** A Zig package passes `b.dependency("zwasm", .{ .debugger = true })`. The release builds without it.
 
     **Against ADR-0231 D8.** D8 rejected a `-Dhooks` switch that would
@@ -189,21 +193,13 @@ and neither the CLI nor the C API has a debugger surface.
     An inline body is analysed only where it is called, so
     `std.testing.refAllDecls(zwasm.Engine)` still compiles.
 
-## Open until the implementation
-
-Deleted before the ADR is Accepted.
-
-- **Engine teardown and several Engines.** An `Engine.deinit` while a controller is attached or detaching either detaches first or is stated as misuse; the `Debugger` must be freed no later than `deinit`. Separately: whether one process may debug two Engines, and what the GDB stub serves then (a `Site` does not name its Engine).
-- **Whether an attach changes what `.auto` picks.**
-- **The CLI.** `zwasm run` uses a C-API Engine, which a facade attach does not reach.
-
 ## Alternatives considered
 
 - **A — a second slot next to `trace_cb`.** Two per-instruction observers that can disagree, and `trace_cb` has no consumer.
 - **B — a controller per `Runtime`** (#457). A backtrace stops at the module boundary, so the embedder would stitch stacks itself.
 - **C — decode names and DWARF in zwasm.** LLDB does both from the bytes; the engine's part is keeping them (Decision 5).
 - **D — other entry tests.** Three were considered:
-  - the pointer walk `instance → store → engine`, at +10 / +15 instructions per entry;
+  - a `Runtime` field holding a pointer to the slot, set at instantiate: Zig re-packs `Runtime` for it even as `void`, so the default build would differ from `main` (measured on `22e18fd99`);
   - a `Runtime` field armed through the Store's lists, whose appends are `catch {}`, so a `Runtime` can be missed;
   - a process-wide count, which is global state that `zwasm.h` names as the obstacle to threads.
 

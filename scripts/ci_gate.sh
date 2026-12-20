@@ -10,7 +10,9 @@
 #     spec-manifest shape guard + ReleaseSafe-runner floor
 #   Core — Linux only: run-rust-host (D-254). Still core — it runs on every
 #     PR — but the runner's gnu-target rustc has to be ABI-compatible with
-#     zig's native libzwasm.a, and only the Linux legs' are. Listed
+#     zig's native libzwasm.a, and only the Linux legs' are. Also
+#     check_debugger_absent's nm row (ADR-0240 D12), which skips itself off
+#     Linux: `nm` lists no symbols of a Windows exe. Listed
 #     separately because "every OS" above is load-bearing: anything added
 #     here is verified on the Linux legs alone.
 #   Core — legs whose ci.yml matrix row says `releasesafe_unit: true`
@@ -155,6 +157,13 @@ else
     # the core gate rather than behind ZWASM_CI_EXTENDED.
     echo "[ci_gate] ReleaseSafe-runner floor (check_releasesafe_runners)"
     bash scripts/check_releasesafe_runners.sh
+
+    # ADR-0240 D12: without -Ddebugger no debugger code is in the binary.
+    # `nm` lists the default CLI and must find none of the debugger's
+    # functions; a -Ddebugger=true build must find them, so a listing that
+    # sees nothing cannot pass. The script runs on the Linux legs only.
+    echo "[ci_gate] debugger absent from the default build (ADR-0240 D12)"
+    bash scripts/check_debugger_absent.sh
 fi
 
 # Also reachable through ZWASM_CI_JIT_RELEASESAFE, which `ci.yml` sets for the
