@@ -1,6 +1,6 @@
 # 0016 — Adopt error diagnostic system (Diagnostic core + CLI parity, phase 1)
 
-- **Status**: Closed (Phase 6 DONE)
+- **Status**: Closed (Phase 6 DONE). Principle 9, never built, ends with ADR-0240 Decision 1.
 - **Date**: 2026-05-04
 - **Author**: zwasm v2 / continue loop
 - **Tags**: phase-6, error-handling, diagnostic, cli-ux, c-abi, observability

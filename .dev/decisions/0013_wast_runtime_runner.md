@@ -1,6 +1,6 @@
 # 0013 — Runtime-asserting WAST runner detailed design
 
-- **Status**: Closed (Phase 6 DONE)
+- **Status**: Closed (Phase 6 DONE). The per-instruction trace API (§5) ends with ADR-0240 Decision 1; the runner design stands.
 - **Date**: 2026-05-03
 - **Author**: continue loop
 - **Tags**: phase-6, test-runner, runtime-assertion, per-instr-trace,
