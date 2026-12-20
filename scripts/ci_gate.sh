@@ -20,6 +20,9 @@
 #     tests built ReleaseSafe (zig build test -Doptimize=ReleaseSafe, #347,
 #     #303). Every PR, but only on the legs with the wall-clock headroom for
 #     a second optimised build.
+#   Core — legs whose ci.yml row says `musl_unit: true` (x86_64-linux), read
+#     here as ZWASM_CI_MUSL_UNIT: the unit tests built for x86_64-linux-musl
+#     (#533). Every PR.
 #   ReleaseSafe JIT smoke: ZWASM_CI_EXTENDED (macOS, x86_64-linux) or
 #     ZWASM_CI_JIT_RELEASESAFE (Windows #303, aarch64-linux #545).
 #   Extended (ZWASM_CI_EXTENDED=1; macOS, x86_64-linux): lint + build-option DCE +
@@ -35,6 +38,7 @@
 # Usage:
 #   bash scripts/ci_gate.sh                    # core gate on this host
 #   ZWASM_CI_RELEASESAFE_UNIT=1 bash scripts/ci_gate.sh   # + ReleaseSafe unit tests
+#   ZWASM_CI_MUSL_UNIT=1 bash scripts/ci_gate.sh   # + musl unit tests (Linux x86_64)
 #   ZWASM_CI_EXTENDED=1 bash scripts/ci_gate.sh   # + extended checks
 #   ZWASM_CI_CORE=0 ZWASM_CI_EXTENDED=1 bash scripts/ci_gate.sh   # extended only
 set -euo pipefail
@@ -116,6 +120,17 @@ else
     if [ "${ZWASM_CI_RELEASESAFE_UNIT:-0}" = "1" ]; then
         echo "[ci_gate] ReleaseSafe unit tests (core on the releasesafe_unit legs, #347 / #303)"
         zig build test -Doptimize=ReleaseSafe --summary all
+    fi
+
+    # musl unit tests (#533). Every other leg builds against glibc, macOS or
+    # Windows, so `!builtin.abi.isGnu()` code on Linux is never compiled there:
+    # a musl-only break stays green. The whole suite, not a filter — a filter
+    # that matches nothing still passes (#588). The binaries are static, so the
+    # x86_64-linux row (`musl_unit: true`, read here as ZWASM_CI_MUSL_UNIT) runs
+    # them natively; ~140 s on 4 cores after the native build, measured on #533.
+    if [ "${ZWASM_CI_MUSL_UNIT:-0}" = "1" ]; then
+        echo "[ci_gate] musl unit tests (zig build test -Dtarget=x86_64-linux-musl, #533)"
+        zig build test -Dtarget=x86_64-linux-musl --summary all
     fi
 
     # Test-discovery guard (sweep S5): a named test block that no test step

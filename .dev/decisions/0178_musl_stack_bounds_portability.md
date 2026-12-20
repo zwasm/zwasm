@@ -1,6 +1,6 @@
 # 0178 — Gate `pthread_getattr_np` behind glibc; portable musl stack-bounds fallback
 
-- **Status**: Accepted
+- **Status**: Accepted; amended 2026-12-20 (#533) — Alternative B taken for non-main threads
 - **Date**: 2026-06-08
 - **Author**: Claude (demand-driven resume — cljw v1 handoff)
 - **Tags**: platform, libc, portability, musl, stack-probe, gc
@@ -86,6 +86,21 @@ the main stack). The glibc and Mac/Windows paths are unchanged.
   warning in cljw's `-mcpu baseline` build is a zig-internal compiler-rt/musl
   assembly warning (non-fatal, exit 0), not a zwasm issue. ADR-0070 necessary
   list + ADR-0105 amended with revision pointers to this ADR.
+
+## Amendment (2026-12-20, #533)
+
+The Decision's "Non-main musl threads return the sentinel" did not hold: `[stack]`
+is the main thread's mapping, so every other thread got the main thread's bounds
+and a call that reached a stack check trapped `call stack exhausted` at depth 1
+(#533). A thread other than the main one (`gettid() != getpid()`) now uses
+`pthread_getattr_np` + `pthread_attr_getstack`, as on glibc. The main thread keeps
+the `[stack]` + `RLIMIT_STACK` method: musl's `pthread_getattr_np` reports only
+the extent mapped so far for it.
+
+Alternative B's link failure does not reproduce under Zig 0.17.1's bundled musl:
+the exe and a statically linked C embedder link for `x86_64-linux-musl` and
+`aarch64-linux-musl`, including with `-mcpu baseline`. `libzwasm.a` leaves the
+symbol unresolved, so on musl the embedder's libc provides it.
 
 ## References
 
