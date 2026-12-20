@@ -111,6 +111,33 @@ none. `ExportNotFound` and `NotAFunc` are the exception: they are this
 surface's by-name lookup failing, which the C surface does not do and never
 traps for.
 
+## Debugger
+
+The debugger is compiled in only with `-Ddebugger` (off by default; a package
+passes `.debugger = true` to `b.dependency`). Without it the types and methods
+below are declared, and a call to a method does not compile.
+
+`Engine.attachDebugger(ctx, callbacks)` attaches a debugger to every
+interpreter instance of the Engine and returns a session token;
+`Engine.detachDebugger(token)` acts only on that token (ADR-0240). The types
+are `Engine.DebugSite` (`instance_id`, `func_idx`, `module_offset`),
+`DebugVerdict` (`.run` / `.abort`) and `DebugCallbacks`, declared in
+[`src/runtime/debug.zig`](../../src/runtime/debug.zig).
+`AttachDebuggerError` is `DebuggerAttached` (another session is attached) or
+`OutOfMemory`, and may grow. `Engine.deinit` ends an attached session with
+no callback.
+
+`on_instruction` is called before each instruction, `on_trap` once per failure
+while its frames still exist. The guest is stopped while a callback runs, on
+the guest's thread, with less than 128 KiB of native stack. From there the
+callback reads the frames across instances (`debugFrameCount`, `debugFrame`,
+`debugLocal`, `debugOperandCount`, `debugOperand`) and an instance's memory,
+globals and module bytes (`debugMemory`, `debugGlobal`, `debugModuleBytes`).
+SemVer covers what a callback can read while the guest is stopped, not these
+eight read methods' names, which are fixed once a consumer uses them.
+`.abort` ends the call with `error.Interrupted`. A JIT-backed instance calls no
+callback: debug with `.engine = .interp`.
+
 ## Two embedding shapes
 
 **No imports** — `Engine.compile` → `Module.instantiate(.{})` →

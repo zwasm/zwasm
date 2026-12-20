@@ -19,6 +19,10 @@ const _api_instance = @import("../api/instance.zig");
 const _vec = @import("../api/vec.zig");
 const _parser = @import("../parse/parser.zig");
 const _hooks = @import("../runtime/hooks.zig");
+const _debug = @import("../runtime/debug.zig");
+const _vc = @import("value_conv.zig");
+const _zwasm = @import("../zwasm.zig");
+const Instance = @import("instance.zig").Instance;
 
 pub const Module = @import("module.zig").Module;
 
@@ -56,7 +60,10 @@ pub const Engine = struct {
     /// Release the engine, its backing store, and internal allocations.
     /// Modules + instances derived from it must be deinit'd first (reverse
     /// construction order; the `defer` idiom in the examples does this).
+    /// An attached debugger is freed first, with no callback (ADR-0240 D2);
+    /// a `deinit` from inside a call is misuse.
     pub fn deinit(self: *Engine) void {
+        if (comptime _debug.enabled) _debug.release(self.c_engine);
         _api_instance.wasm_store_delete(self.c_store);
         _api_instance.wasm_engine_delete(self.c_engine);
         self.alloc.free(self._alloc_witness);
@@ -133,6 +140,166 @@ pub const Engine = struct {
         self.c_engine.hooks.memory_growth_user_data = user_data;
     }
 
+    /// ADR-0240 — the interpreter debugger. Its types are declared in
+    /// `runtime/debug.zig`, and SemVer covers them through these methods.
+    /// Without `-Ddebugger` the types and methods stay declared and a call to
+    /// a method does not compile (D12); each method is an alias for an
+    /// `inline fn` stub there, so `std.testing.refAllDecls` still compiles.
+    pub const DebugSite = _debug.Site;
+    pub const DebugVerdict = _debug.Verdict;
+    pub const DebugCallbacks = _debug.Callbacks;
+    /// May grow.
+    pub const AttachDebuggerError = _debug.AttachError;
+
+    /// Attach a debugger to every interpreter instance of this Engine, from
+    /// the next entry into the interpreter on. Returns the session's token;
+    /// `error.DebuggerAttached` while another session is attached. Callbacks
+    /// run on the guest's thread while the guest is stopped, with less than
+    /// 128 KiB of native stack.
+    pub const attachDebugger = if (_debug.enabled) attachDebuggerOn else attachDebuggerOff;
+
+    /// End the session `token` names; any other token does nothing. From
+    /// inside a call it completes when the outermost call returns, but no
+    /// callback begins after this returns.
+    pub const detachDebugger = if (_debug.enabled) detachDebuggerOn else detachDebuggerOff;
+
+    // The reads below are for a callback to make, on the guest's thread.
+    // Frame 0 is the innermost; frames are counted across instances in call
+    // order, and a frame with no module offset is not counted. Their names
+    // are not under SemVer (ADR-0240 D7).
+
+    pub const debugFrameCount = if (_debug.enabled) debugFrameCountOn else debugFrameCountOff;
+    pub const debugFrame = if (_debug.enabled) debugFrameOn else debugFrameOff;
+    /// Local `index` of `frame`: its parameters first, then its declared locals.
+    pub const debugLocal = if (_debug.enabled) debugLocalOn else debugLocalOff;
+    /// The operand stack of `frame`, bottom first. The interpreter's slots
+    /// carry no type: a value of type T is in the low bits.
+    pub const debugOperandCount = if (_debug.enabled) debugOperandCountOn else debugOperandCountOff;
+    pub const debugOperand = if (_debug.enabled) debugOperandOn else debugOperandOff;
+    /// Memory 0 of the instance.
+    pub const debugMemory = if (_debug.enabled) debugMemoryOn else debugMemoryOff;
+    /// Global `index` in the instance's index space, imports first. Like an
+    /// operand, the slot carries no type.
+    pub const debugGlobal = if (_debug.enabled) debugGlobalOn else debugGlobalOff;
+    /// The bytes the instance's module was made from (ADR-0240 D5).
+    pub const debugModuleBytes = if (_debug.enabled) debugModuleBytesOn else debugModuleBytesOff;
+
+    /// An instance a read names: one on the chain, by the id a `DebugSite`
+    /// carries, or any interpreter instance the embedder holds.
+    pub const DebugInstance = union(enum) {
+        id: u64,
+        instance: *const Instance,
+    };
+
+    fn attachDebuggerOn(self: *Engine, ctx: ?*anyopaque, callbacks: DebugCallbacks) AttachDebuggerError!u64 {
+        return _debug.attach(self.c_engine, self.alloc, ctx, callbacks);
+    }
+
+    fn detachDebuggerOn(self: *Engine, token: u64) void {
+        _debug.detach(self.c_engine, token);
+    }
+
+    fn debugFrameCountOn(self: *Engine) u32 {
+        const d = self.c_engine.debugger orelse return 0;
+        return _debug.frameCount(d);
+    }
+
+    fn debugFrameOn(self: *Engine, frame: u32) ?DebugSite {
+        const ref = self.debugFrameRef(frame) orelse return null;
+        return ref.site();
+    }
+
+    fn debugLocalOn(self: *Engine, frame: u32, index: u32) ?_zwasm.Value {
+        const ref = self.debugFrameRef(frame) orelse return null;
+        const l = ref.local(index) orelse return null;
+        return _vc.runtimeToZwasm(l.value, l.type);
+    }
+
+    fn debugOperandCountOn(self: *Engine, frame: u32) ?u32 {
+        const ref = self.debugFrameRef(frame) orelse return null;
+        return @intCast(ref.operands().len);
+    }
+
+    fn debugOperandOn(self: *Engine, frame: u32, index: u32) ?u128 {
+        const ref = self.debugFrameRef(frame) orelse return null;
+        const ops = ref.operands();
+        if (index >= ops.len) return null;
+        return ops[index].bits128;
+    }
+
+    fn debugMemoryOn(self: *Engine, which: DebugInstance) ?[]u8 {
+        const rt = self.debugRuntime(which) orelse return null;
+        // An imported memory's descriptor is the exporter's, which a grow
+        // updates; `rt.memory` is this instance's cached slice of it, which a
+        // grow by another instance leaves stale (#832).
+        return if (rt.memories.len > 0) rt.memories[0].bytes else rt.memory;
+    }
+
+    fn debugGlobalOn(self: *Engine, which: DebugInstance, index: u32) ?u128 {
+        const rt = self.debugRuntime(which) orelse return null;
+        if (index >= rt.globals.len) return null;
+        return rt.globals[index].bits128;
+    }
+
+    fn debugModuleBytesOn(self: *Engine, which: DebugInstance) ?[]const u8 {
+        return switch (which) {
+            .instance => |i| i.handle.module_bytes,
+            .id => |id| blk: {
+                const rt = self.debugRuntime(which) orelse break :blk null;
+                const inst: *const _api_instance.Instance = @ptrCast(@alignCast(rt.instance orelse break :blk null));
+                std.debug.assert(inst.id == id);
+                break :blk inst.module_bytes;
+            },
+        };
+    }
+
+    fn debugFrameRef(self: *Engine, frame: u32) ?_debug.FrameRef {
+        const d = self.c_engine.debugger orelse return null;
+        return _debug.frameAt(d, frame);
+    }
+
+    fn debugRuntime(self: *Engine, which: DebugInstance) ?*@import("../runtime/runtime.zig").Runtime {
+        return switch (which) {
+            .instance => |i| i.handle.runtime,
+            .id => |id| _debug.runtimeOnChain(self.c_engine.debugger orelse return null, id),
+        };
+    }
+
+    // The stubs for a build without `-Ddebugger`: an `inline fn` body is
+    // analysed only where it is called, so naming the method compiles and
+    // calling it fails with this message.
+    const off_msg = "zwasm was built without -Ddebugger (ADR-0240)";
+    inline fn attachDebuggerOff(_: *Engine, _: ?*anyopaque, _: DebugCallbacks) AttachDebuggerError!u64 {
+        @compileError(off_msg);
+    }
+    inline fn detachDebuggerOff(_: *Engine, _: u64) void {
+        @compileError(off_msg);
+    }
+    inline fn debugFrameCountOff(_: *Engine) u32 {
+        @compileError(off_msg);
+    }
+    inline fn debugFrameOff(_: *Engine, _: u32) ?DebugSite {
+        @compileError(off_msg);
+    }
+    inline fn debugLocalOff(_: *Engine, _: u32, _: u32) ?_zwasm.Value {
+        @compileError(off_msg);
+    }
+    inline fn debugOperandCountOff(_: *Engine, _: u32) ?u32 {
+        @compileError(off_msg);
+    }
+    inline fn debugOperandOff(_: *Engine, _: u32, _: u32) ?u128 {
+        @compileError(off_msg);
+    }
+    inline fn debugMemoryOff(_: *Engine, _: DebugInstance) ?[]u8 {
+        @compileError(off_msg);
+    }
+    inline fn debugGlobalOff(_: *Engine, _: DebugInstance, _: u32) ?u128 {
+        @compileError(off_msg);
+    }
+    inline fn debugModuleBytesOff(_: *Engine, _: DebugInstance) ?[]const u8 {
+        @compileError(off_msg);
+    }
+
     /// Convenience factory for a `Linker` bound to this engine —
     /// `eng.linker()` reads cleaner than `Linker.init(&eng)` and matches
     /// the embedding examples in `docs/zig_api_design.md`. The caller owns
@@ -143,6 +310,12 @@ pub const Engine = struct {
 };
 
 const testing = std.testing;
+
+test "Engine: every declaration compiles, with or without -Ddebugger (ADR-0240 D12)" {
+    // Without the option the debugger's methods are `inline fn` stubs whose
+    // body is a `@compileError`; naming them must still compile.
+    testing.refAllDecls(Engine);
+}
 
 test "Engine.linker(): factory binds a Linker to this engine" {
     var eng = try Engine.init(testing.allocator, .{});

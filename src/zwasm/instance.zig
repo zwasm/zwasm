@@ -17,6 +17,7 @@ const _api_instance = @import("../api/instance.zig");
 const _runtime_value = @import("../runtime/value.zig");
 const _runtime_trap = @import("../runtime/trap.zig");
 const _trap_trace = @import("../interp/trap_trace.zig");
+const _debug = @import("../runtime/debug.zig");
 const _zir = @import("../ir/zir.zig");
 const _runner = @import("../engine/runner.zig"); // ADR-0200 JIT engine (Zone 2)
 const _trap_surface = @import("../api/trap_surface.zig"); // JIT trap_kind → TrapKind
@@ -336,7 +337,9 @@ pub const Instance = struct {
         const nested_entry = store.wasi_call_depth > 0;
         _api_instance.clearWasiExitStatus(store);
         store.wasi_call_depth +|= 1;
+        _debug.enterCall(store.engine);
         defer {
+            _debug.exitCall(store.engine);
             store.wasi_call_depth -|= 1;
             if (nested_entry) _api_instance.clearWasiExitStatus(store);
         }

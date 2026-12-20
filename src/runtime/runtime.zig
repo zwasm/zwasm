@@ -55,6 +55,7 @@ pub const Value = value_mod.Value;
 pub const FuncEntity = @import("instance/func.zig").FuncEntity;
 
 pub const Trap = trap_mod.Trap;
+pub const debug = @import("debug.zig");
 
 pub const Frame = frame_mod.Frame;
 pub const Label = frame_mod.Label;
@@ -152,7 +153,8 @@ pub const Runtime = struct {
     /// `Instance`, erased as `?*anyopaque`; `hookSite` casts it back.
     /// Used by §9.6 / 6.K.3 cross-module dispatch to recover the source
     /// instance from a FuncEntity's runtime back-ref. Not consulted on
-    /// the hot path.
+    /// the hot path, except in a `-Ddebugger` build, where `dispatch.run`
+    /// reads it on every entry (`debug.attachedTo`, ADR-0240 D3).
     instance: ?*anyopaque = null,
     /// Linear-memory bytes for memory 0 (legacy single-memory
     /// shortcut). Pointer-alias of `memories[0].bytes` once
