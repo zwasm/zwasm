@@ -91,9 +91,10 @@ pub fn build(b: *std.Build) void {
     // of a 1.9 MB ReleaseFast binary, measured at ADR-0182) via the same
     // comptime fences that read `enable_component`.
     const enable_component = @backingInt(wasi_level) >= @backingInt(WasiLevel.p2);
-    // ADR-0193 P3 — the P3/async host (component_wasi_p3.zig + component/async.zig)
-    // compiles only at `wasi_level >= .p3`, the default. `-Dwasi=p2` opts out of
-    // async — a p2 build emits zero p3-async symbols (DCE-assertable).
+    // ADR-0193 P3 — the async driver (component_wasi_p3.zig) and `zwasm serve`
+    // compile only at `wasi_level >= .p3`, the default. A `-Dwasi=p2` build refuses
+    // an async entry; it still carries component/async.zig and the WASI 0.3 host
+    // functions (ADR-0193 revision 2026-12-21, #776).
     const enable_wasi_p3 = @backingInt(wasi_level) >= @backingInt(WasiLevel.p3);
 
     const options = b.addOptions();
