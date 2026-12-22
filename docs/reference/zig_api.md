@@ -19,6 +19,12 @@ exe.root_module.addImport("zwasm", zw.module("zwasm"));
 `@import("zwasm")` then exposes everything below. zwasm links libc (its
 Engine carries a C allocator path).
 
+zwasm's outgoing `wasi:http` client sends `http` only. Zig reads `std_options`
+from your executable's root file, so dropping std's TLS client is yours to set
+there: `pub const std_options: std.Options = .{ .http_disable_tls = true };`.
+It applies to the whole program: set it only if nothing else in it uses
+`std.http.Client` over `https`, which then reaches `unreachable`.
+
 SemVer (see the [CHANGELOG](../../CHANGELOG.md)) covers the facade:
 `Engine`, `Module`, `Instance`, `Linker` and the other types this page lists,
 with the types, error sets, and options reached through them. A type a facade

@@ -44,6 +44,15 @@ const std = @import("std");
 const build_options = @import("build_options");
 const zwasm = @import("zwasm");
 
+/// The outgoing `wasi:http` client sends `http` only (`httpSendable`), so std's
+/// TLS client is dead code here; std reads this from the root file (#836).
+pub const std_options: std.Options = .{ .http_disable_tls = true };
+comptime {
+    // A test binary's root is the test runner, whose `std_options` this is not.
+    if (!@import("builtin").is_test and !std.http.Client.disable_tls)
+        @compileError("src/cli/main.zig: std_options must set .http_disable_tls = true; the wasi:http client sends http only (#836)");
+}
+
 const cli_run = zwasm.cli.run;
 const cli_cache = zwasm.cli.cache;
 const cli_compile = zwasm.cli.compile;

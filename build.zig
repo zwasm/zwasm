@@ -1450,6 +1450,26 @@ pub fn build(b: *std.Build) void {
     const test_cli_serve_step = b.step("test-cli-serve", "Serve each vendored wasi:http/service component with `zwasm serve`, send its manifest's requests over HTTP and require the responses, a clean SIGINT stop, and the refusals (issue #688)");
     if (enable_wasi_p3) test_cli_serve_step.dependOn(&run_cli_serve.step);
 
+    // `zig build test-cli-http-client` — #836: the CLI's outgoing wasi:http
+    // client, built with `http_disable_tls`, completes an `http` exchange and
+    // never asks std for TLS. Unit tests do not see the CLI's `std_options`.
+    const cli_http_client_mod = createSanitizedModule(b, sanitize_opts, .{
+        .root_source_file = b.path("test/runners/http_client_cli_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_http_client_mod.addImport("spawned_cli", spawned_cli_mod);
+    const cli_http_client_exe = b.addExecutable(.{
+        .name = "zwasm-cli-http-client",
+        .root_module = cli_http_client_mod,
+    });
+    const run_cli_http_client = b.addRunArtifact(cli_http_client_exe);
+    run_cli_http_client.addArtifactArg(exe_rs); // the CLI under test (ADR-0177 floor)
+    run_cli_http_client.addArg(pathFromRoot(b, "test/component/wasip2_http/http-get.wasm"));
+    run_cli_http_client.has_side_effects = true;
+    const test_cli_http_client_step = b.step("test-cli-http-client", "Run the wasi:http@0.2 client guest through `zwasm run` and require an http GET to complete, a 3xx to https to reach the guest unfollowed, and an https request to be refused (#836)");
+    if (enable_component) test_cli_http_client_step.dependOn(&run_cli_http_client.step);
+
     // `zig build test-cli-invalid-module` — issue #233: `zwasm run` (both
     // drivers) and `zwasm compile` refuse the same invalid module with the
     // same reason on stderr, whether the front-end validator or the JIT's own
@@ -1980,6 +2000,7 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(&run_cli_default_entry.step); // issue #220 default-entry parity across the two run drivers
     if (enable_component) test_all_step.dependOn(&run_cli_component_entry.step); // issue #622 a component's entry by name, --invoke by WIT type
     if (enable_wasi_p3) test_all_step.dependOn(&run_cli_serve.step); // issue #688 zwasm serve answers a wasi:http/service component over HTTP
+    if (enable_component) test_all_step.dependOn(&run_cli_http_client.step); // #836 the http client in the CLI built without TLS
     test_all_step.dependOn(&run_cli_invalid_module.step); // issue #233 the same verdict from run, run --engine=jit and compile
     test_all_step.dependOn(&run_cli_usage.step); // issues #236 / #232 run's options: unknown = exit 2, `--` ends them
     test_all_step.dependOn(&run_catch_matrix.step); // #369 catch clause x label shapes, interp vs JIT
