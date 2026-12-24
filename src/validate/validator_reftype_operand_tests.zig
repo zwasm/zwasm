@@ -138,3 +138,40 @@ test "validate: ref.cast on a polymorphic operand pushes its target type (#753)"
     //   block (result (ref i31)) unreachable ; ref.cast (ref i31) end ; drop ; end
     try check(ValType.i32, &.{ 0x02, 0x64, 0x6C, 0x00, 0xFB, 0x16, 0x6C, 0x0B, 0x1A, 0x0B });
 }
+
+test "validate: ref.as_non_null and br_on_null on a polymorphic operand push a reference (#753)" {
+    // `op` is followed by an instruction that takes an i32, then by ones that
+    // take a reference of some type.
+    inline for (.{ [_]u8{0xD4}, [_]u8{ 0xD5, 0x00 } }) |op| {
+        //   unreachable ; op ; i32.eqz ; drop ; end
+        try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0x45, 0x1A, 0x0B })));
+        //   unreachable ; op ; i32.const 0 ; select ; drop ; end — an untyped
+        //   select takes no reference, as either operand.
+        try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0x41, 0x00, 0x1B, 0x1A, 0x0B })));
+        //   unreachable ; op ; i32.const 0 ; i32.const 0 ; select ; drop ; end
+        try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0x41, 0x00, 0x41, 0x00, 0x1B, 0x1A, 0x0B })));
+        //   unreachable ; op ; ref.is_null ; drop ; end
+        try check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0xD1, 0x1A, 0x0B }));
+        //   unreachable ; op ; call_ref $f ; end
+        try check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0x14, 0x02, 0x0B }));
+        //   unreachable ; op ; i32.const 0 ; array.get $a ; drop ; end
+        try check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0x41, 0x00, 0xFB, 0x0B, 0x01, 0x1A, 0x0B }));
+        //   unreachable ; op ; ref.as_non_null ; any.convert_extern ; drop ; end
+        try check(ValType.i32, &([_]u8{0x00} ++ op ++ [_]u8{ 0xD4, 0xFB, 0x1A, 0x1A, 0x0B }));
+    }
+    // At a block's end and at a branch, the reference is checked against the
+    // block's result type.
+    //   block (result t) unreachable ; ref.as_non_null end ; drop ; end
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &.{ 0x02, 0x7F, 0x00, 0xD4, 0x0B, 0x1A, 0x0B }));
+    try check(ValType.i32, &.{ 0x02, 0x64, 0x01, 0x00, 0xD4, 0x0B, 0x1A, 0x0B });
+    //   block (result t) unreachable ; ref.as_non_null ; i32.const 0 ; br_table 0 end ; drop ; end
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &.{ 0x02, 0x7F, 0x00, 0xD4, 0x41, 0x00, 0x0E, 0x00, 0x00, 0x0B, 0x1A, 0x0B }));
+    try check(ValType.i32, &.{ 0x02, 0x64, 0x01, 0x00, 0xD4, 0x41, 0x00, 0x0E, 0x00, 0x00, 0x0B, 0x1A, 0x0B });
+}
+
+test "validate: br_on_non_null on a polymorphic operand needs a label ending in a reference (#753)" {
+    //   block (result i32) unreachable ; br_on_non_null 0 ; i32.const 0 end ; drop ; end
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &.{ 0x02, 0x7F, 0x00, 0xD6, 0x00, 0x41, 0x00, 0x0B, 0x1A, 0x0B }));
+    //   block (result (ref $a)) unreachable ; br_on_non_null 0 ; unreachable end ; drop ; end
+    try check(ValType.i32, &.{ 0x02, 0x64, 0x01, 0x00, 0xD6, 0x00, 0x00, 0x0B, 0x1A, 0x0B });
+}

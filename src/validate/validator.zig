@@ -35,11 +35,14 @@ const ValType = zir.ValType;
 const FuncType = zir.FuncType;
 const BlockKind = zir.BlockKind;
 
-/// Either a concrete ValType, or `bot` (polymorphic-any) used during
-/// the unreachable-stack window per spec §3.3.5.
+/// Either a concrete ValType, or one of the bottom types used during
+/// the unreachable-stack window per spec §3.3.5: `bot` (polymorphic-any),
+/// or `bot_ref`, the spec's `(ref bot)` — a non-null reference whose heap
+/// type is unknown, which matches every reference type and nothing else.
 pub const TypeOrBot = union(enum) {
     known: ValType,
     bot,
+    bot_ref,
 };
 
 pub const Error = error{
@@ -815,15 +818,23 @@ pub const Validator = struct {
 
     // SIBLING-PUB: validator_simd.zig (per ADR-0083 extraction)
     pub fn pushType(self: *Validator, t: ValType) Error!void {
+        try self.pushOperand(.{ .known = t });
+    }
+
+    fn pushOperand(self: *Validator, operand: TypeOrBot) Error!void {
         if (self.operand_len == max_operand_stack) return Error.OperandStackOverflow;
-        self.operand_buf[self.operand_len] = .{ .known = t };
+        self.operand_buf[self.operand_len] = operand;
         self.operand_len += 1;
     }
 
-    fn pushBot(self: *Validator) Error!void {
-        if (self.operand_len == max_operand_stack) return Error.OperandStackOverflow;
-        self.operand_buf[self.operand_len] = .bot;
-        self.operand_len += 1;
+    /// Whether a popped or peeked operand may stand where `expected` is
+    /// required.
+    fn operandMatches(self: *const Validator, operand: TypeOrBot, expected: ValType) bool {
+        return switch (operand) {
+            .bot => true,
+            .bot_ref => expected.isRef(),
+            .known => |t| self.subtypeCtx(t, expected),
+        };
     }
 
     /// Pop one operand and assert it has the expected type. In an
@@ -835,20 +846,14 @@ pub const Validator = struct {
     /// - numeric / v128: must be identical (no subtyping)
     /// - ref types: `(ref ht)` (non-null) is a subtype of
     ///   `(ref null ht)` (nullable) — popping a non-null where
-    ///   nullable is expected is OK.  Heap type must still match
-    ///   exactly (full subtype lattice for heap types lands with
-    ///   10.G — for now only nullability flexibility).
+    ///   nullable is expected is OK.
     /// Wasm spec 3.0 §3.3.4 subtype rules.
     // SIBLING-PUB: validator_simd.zig (per ADR-0083 extraction)
     pub fn popExpect(self: *Validator, expected: ValType) Error!void {
         const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!self.subtypeCtx(t, expected)) {
-                self.mismatch = .{ .types = .{ .expected = expected, .found = t } };
-                return Error.StackTypeMismatch;
-            },
-        }
+        if (self.operandMatches(top, expected)) return;
+        if (top == .known) self.mismatch = .{ .types = .{ .expected = expected, .found = top.known } };
+        return Error.StackTypeMismatch;
     }
 
     pub fn valTypeIsSubtype(actual: ValType, expected: ValType) bool {
@@ -936,13 +941,9 @@ pub const Validator = struct {
     fn checkOperandsSubtypeOfLabel(self: *Validator, lt: BlockType) Error!void {
         switch (lt) {
             .empty => {},
-            .single => |t| switch (self.peekOperandFromTop(0)) {
-                .bot => {},
-                .known => |ot| if (!self.subtypeCtx(ot, t)) return Error.StackTypeMismatch,
-            },
-            .multi => |ts| for (ts, 0..) |t, k| switch (self.peekOperandFromTop(ts.len - 1 - k)) {
-                .bot => {},
-                .known => |ot| if (!self.subtypeCtx(ot, t)) return Error.StackTypeMismatch,
+            .single => |t| if (!self.operandMatches(self.peekOperandFromTop(0), t)) return Error.StackTypeMismatch,
+            .multi => |ts| for (ts, 0..) |t, k| {
+                if (!self.operandMatches(self.peekOperandFromTop(ts.len - 1 - k), t)) return Error.StackTypeMismatch;
             },
         }
     }
@@ -1913,7 +1914,7 @@ pub const Validator = struct {
         if (field.storage.isPacked()) return Error.PackedFieldAccess;
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             // Accept abstract struct/eq/any heads OR a concrete `(ref $t)`
             // whose typedef is a struct (struct.new now pushes concrete).
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
@@ -1929,7 +1930,7 @@ pub const Validator = struct {
         if (!field.storage.isPacked()) return Error.PackedFieldAccess;
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
         }
         try self.pushType(.i32);
@@ -1944,7 +1945,7 @@ pub const Validator = struct {
         try self.popExpect(field.storage.operandType());
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
         }
     }
@@ -1968,7 +1969,7 @@ pub const Validator = struct {
         try self.popExpect(.i32);
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
         }
         try self.pushType(ad.element.storage.operandType());
@@ -1983,7 +1984,7 @@ pub const Validator = struct {
         try self.popExpect(.i32);
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
         }
         try self.pushType(.i32);
@@ -1998,7 +1999,7 @@ pub const Validator = struct {
         try self.popExpect(.i32);
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
         }
     }
@@ -2014,7 +2015,7 @@ pub const Validator = struct {
         try self.popExpect(.i32); // idx
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
         }
     }
@@ -2031,7 +2032,7 @@ pub const Validator = struct {
     fn popArrayRef(self: *Validator) Error!void {
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
         }
     }
@@ -2170,7 +2171,7 @@ pub const Validator = struct {
         while (i < 2) : (i += 1) {
             const top = try self.popAny();
             switch (top) {
-                .bot => {},
+                .bot, .bot_ref => {},
                 .known => |t| if (!self.subtypeCtx(t, ValType.eqref)) return Error.StackTypeMismatch,
             }
         }
@@ -2410,7 +2411,7 @@ pub const Validator = struct {
     fn opRefIsNull(self: *Validator) Error!void {
         const top = try self.popAny();
         switch (top) {
-            .bot => {},
+            .bot, .bot_ref => {},
             .known => |t| if (!t.isRef()) {
                 self.mismatch = .{ .expected_ref = t };
                 return Error.StackTypeMismatch;
@@ -2421,41 +2422,27 @@ pub const Validator = struct {
 
     /// Wasm spec 3.0 §3.3.8.5 (function-references proposal):
     /// `ref.as_non_null` — pop reftype; if null, trap at runtime.
-    /// Statically, narrows `(ref null T)` to `(ref T)` — same Wasm
-    /// valtype here since v2.0 reftype catalogue does NOT yet
-    /// model the typed-ref nullability axis (the .funcref /
-    /// .externref enum is opaque to nullability). Push the same
-    /// reftype back. Validator surface preserves backward-compat
-    /// for legacy reftype callers; nullability tightening lands
-    /// at 10.G (WasmGC) where `(ref $sig)` typed refs need their
-    /// own typed-ref module per `phase10_design_plan_ja.md` §3.2.
+    /// Statically, narrows `(ref null T)` to `(ref T)`.
     fn opRefAsNonNull(self: *Validator) Error!void {
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {
-                // Unreachable/polymorphic stack: the result type is
-                // unknown, so stay polymorphic (.bot) rather than
-                // collapsing to a concrete funcref — else a typed
-                // downstream consumer (e.g. `call` expecting `(ref $t)`)
-                // mismatches the abstract funcref (ref_as_non_null.0
-                // func 6: `unreachable; ref.as_non_null; call 0`).
-                try self.pushBot();
-            },
+        try self.pushOperand(try self.popRefNonNull());
+    }
+
+    /// Pop a reference and return its non-null form, for the ops that narrow
+    /// one (ADR-0123 D2). As in the spec's validation algorithm (`pop_ref`),
+    /// a polymorphic operand yields `(ref bot)`: staying fully polymorphic
+    /// would let a non-reference consumer follow (#753), and naming a heap
+    /// type would refuse a consumer of another one (`unreachable;
+    /// ref.as_non_null; call 0` with a `(ref $t)` parameter,
+    /// ref_as_non_null.0 func 6).
+    fn popRefNonNull(self: *Validator) Error!TypeOrBot {
+        switch (try self.popAny()) {
+            .bot, .bot_ref => return .bot_ref,
             .known => |t| {
                 if (!t.isRef()) {
                     self.mismatch = .{ .expected_ref = t };
                     return Error.StackTypeMismatch;
                 }
-                // ADR-0123 D2 (cycle 93 / 10.R-valtype-widen Cycle 4):
-                // narrow the popped ref's `nullable` flag to false.
-                // `ref.as_non_null` traps at runtime on null; on the
-                // fall-through path the result is statically known
-                // non-null.
-                const narrowed: ValType = .{ .ref = .{
-                    .nullable = false,
-                    .heap_type = t.ref.heap_type,
-                } };
-                try self.pushType(narrowed);
+                return .{ .known = .{ .ref = .{ .nullable = false, .heap_type = t.ref.heap_type } } };
             },
         }
     }
@@ -2467,30 +2454,12 @@ pub const Validator = struct {
     /// the fall-through path. Stack effect: precondition
     /// `[t1*, reftype]` where label l takes `[t1*]`; postcondition
     /// (fall-through) `[t1*, reftype]` (reftype narrowed to
-    /// non-null, but v2.0 catalogue can't express the narrowing).
-    /// Branch path destination expects `[t1*]`.
+    /// non-null). Branch path destination expects `[t1*]`.
     fn opBrOnNull(self: *Validator) Error!void {
         const depth = try leb128.readUleb128(u32, self.body, &self.pos);
         // Pop reftype first (it's the topmost value, the null-test
-        // condition that the branch consumes). A `.bot` operand
-        // (unreachable region) must STAY `.bot` through the
-        // fall-through push below: materialising it as `.funcref`
-        // plants a concrete ref the region never had, which a
-        // downstream consumer with a real expectation — call_ref's
-        // `(ref null typeidx)` callee — then rejects
-        // (`(call_ref $t (br_on_null $l (unreachable)))`,
-        // function-references/br_on_null).
-        const top = try self.popAny();
-        const reftype: ?ValType = switch (top) {
-            .bot => null,
-            .known => |t| blk: {
-                if (!t.isRef()) {
-                    self.mismatch = .{ .expected_ref = t };
-                    return Error.StackTypeMismatch;
-                }
-                break :blk t;
-            },
-        };
+        // condition that the branch consumes).
+        const narrowed = try self.popRefNonNull();
         // Resolve target label; verify stack carries label's types.
         const target = self.frameAt(depth) orelse return Error.InvalidBranchDepth;
         const lt = target.labelType();
@@ -2506,14 +2475,7 @@ pub const Validator = struct {
         // non-null (the branch only fires when the ref IS null, so
         // post-branch the value must be non-null). Branch-target
         // path still receives the original ref kind via label_types.
-        if (reftype) |rt| {
-            try self.pushType(.{ .ref = .{
-                .nullable = false,
-                .heap_type = rt.ref.heap_type,
-            } });
-        } else {
-            try self.pushBot();
-        }
+        try self.pushOperand(narrowed);
     }
 
     /// Wasm spec 3.0 §3.3.8.7 (function-references proposal):
@@ -2525,47 +2487,26 @@ pub const Validator = struct {
     /// prefix on stack. Stack effect: precondition
     /// `[t1*, reftype]` where label l takes `[t1*, reftype]`;
     /// postcondition (fall-through) `[t1*]` (ref consumed).
-    /// Branch path destination expects `[t1*, reftype]` (non-null
-    /// narrowed, but v2.0 catalogue can't express the narrowing).
+    /// Branch path destination expects `[t1*, reftype]` (reftype
+    /// narrowed to non-null).
     fn opBrOnNonNull(self: *Validator) Error!void {
         const depth = try leb128.readUleb128(u32, self.body, &self.pos);
-        const top = try self.popAny();
-        // Unreachable/polymorphic stack: the popped ref type is unknown
-        // and unifies with whatever ref the label expects, so the ref↔
-        // label subtype checks below are skipped (br_on_non_null.0 func
-        // 6: `block (result (ref 0)); unreachable; br_on_non_null 0`).
-        const is_bot = (top == .bot);
-        const reftype: ValType = switch (top) {
-            .bot => .funcref, // polymorphic; pick any reftype
-            .known => |t| blk: {
-                if (!t.isRef()) {
-                    self.mismatch = .{ .expected_ref = t };
-                    return Error.StackTypeMismatch;
-                }
-                break :blk t;
-            },
-        };
+        const narrowed = try self.popRefNonNull();
         const target = self.frameAt(depth) orelse return Error.InvalidBranchDepth;
         const lt = target.labelType();
         // Label l must take [t1*, (ref ht)] where the popped
         // reftype is (ref null ht). The branch only fires when the
         // ref is non-null at runtime — so the narrowed (non-null)
         // form is what flows to the label. Per Wasm 3.0 §3.3.10.9.
-        const narrowed_ref: ValType = if (reftype.isRef()) .{ .ref = .{
-            .nullable = false,
-            .heap_type = reftype.ref.heap_type,
-        } } else reftype;
         switch (lt) {
             .empty => return Error.StackTypeMismatch,
             .single => |t| {
-                if (!is_bot and !self.subtypeCtx(narrowed_ref, t)) {
-                    return Error.StackTypeMismatch;
-                }
+                if (!self.operandMatches(narrowed, t)) return Error.StackTypeMismatch;
                 // Prefix is empty; no further pop/push.
             },
             .multi => |ts| {
                 if (ts.len == 0) return Error.StackTypeMismatch;
-                if (!is_bot and !self.subtypeCtx(narrowed_ref, ts[ts.len - 1])) return Error.StackTypeMismatch;
+                if (!self.operandMatches(narrowed, ts[ts.len - 1])) return Error.StackTypeMismatch;
                 const prefix = ts[0 .. ts.len - 1];
                 var i: usize = prefix.len;
                 while (i > 0) {
@@ -2977,16 +2918,20 @@ pub const Validator = struct {
         switch (a) {
             .known => |ka| if (!isNumeric(ka)) return Error.StackTypeMismatch,
             .bot => {},
+            .bot_ref => return Error.StackTypeMismatch,
         }
         switch (b) {
             .known => |kb| if (!isNumeric(kb)) return Error.StackTypeMismatch,
             .bot => {},
+            .bot_ref => return Error.StackTypeMismatch,
         }
         const result: TypeOrBot = blk: {
             switch (a) {
                 .bot => break :blk b,
+                .bot_ref => unreachable, // refused above
                 .known => |ka| switch (b) {
                     .bot => break :blk a,
+                    .bot_ref => unreachable, // refused above
                     .known => |kb| {
                         if (!ka.eql(kb)) return Error.StackTypeMismatch;
                         break :blk a;
@@ -2994,10 +2939,7 @@ pub const Validator = struct {
                 },
             }
         };
-        switch (result) {
-            .known => |t| try self.pushType(t),
-            .bot => try self.pushBot(),
-        }
+        try self.pushOperand(result);
         // D-115 d-39: emit the resolved valtype byte for the lower /
         // emit pipeline. Polymorphic-bottom (only reachable in dead
         // code after `unreachable` / `br`) resolves to 0x7F i32 — the
@@ -3007,6 +2949,7 @@ pub const Validator = struct {
             const byte: u8 = switch (result) {
                 .known => |t| valTypeByte(t),
                 .bot => 0x7F,
+                .bot_ref => unreachable, // refused above
             };
             try list.append(self.out_allocator.?, byte);
         }
@@ -3270,23 +3213,12 @@ pub const Validator = struct {
         switch (end) {
             .empty => {},
             .single => |t| {
-                if (have == 1) {
-                    const top = self.operand_buf[frame.height];
-                    switch (top) {
-                        .bot => {},
-                        .known => |k| if (!self.subtypeCtx(k, t)) return Error.StackTypeMismatch,
-                    }
-                }
+                if (have == 1 and !self.operandMatches(self.operand_buf[frame.height], t)) return Error.StackTypeMismatch;
             },
             .multi => |ts| {
                 var i: usize = 0;
                 while (i < have) : (i += 1) {
-                    const slot = self.operand_buf[frame.height + i];
-                    const expected_t = ts[offset + i];
-                    switch (slot) {
-                        .bot => {},
-                        .known => |k| if (!self.subtypeCtx(k, expected_t)) return Error.StackTypeMismatch,
-                    }
+                    if (!self.operandMatches(self.operand_buf[frame.height + i], ts[offset + i])) return Error.StackTypeMismatch;
                 }
             },
         }
