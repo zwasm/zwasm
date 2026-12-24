@@ -1040,7 +1040,7 @@ test "validate: typed (ref N) from ref.func is a subtype of funcref (global.set)
 test "validate: ref.as_non_null in unreachable code stays polymorphic (satisfies typed-ref call)" {
     // ref_as_non_null.0 func 6: `unreachable; ref.as_non_null; call 0`
     // where call 0's param is (ref 0). After `unreachable` the stack is
-    // polymorphic; ref.as_non_null must push .bot (not a concrete
+    // polymorphic; ref.as_non_null must push .bot_ref (not a concrete
     // funcref), else funcref mismatches the (ref 0) param.
     //   func 0 : type 0 = ((ref 0)) -> i32  (call target)
     const ref0: ValType = .{ .ref = .{ .nullable = false, .heap_type = .{ .concrete = 0 } } };
@@ -1077,8 +1077,7 @@ test "validate: ref.as_non_null in unreachable code stays polymorphic (satisfies
 test "validate: br_on_non_null to a concrete (ref N) label in unreachable code" {
     // br_on_non_null.0 func 6: `block (result (ref 0)); unreachable;
     // br_on_non_null 0; ...`. After `unreachable` the popped ref is
-    // polymorphic and must unify with the label's concrete (ref 0)
-    // type — the ref↔label subtype check is skipped, not failed.
+    // `.bot_ref`, which must match the label's concrete (ref 0) type.
     const mod_types = [_]FuncType{.{ .params = &.{}, .results = &.{} }};
     //   0x02 0x64 0x00  block (result (ref 0))
     //   0x00            unreachable
@@ -2588,7 +2587,7 @@ test "validate: call_ref / return_call_ref accept a typed (ref null $t) callee" 
 test "validate: call_ref / return_call_ref callee stays polymorphic through br_on_null (#249 guard)" {
     // `(call_ref $t (br_on_null $l (unreachable)))` is spec-valid: the
     // popped operand is `.bot`, and br_on_null's fall-through push must
-    // keep it `.bot`. Materialising it as `.funcref` makes the
+    // be `.bot_ref`. Materialising it as `.funcref` makes the
     // `(ref null $t)` callee check reject this shape (funcref is the
     // SUPERtype of `(ref null $t)`) — the regression the 2026-08-22
     // prototype hit on function-references/br_on_null.
