@@ -1843,9 +1843,7 @@ pub const Validator = struct {
     /// `(ref ht)` (non-null) or `(ref null ht)` (nullable). The target
     /// type — not the wider operand — is what flows on; a block result
     /// like `(result (ref null $t))` fed by `(ref.cast (ref $t) …)`
-    /// requires this narrowing (gc/type-subtyping.17). `null` heap-type
-    /// byte (multi-byte index, not stored by lower) falls back to the
-    /// operand type.
+    /// requires this narrowing (gc/type-subtyping.17).
     fn opRefCast(self: *Validator, nullable: bool) Error!void {
         // D-453: the heap_type is an SLEB128 (concrete idx ≥ 64 is multi-
         // byte). `readTypedRef` decodes the full immediate AND yields the
@@ -1853,18 +1851,10 @@ pub const Validator = struct {
         // and concrete (idx ≥ 64) targets — replacing the byte-wide
         // `castTargetType`.
         const target = init_expr.readTypedRef(self.body, &self.pos, nullable) catch return Error.BadValType;
-        const top = try self.popAny();
-        switch (top) {
-            .bot => try self.pushBot(),
-            .known => |t| {
-                const want = self.hierarchyTop(target.ref.heap_type);
-                if (!self.subtypeCtx(t, want)) {
-                    self.mismatch = .{ .types = .{ .expected = want, .found = t } };
-                    return Error.StackTypeMismatch;
-                }
-                try self.pushType(target);
-            },
-        }
+        try self.popExpect(self.hierarchyTop(target.ref.heap_type));
+        // The target follows whatever the operand was, a polymorphic one
+        // included (#753).
+        try self.pushType(target);
     }
 
     /// Wasm spec 3.0 §3.3.5.6.1 — `struct.new typeidx` /

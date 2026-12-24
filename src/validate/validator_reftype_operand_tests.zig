@@ -116,3 +116,25 @@ test "validate: a cast's operand in an unreachable region stays polymorphic (#32
     const body = [_]u8{ 0x00, 0xFB, 0x16, 0x6C, 0x1A, 0x00, 0xFB, 0x0F, 0x1A, 0x00, 0x0A, 0x0B };
     try check(ValType.i32, &body);
 }
+
+test "validate: ref.cast on a polymorphic operand pushes its target type (#753)" {
+    //   unreachable ; ref.cast (ref i31) ; i32.eqz ; drop ; end
+    const body_i31 = [_]u8{ 0x00, 0xFB, 0x16, 0x6C, 0x45, 0x1A, 0x0B };
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &body_i31));
+    //   unreachable ; ref.cast (ref null i31) ; i32.eqz ; drop ; end
+    const body_null = [_]u8{ 0x00, 0xFB, 0x17, 0x6C, 0x45, 0x1A, 0x0B };
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &body_null));
+    //   unreachable ; ref.cast (ref $a) ; i31.get_s ; drop ; end
+    const body_a = [_]u8{ 0x00, 0xFB, 0x16, 0x01, 0xFB, 0x1D, 0x1A, 0x0B };
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &body_a));
+    //   unreachable ; ref.cast (ref $a) ; array.len ; drop ; end
+    try check(ValType.i32, &.{ 0x00, 0xFB, 0x16, 0x01, 0xFB, 0x0F, 0x1A, 0x0B });
+
+    // The target's nullability is kept: only the non-null cast yields a
+    // `(ref i31)` result.
+    //   block (result (ref i31)) unreachable ; ref.cast (ref null i31) end ; drop ; end
+    const block_null = [_]u8{ 0x02, 0x64, 0x6C, 0x00, 0xFB, 0x17, 0x6C, 0x0B, 0x1A, 0x0B };
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.i32, &block_null));
+    //   block (result (ref i31)) unreachable ; ref.cast (ref i31) end ; drop ; end
+    try check(ValType.i32, &.{ 0x02, 0x64, 0x6C, 0x00, 0xFB, 0x16, 0x6C, 0x0B, 0x1A, 0x0B });
+}
