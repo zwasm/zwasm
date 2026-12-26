@@ -19,6 +19,7 @@
 #                                              run covers one arch)
 #   - `check_runner_dbg_init --gate`          (ci_gate.sh core, every leg)
 #   - `zig build test -Doptimize=ReleaseSafe` (ci_gate.sh, Linux + Windows legs)
+#   - `zig build test -Dtarget=x86_64-linux-musl` (ci_gate.sh, x86_64-linux leg)
 #   - `zig build run-rust-host`               (ci_gate.sh, Linux leg)
 #   - `check_debugger_absent.sh`              (ci_gate.sh core, Linux legs)
 #   - `zig build test-wasi-p1-official`       (a leg step outside ci_gate.sh;

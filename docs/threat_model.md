@@ -190,7 +190,7 @@ particular:
   when a guest you do not trust can use `wasi:http`: no zwasm limit covers the
   bodies the host holds (#761).
 - **Give the runtime the stack it needs.** A thread under 1 MiB of stack can
-  die before any wasm runs (#532, #534); on musl, see #533.
+  die before any wasm runs (#532, #534).
 - **Treat `.cwasm` files and the cache directory as executables.**
 - **Separate guests of different trust into different processes** where a side
   channel between them matters.

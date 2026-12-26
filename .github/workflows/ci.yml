@@ -331,6 +331,9 @@ jobs:
             # (the critical path) to absorb a second optimised build; the
             # numbers are on the block in ci_gate.sh.
             releasesafe_unit: true
+            # #533 — the unit tests built for x86_64-linux-musl, on every PR.
+            # The only leg that compiles the non-glibc Linux code; ~140 s.
+            musl_unit: true
           - name: aarch64-linux
             runs-on: ubuntu-24.04-arm
             zig-dir: zig-aarch64-linux-0.17.1
@@ -489,8 +492,9 @@ jobs:
       # and dominate wall-clock (~2.5-4.5 min/build on hosted runners), so they
       # run ONLY on the merge to `main` (push) — not on every PR / dispatch, which
       # get the core gate (fmt + test-all + the Linux-only rust-host + the
-      # ReleaseSafe unit tests on the `releasesafe_unit` rows; see ci_gate.sh's
-      # header). windows is always core. The push runs the core gate only when
+      # ReleaseSafe unit tests on the `releasesafe_unit` rows + the musl unit
+      # tests on the `musl_unit` row; see ci_gate.sh's header). windows is
+      # always core. The push runs the core gate only when
       # no queue run passed its commit (`detect`, #691), so a merged commit's
       # push run is normally the extended checks alone.
       - name: ci_gate.sh
@@ -500,6 +504,7 @@ jobs:
           ZWASM_CI_EXTENDED: ${{ (github.event_name == 'push' && matrix.extended) && '1' || '0' }}
           ZWASM_CI_JIT_RELEASESAFE: ${{ (github.event_name == 'push' && matrix.jit_releasesafe) && '1' || '0' }}
           ZWASM_CI_RELEASESAFE_UNIT: ${{ matrix.releasesafe_unit && '1' || '0' }}
+          ZWASM_CI_MUSL_UNIT: ${{ matrix.musl_unit && '1' || '0' }}
           ZWASM_CI_DCE_NATIVE_ONLY: ${{ matrix.dce_native_only && '1' || '0' }}
         run: bash scripts/ci_gate.sh
 
