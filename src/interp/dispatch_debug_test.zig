@@ -51,7 +51,7 @@ fn runFunc(rt: *Runtime, table: *const DispatchTable, f: *const zir.ZirFunc) any
 
 /// What a test's callbacks saw. One at a time: the tests below share it.
 const Probe = struct {
-    var engine: runtime.Engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+    var engine: runtime.Engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
     // `run` finds the debugger through `rt.instance`, as for an instantiated
     // `Runtime` (`debug.attachedTo`).
     var store: runtime.Store = .{ .engine = &engine };
@@ -70,7 +70,7 @@ const Probe = struct {
     var backtrace_len: u32 = 0;
 
     fn reset() void {
-        engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+        engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
         token = 0;
         len = 0;
         trap_len = 0;

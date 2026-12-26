@@ -12,17 +12,15 @@
 /// `wasm_engine_t` — top-level configuration handle. Carries the
 /// allocator that backs every Store / Module / Instance that
 /// derive from it (so the C host can recover its allocator from
-/// any future `wasm_store_t` GC roots). The §9.3 / 3.3 binding uses
-/// `std.heap.c_allocator` so C hosts get malloc-equivalent
-/// lifetime; a future `zwasm.h` extension will let the host
-/// inject its own.
+/// any future `wasm_store_t` GC roots). `wasm_engine_new` binds
+/// `std.heap.c_allocator`; the Zig `Engine.init` binds its caller's.
 pub const Engine = extern struct {
-    /// Type-erased allocator pointer + vtable. Stored as two
-    /// `*anyopaque` so the layout is C-stable — Zig's
-    /// `std.mem.Allocator` is `extern struct { ptr: *anyopaque,
-    /// vtable: *const VTable }` so a memcpy / pointer cast
-    /// round-trips.
-    alloc_ptr: ?*anyopaque,
+    /// Type-erased allocator pointer + vtable. Stored as two erased
+    /// pointers because `std.mem.Allocator` is not `extern`;
+    /// `engineAllocator` rebuilds it. Not optional, as `Allocator.ptr` is
+    /// not: an allocator with no state (`c_allocator`, `page_allocator`)
+    /// sets it `undefined`, which a null check on the way back would read.
+    alloc_ptr: *anyopaque,
     alloc_vtable: ?*const anyopaque,
     /// Engine-owned `std.Io.Threaded` (ADR-0184). The C-ABI
     /// boundary cannot receive a Zig io token, so the engine

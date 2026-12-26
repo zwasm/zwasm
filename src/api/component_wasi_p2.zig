@@ -931,7 +931,7 @@ test "0.2 start-connect answers invalid-argument for each address form wasi:sock
         fn body(caller: *Caller, ctx: *WasiP2Ctx, mem: Memory, net: u32) anyerror!void {
 
             // A listener per family on loopback; the forms use the IPv4 one's port.
-            var listeners: [2]*p2sock.TcpSocket = undefined;
+            var listener_reps: [2]u32 = undefined;
             var ports: [2]u16 = undefined;
             for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
                 try p2CreateTcpSocket(caller, @intCast(i), 0);
@@ -941,8 +941,8 @@ test "0.2 start-connect answers invalid-argument for each address form wasi:sock
                 try p2TcpStartListen(caller, h, 16);
                 try p2TcpFinishListen(caller, h, 16);
                 try std.testing.expectEqual(@as(u8, 0), try mem.read(u8, 16));
-                listeners[i] = try ctxTcpSocket(ctx, try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, h));
-                ports[i] = (try listeners[i].localAddress()).getPort();
+                listener_reps[i] = try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, h);
+                ports[i] = (try (try ctxTcpSocket(ctx, listener_reps[i])).localAddress()).getPort();
             }
 
             var all_refused = true;
@@ -960,7 +960,7 @@ test "0.2 start-connect answers invalid-argument for each address form wasi:sock
             try std.testing.expect(all_refused);
             // A connect completes before start-connect returns, so one that got
             // through would be queued for accept now.
-            try std.testing.expect(!try listeners[0].ready(p2sock.POLL_IN));
+            try std.testing.expect(!try (try ctxTcpSocket(ctx, listener_reps[0])).ready(p2sock.POLL_IN));
 
             for ([_][]const u8{ "127.0.0.1", "::1" }, 0..) |form, i| {
                 try p2CreateTcpSocket(caller, @intCast(i), 0);

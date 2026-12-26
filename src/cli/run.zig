@@ -493,7 +493,8 @@ pub fn runComponentCaptured(
 ) !u8 {
     const component = @import("../api/component.zig");
     const Engine = @import("../zwasm/engine.zig").Engine;
-    var eng = try Engine.init(alloc, .{});
+    // The CLI's allocator is the checked one in a safe build; runtime state stays on malloc (#835).
+    var eng = try Engine.init(std.heap.c_allocator, .{});
     defer eng.deinit();
 
     var host = try wasi_host.Host.init(alloc);

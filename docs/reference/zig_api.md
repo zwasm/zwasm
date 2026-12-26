@@ -47,6 +47,14 @@ is not a breaking change; a new `NetworkTarget` variant is. The callback is
 asked after `allow_network` grants an operation, and `false` refuses it; its
 contract is the doc comment on `NetworkCheck`.
 
+## Allocation
+
+The runtime allocates from the allocator `Engine.init(alloc, .{})` takes: the
+engine's modules and instances, their GC heaps, traps and call buffers, and what
+`Caller.allocator()` returns. Linear memories with guard pages and JIT code are
+mapped from the OS instead, and the engine's internal `std.Io.Threaded` comes
+from `std.heap.c_allocator`.
+
 ## Types
 
 All values are `union(enum)` / `struct` re-exported from
@@ -56,7 +64,7 @@ lifetime.
 
 | Type             | Purpose                                | Key methods (see source)                                                                                                                                                                           |
 |------------------|----------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Engine`         | owns the allocator; parses + validates | `init(alloc, .{})` · `compile(bytes) → Module` · `deinit()`                                                                                                                                     |
+| `Engine`         | runtime allocator; parses + validates  | `init(alloc, .{})` · `compile(bytes) → Module` · `deinit()`                                                                                                                                     |
 | `Module`         | a validated module                     | `instantiate(.{}) → Instance` · `sectionCount()` · `deinit()`                                                                                                                                   |
 | `Instance`       | an instantiated module                 | `typedFunc(Sig, name)` · `invoke(name, args, results)` · `memory()` · `global(name)` · `table(name)` · `exportFuncSig(name)` · `deinit()`                                                    |
 | `TypedFunc(Sig)` | comptime-typed export handle           | `call(args_tuple) → Result` (multi-result via anon-struct return)                                                                                                                                 |
