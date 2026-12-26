@@ -1,4 +1,5 @@
-//! Tests for the pure const-expr sub-language in `validator_helpers.zig`.
+//! Tests for the pure const-expr sub-language and the type-section checks in
+//! `validator_helpers.zig`.
 //!
 //! Split from `validator_tests.zig` rather than raising that file's cap: these
 //! exercise the extracted helper module, not `Validator` state, so the sibling
@@ -8,6 +9,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const validator = @import("validator.zig");
+const helpers = @import("validator_helpers.zig");
 const sections = @import("../parse/sections.zig");
 const zir = @import("../ir/zir.zig");
 const ValType = zir.ValType;
@@ -233,4 +235,70 @@ test "validateConstExpr: ref.i31 takes an i32 and is a (ref i31) (#430)" {
     try testing.expectEqual(ok, try gcVerdict(&[_]u8{ 0x41, 0x01, 0xFB, 0x1C, 0x0B }, abstract(.eq, false)));
     try testing.expectEqual(invalid, try gcVerdict(&[_]u8{ 0x42, 0x01, 0xFB, 0x1C, 0x0B }, ValType.i31ref));
     try testing.expectEqual(invalid, try gcVerdict(&[_]u8{ 0x41, 0x01, 0xFB, 0x1C, 0x0B }, concrete(true, 0)));
+}
+
+/// Decode a type-section body and run `typeReferencesWellFounded` on it.
+fn wellFounded(body: []const u8) !bool {
+    var t = try sections.decodeTypes(testing.allocator, body);
+    defer t.deinit();
+    return helpers.typeReferencesWellFounded(testing.allocator, &t);
+}
+
+test "typeReferencesWellFounded: a reference past its own rec group is refused (ADR-0241 Decision 5)" {
+    // type 0 = (struct (field (ref null 1))), type 1 = (struct (field i32)): two groups.
+    try testing.expect(!try wellFounded(&.{ 0x02, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x01, 0x7f, 0x00 }));
+    // The same two types in the other order: the reference is to an earlier group.
+    try testing.expect(try wellFounded(&.{ 0x02, 0x5f, 0x01, 0x7f, 0x00, 0x5f, 0x01, 0x63, 0x00, 0x00 }));
+    // One rec group of both: a reference to a later member of its own group.
+    try testing.expect(try wellFounded(&.{ 0x01, 0x4e, 0x02, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x01, 0x7f, 0x00 }));
+    // A function parameter and an array element naming a later group.
+    try testing.expect(!try wellFounded(&.{ 0x02, 0x60, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x00 }));
+    try testing.expect(!try wellFounded(&.{ 0x02, 0x5e, 0x63, 0x01, 0x00, 0x5f, 0x00 }));
+    // An index past the section.
+    try testing.expect(!try wellFounded(&.{ 0x01, 0x5f, 0x01, 0x63, 0x05, 0x00 }));
+}
+
+/// A type section of `n` open empty structs, type k declaring type k-1 as its
+/// supertype: type n-1 is at depth n-1.
+fn chainBody(buf: []u8, n: u8) []const u8 {
+    std.debug.assert(n < 128); // one-byte LEB128 count and indices
+    var len: usize = 0;
+    buf[len] = n;
+    len += 1;
+    var k: u8 = 0;
+    while (k < n) : (k += 1) {
+        const ty: []const u8 = if (k == 0) &.{ 0x50, 0x00, 0x5f, 0x00 } else &.{ 0x50, 0x01, k - 1, 0x5f, 0x00 };
+        @memcpy(buf[len..][0..ty.len], ty);
+        len += ty.len;
+    }
+    return buf[0..len];
+}
+
+test "typeReferencesWellFounded: a supertype chain 63 deep is accepted, 64 refused (ADR-0241 Decision 5)" {
+    var buf: [1 + 5 * 127]u8 = undefined;
+    try testing.expect(try wellFounded(chainBody(&buf, helpers.max_subtyping_depth + 1)));
+    try testing.expect(!try wellFounded(chainBody(&buf, helpers.max_subtyping_depth + 2)));
+
+    // validateTypeSection applies the same limit, after which the chain conforms.
+    var t = try sections.decodeTypes(testing.allocator, chainBody(&buf, helpers.max_subtyping_depth + 1));
+    defer t.deinit();
+    try testing.expect(try validator.validateTypeSection(testing.allocator, &t));
+    var deep = try sections.decodeTypes(testing.allocator, chainBody(&buf, helpers.max_subtyping_depth + 2));
+    defer deep.deinit();
+    try testing.expect(!try validator.validateTypeSection(testing.allocator, &deep));
+}
+
+test "typeReferencesWellFounded: two supertypes, or a supertype not earlier, are refused" {
+    // type 1 declares types 0 and 0 as supertypes.
+    try testing.expect(!try wellFounded(&.{ 0x02, 0x50, 0x00, 0x5f, 0x00, 0x50, 0x02, 0x00, 0x00, 0x5f, 0x00 }));
+    // type 0 declares type 1, in its own rec group, as its supertype.
+    try testing.expect(!try wellFounded(&.{ 0x01, 0x4e, 0x02, 0x50, 0x01, 0x01, 0x5f, 0x00, 0x50, 0x00, 0x5f, 0x00 }));
+}
+
+test "typeReferencesWellFounded: running out of memory is an error, not a verdict" {
+    var t = try sections.decodeTypes(testing.allocator, &.{ 0x01, 0x5f, 0x00 });
+    defer t.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, helpers.typeReferencesWellFounded(failing.allocator(), &t));
+    try testing.expectError(error.OutOfMemory, validator.validateTypeSection(failing.allocator(), &t));
 }

@@ -2518,14 +2518,14 @@ test "validateTypeSection: accepts conformant sub, rejects finality/structural/b
         var sup = [_][]const u32{ &.{}, &super0 };
         var fin = [_]bool{ false, true };
         const t: sections.Types = .{ .arena = undefined, .items = &items, .kinds = &kinds, .struct_defs = &sdefs, .array_defs = &adefs, .supertypes = &sup, .finals = &fin };
-        try testing.expect(validator.validateTypeSection(&t));
+        try testing.expect(try validator.validateTypeSection(testing.allocator, &t));
     }
     // Finality: type0 is final → extending it is invalid (even though structure conforms).
     {
         var sup = [_][]const u32{ &.{}, &super0 };
         var fin = [_]bool{ true, true };
         const t: sections.Types = .{ .arena = undefined, .items = &items, .kinds = &kinds, .struct_defs = &sdefs, .array_defs = &adefs, .supertypes = &sup, .finals = &fin };
-        try testing.expect(!validator.validateTypeSection(&t));
+        try testing.expect(!try validator.validateTypeSection(testing.allocator, &t));
     }
     // Structural: type1 narrower than its declared supertype $1 (forward) — and reversed roles.
     {
@@ -2533,7 +2533,7 @@ test "validateTypeSection: accepts conformant sub, rejects finality/structural/b
         var sup = [_][]const u32{ &super0, &.{} }; // type0 → super index 0 == self
         var fin = [_]bool{ false, false };
         const t: sections.Types = .{ .arena = undefined, .items = &items, .kinds = &kinds, .struct_defs = &sdefs, .array_defs = &adefs, .supertypes = &sup, .finals = &fin };
-        try testing.expect(!validator.validateTypeSection(&t)); // s (0) >= i (0): self/forward
+        try testing.expect(!try validator.validateTypeSection(testing.allocator, &t)); // s (0) >= i (0): self/forward
     }
     // Bounds: supertype index out of range.
     {
@@ -2541,7 +2541,7 @@ test "validateTypeSection: accepts conformant sub, rejects finality/structural/b
         var sup = [_][]const u32{ &.{}, &bad };
         var fin = [_]bool{ false, true };
         const t: sections.Types = .{ .arena = undefined, .items = &items, .kinds = &kinds, .struct_defs = &sdefs, .array_defs = &adefs, .supertypes = &sup, .finals = &fin };
-        try testing.expect(!validator.validateTypeSection(&t));
+        try testing.expect(!try validator.validateTypeSection(testing.allocator, &t));
     }
 }
 
