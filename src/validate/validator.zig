@@ -2190,12 +2190,17 @@ pub const Validator = struct {
     /// Wasm spec 3.0 §3.3.5.7 — `any.convert_extern` /
     /// `extern.convert_any`: reinterpret a reftype between the
     /// `any` and `extern` hierarchies. Stack effect: pop `from`,
-    /// push `to`. Pre-RTT both directions are unconditional (no
-    /// runtime check); the validator narrows the type for the
-    /// fall-through, mirroring the spec's static signature.
+    /// push `to`, both `(ref null1? ht)`: the result is nullable only
+    /// when the operand is, and non-null for a polymorphic operand
+    /// (#842). Pre-RTT both directions are unconditional (no runtime
+    /// check).
     fn opConvertRef(self: *Validator, from: ValType, to: ValType) Error!void {
+        const operand = self.peekOperandFromTop(0);
         try self.popExpect(from);
-        try self.pushType(to);
+        try self.pushType(.{ .ref = .{
+            .nullable = operand == .known and operand.known.ref.nullable,
+            .heap_type = to.ref.heap_type,
+        } });
     }
 
     /// Wasm spec 3.0 §3.3.5.5 — `br_on_cast flags l ht1 ht2` /

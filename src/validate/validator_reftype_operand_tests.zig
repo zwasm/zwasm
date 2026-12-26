@@ -110,6 +110,27 @@ test "validate: i31.get_s and i31.get_u take an i31ref (#322)" {
     try check(abs(.none, true), &body_u);
 }
 
+test "validate: any.convert_extern and extern.convert_any keep the operand's nullability (#842)" {
+    //   block (result (ref any)) ; local.get 0 ; any.convert_extern ; end ; drop ; end
+    const body_any = [_]u8{ 0x02, 0x64, 0x6E, 0x20, 0x00, 0xFB, 0x1A, 0x0B, 0x1A, 0x0B };
+    try check(abs(.extern_, false), &body_any);
+    try check(abs(.noextern, false), &body_any);
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.externref, &body_any));
+    try testing.expectError(Error.StackTypeMismatch, check(abs(.any, false), &body_any));
+    //   block (result (ref extern)) ; local.get 0 ; extern.convert_any ; end ; drop ; end
+    const body_extern = [_]u8{ 0x02, 0x64, 0x6F, 0x20, 0x00, 0xFB, 0x1B, 0x0B, 0x1A, 0x0B };
+    try check(abs(.i31, false), &body_extern);
+    try check(conc(0, false), &body_extern);
+    try testing.expectError(Error.StackTypeMismatch, check(ValType.anyref, &body_extern));
+    try testing.expectError(Error.StackTypeMismatch, check(abs(.extern_, false), &body_extern));
+    //   block (result anyref) ; local.get 0 ; any.convert_extern ; end ; drop ; end
+    const body_null = [_]u8{ 0x02, 0x6E, 0x20, 0x00, 0xFB, 0x1A, 0x0B, 0x1A, 0x0B };
+    try check(ValType.externref, &body_null);
+    //   block (result (ref any)) ; unreachable ; any.convert_extern ; end ; drop ; end
+    const body_poly = [_]u8{ 0x02, 0x64, 0x6E, 0x00, 0xFB, 0x1A, 0x0B, 0x1A, 0x0B };
+    try check(ValType.i32, &body_poly);
+}
+
 test "validate: a cast's operand in an unreachable region stays polymorphic (#322)" {
     //   unreachable ; ref.cast (ref i31) ; drop ; unreachable ; array.len ;
     //   drop ; unreachable ; throw_ref ; end
