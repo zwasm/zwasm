@@ -1287,7 +1287,7 @@ entries:
       JIT arm added (incr 5 MISSED it → null for every export on `.jit`, cljw from_cljw_02/D-488).
       ONE residual sliver: JIT funcref `Table.set` @panics — needs the ADR-0068 `funcptrs[]`
       native-entry mirror (survey: SMALL ~30 LOC via `FuncEntity.funcptr` deref, not yet impl'd).
-      Resolvers `JitInstance.export{FuncSig,Global,Table}` re-decode the section (JIT keeps no
+      Resolvers `JitInstance.export{Global,Table}` re-decode the section (JIT keeps no
       `export_types`/`func_ptrs_storage`). (5) v128-at-boundary
       + Win64 ≥4-param stack-spill = the D-477 niche slivers (tracked there). Build on
       demand as cljw/real consumers exercise them.
