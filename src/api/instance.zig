@@ -88,11 +88,9 @@ const testing = std.testing;
 // ============================================================
 
 /// `wasm_engine_t` — process-wide top-level handle. Carries the
-/// allocator the binding will thread into runtimes (and into
-/// future `wasm_store_t` GC roots). The §9.3 / 3.3 binding uses
-/// `std.heap.c_allocator` so C hosts get malloc-equivalent
-/// lifetime; a future `zwasm.h` extension will let the host
-/// inject its own.
+/// allocator the binding threads into runtimes: `std.heap.c_allocator`
+/// from `wasm_engine_new`, the caller's from the Zig `Engine.init`
+/// (`engineNew`).
 pub const Engine = runtime.Engine;
 pub const Store = runtime.Store;
 pub const Zombie = runtime.Zombie;
@@ -204,7 +202,7 @@ pub const Extern = handles.Extern;
 
 inline fn engineAllocator(e: *const Engine) std.mem.Allocator {
     return .{
-        .ptr = @ptrCast(e.alloc_ptr),
+        .ptr = e.alloc_ptr,
         .vtable = @ptrCast(@alignCast(e.alloc_vtable.?)),
     };
 }
@@ -216,10 +214,16 @@ pub inline fn engineIo(e: *const Engine) ?std.Io {
     return t.io();
 }
 
-/// `wasm_engine_new()` — allocate an Engine + bind the C
-/// allocator. Returns null on OOM (zero allocations should
-/// happen at this layer beyond the Engine struct itself; the C
-/// allocator is process-wide).
+/// `wasm_engine_new()` — allocate an Engine bound to the C allocator.
+/// Returns null on OOM. The construction is `engineNew`'s.
+pub export fn wasm_engine_new() callconv(.c) ?*Engine {
+    return engineNew(std.heap.c_allocator);
+}
+
+/// Allocate an Engine that serves every Store, Module and Instance derived
+/// from it from `alloc`. The C ABI passes `c_allocator`; the Zig `Engine.init`
+/// passes its caller's allocator (ADR-0109 item 8). The engine's
+/// `std.Io.Threaded` (ADR-0184) comes from `c_allocator`.
 ///
 /// First-time side effect: pulls `ZWASM_DEBUG` from process env
 /// via `std.c.getenv` (libc is linked at this Zone 3 c_api
@@ -230,7 +234,7 @@ pub inline fn engineIo(e: *const Engine) ?std.Io {
 /// env; subsequent `initFromEnv` calls overwrite, but every C
 /// host process traverses `wasm_engine_new` at most a handful
 /// of times.
-pub export fn wasm_engine_new() callconv(.c) ?*Engine {
+pub fn engineNew(alloc: std.mem.Allocator) ?*Engine {
     const tls = struct {
         var dbg_initialised: bool = false;
     };
@@ -240,17 +244,18 @@ pub export fn wasm_engine_new() callconv(.c) ?*Engine {
         dbg.initFromEnv(value);
         tls.dbg_initialised = true;
     }
-    const alloc = std.heap.c_allocator;
     const e = alloc.create(Engine) catch return null;
     // ADR-0184: the engine owns a `std.Io.Threaded` so the C-ABI
     // surface (which cannot receive a Zig io token) can serve WASI
     // preopens / env inheritance. Threads spawn lazily; init only
-    // needs the allocator.
-    const threaded = alloc.create(std.Io.Threaded) catch {
+    // needs the allocator. It is c_allocator whatever `alloc` is:
+    // `Io.Threaded` requires a thread-safe one, and `Engine.init`
+    // does not ask its caller for that.
+    const threaded = std.heap.c_allocator.create(std.Io.Threaded) catch {
         alloc.destroy(e);
         return null;
     };
-    threaded.* = .init(alloc, .{});
+    threaded.* = .init(std.heap.c_allocator, .{});
     e.* = .{
         .alloc_ptr = alloc.ptr,
         .alloc_vtable = @ptrCast(alloc.vtable),
@@ -269,7 +274,7 @@ pub export fn wasm_engine_delete(e: ?*Engine) callconv(.c) void {
     if (handle.io_threaded) |t_opaque| {
         const t: *std.Io.Threaded = @ptrCast(@alignCast(t_opaque));
         t.deinit();
-        alloc.destroy(t);
+        std.heap.c_allocator.destroy(t);
     }
     alloc.destroy(handle);
 }
@@ -378,7 +383,8 @@ pub export fn wasm_store_delete(s: ?*Store) callconv(.c) void {
     if (handle.wasi_host) |host_opaque| {
         const host: *wasi_host.Host = @ptrCast(@alignCast(host_opaque));
         host.deinit();
-        alloc.destroy(host);
+        // `zwasm_wasi_config_new` made it with c_allocator, whatever the Engine's is.
+        std.heap.c_allocator.destroy(host);
     }
     // Hosts a `zwasm_store_set_wasi` could not free because an instance
     // had captured them. Nothing can reach them now: every runtime that
@@ -3382,6 +3388,15 @@ test "zwasm_wasi_config_new / set / store_delete: ownership round-trip" {
 
     // wasm_store_delete tears down the attached host transitively;
     // the test passes if no leak escapes through c_allocator.
+    wasm_store_delete(s);
+}
+
+test "wasm_store_delete frees the WASI host with c_allocator on an engine with another allocator (#835)" {
+    const e = engineNew(testing.allocator) orelse return error.EngineAllocFailed;
+    defer wasm_engine_delete(e);
+    const s = wasm_store_new(e) orelse return error.StoreAllocFailed;
+    const cfg = wasi.zwasm_wasi_config_new() orelse return error.ConfigAllocFailed;
+    zwasm_store_set_wasi(s, cfg);
     wasm_store_delete(s);
 }
 

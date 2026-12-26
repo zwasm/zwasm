@@ -1,16 +1,14 @@
 //! `Engine` — native Zig facade entry point per ADR-0109 §3.
 //!
-//! Owns the user-supplied allocator and threads it through every
-//! internal allocation (allocator strict-pass invariant per
-//! `docs/zig_api_design.md` §4.1). `compile(bytes)` invokes the
-//! native parser at `src/parse/parser.zig` directly, bypassing the
-//! `wasm-c-api` surface.
+//! The runtime allocates from the allocator `init` takes (ADR-0109 item 8):
+//! the store, every module and instance, their GC heaps, traps and call
+//! buffers. Linear memories with guard pages and JIT code are mapped from the
+//! OS instead; the internal `std.Io.Threaded` comes from `c_allocator`.
+//! `compile(bytes)` invokes the native parser at `src/parse/parser.zig`
+//! directly.
 //!
-//! Transitional shape (J.2 → J.3):
-//!   The c_api Engine + Store are still held internally because the
-//!   existing `Instance` veneer in `src/zwasm.zig` consumes a c_api
-//!   `*Module`; J.3 lifts `Instance` onto the native surface and
-//!   removes the c_api fields here.
+//! The c_api Engine + Store are held internally: `Module`, `Instance` and
+//! `Linker` reach the runtime through them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,24 +26,15 @@ pub const Module = @import("module.zig").Module;
 
 pub const Engine = struct {
     alloc: Allocator,
-    // J.2 transition fields — removed when J.3 replaces Instance.
     c_engine: *_api_instance.Engine,
     c_store: *_api_instance.Store,
-    // Tracer slice that satisfies the allocator strict-pass invariant
-    // even before `compile` is called. Recording-allocator tests rely
-    // on `Engine.init` itself touching `alloc.alloc`.
-    _alloc_witness: []u8,
 
     pub const InitOpts = struct {};
 
     pub const InitError = error{OutOfMemory};
 
     pub fn init(alloc: Allocator, _: InitOpts) InitError!Engine {
-        const witness = try alloc.alloc(u8, 1);
-        errdefer alloc.free(witness);
-        witness[0] = 0;
-
-        const e = _api_instance.wasm_engine_new() orelse return error.OutOfMemory;
+        const e = _api_instance.engineNew(alloc) orelse return error.OutOfMemory;
         errdefer _api_instance.wasm_engine_delete(e);
         const s = _api_instance.wasm_store_new(e) orelse return error.OutOfMemory;
 
@@ -53,7 +42,6 @@ pub const Engine = struct {
             .alloc = alloc,
             .c_engine = e,
             .c_store = s,
-            ._alloc_witness = witness,
         };
     }
 
@@ -66,7 +54,6 @@ pub const Engine = struct {
         if (comptime _debug.enabled) _debug.release(self.c_engine);
         _api_instance.wasm_store_delete(self.c_store);
         _api_instance.wasm_engine_delete(self.c_engine);
-        self.alloc.free(self._alloc_witness);
     }
 
     /// `ParseFailed` = structural parse rejected the bytes (bad magic /
@@ -94,9 +81,7 @@ pub const Engine = struct {
         };
         errdefer native.deinit(self.alloc);
 
-        // J.2 transition: parallel c_api Module so the existing
-        // `Instance` veneer continues to operate. J.3 deletes this
-        // pair and routes `instantiate` through native pipeline.
+        // The c_api Module is what `instantiate` runs.
         // The outer parse (above) already succeeded, so a null here is a
         // VALIDATION failure (frontendValidate false), not a parse error.
         var bv: _vec.ByteVec = .{ .size = bytes.len, .data = @constCast(bytes.ptr) };

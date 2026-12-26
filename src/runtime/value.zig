@@ -57,10 +57,8 @@ pub const Value = extern union {
     /// separate routing layer (per ADR-0014 §2.1 / 6.K.1).
     /// Externref: opaque 64-bit host handle (unchanged). The
     /// sentinel `null_ref` represents the spec null reference;
-    /// it equals literal `0` because `c_allocator.alloc` cannot
-    /// return address 0 on any of the three target platforms
-    /// (Mac aarch64 darwin, Linux x86_64 glibc/musl, Windows
-    /// x86_64 ucrt) per the C-standard `malloc` contract.
+    /// it equals literal `0` because no `std.mem.Allocator` returns
+    /// address 0.
     ref: u64,
     /// Wasm 3.0 GC `anyref` (Internal hierarchy) — 32-bit GcRef
     /// (offset into the per-Store GC slab). `0` = null sentinel
@@ -174,9 +172,9 @@ pub const Value = extern union {
 const i31_pack = @import("../feature/gc/i31.zig");
 
 comptime {
-    // Locks in the platform contract above: any future change to
-    // null_ref must re-survey the malloc guarantees on all three
-    // target hosts. A change here without an ADR is a §18 deviation.
+    // Locks in the reason above: any future change to null_ref must
+    // re-check that no `std.mem.Allocator` returns address 0. A change
+    // here without an ADR is a §18 deviation.
     std.debug.assert(Value.null_ref == 0);
     // The scalar fields alias the low bytes of `bits128` (the layout
     // above), which the `from*` constructors rely on.

@@ -56,7 +56,7 @@ Then drive it (Engine → compile → instantiate → call):
 const std = @import("std");
 const zwasm = @import("zwasm");
 
-// `alloc`: your std.mem.Allocator (e.g. std.heap.page_allocator).
+// `alloc`: the std.mem.Allocator the runtime allocates from (e.g. std.heap.c_allocator).
 // `wasm_bytes`: the module's bytes (e.g. @embedFile("add.wasm") or read at runtime).
 var eng = try zwasm.Engine.init(alloc, .{});
 defer eng.deinit();

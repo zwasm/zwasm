@@ -401,7 +401,7 @@ pub const wasm_func_call = instance.wasm_func_call;
 // ============================================================
 
 test "wasm_c_api shapes: top-level types instantiate cleanly" {
-    const e: Engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+    const e: Engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
     const s: Store = .{ .engine = null };
     const m: Module = .{ .store = null, .bytes_ptr = null, .bytes_len = 0 };
     const i: Instance = .{ .store = null, .module = null, .runtime = null };
