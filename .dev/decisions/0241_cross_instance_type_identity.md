@@ -523,4 +523,4 @@ Each changes in the stage named, through the ROADMAP §18.2 four steps where it 
 
 | Date | SHA | Note |
 |---|---|---|
-| 2026-12-26 | `<backfill>` | Accepted. As proposed: the new names `TypeLimitExceeded` and `EngineMismatch`, and the C API kind `ZWASM_TRAP_TYPE_LIMIT`, which gives a reason where none is given today. The release stage 3 ships in is decided after stage 2a lands. |
+| 2026-12-26 | `145072597` | Accepted. As proposed: the new names `TypeLimitExceeded` and `EngineMismatch`, and the C API kind `ZWASM_TRAP_TYPE_LIMIT`, which gives a reason where none is given today. The release stage 3 ships in is decided after stage 2a lands. |
