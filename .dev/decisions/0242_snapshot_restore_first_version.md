@@ -1,6 +1,6 @@
 # 0242 — snapshot / restore, first version: memory and globals between calls, behind `-Dsnapshot`
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-26 — sign-off on PR #848)
 - **Date**: 2026-12-26
 - **Author**: Junji Takakura
 - **Tags**: runtime, api, build
