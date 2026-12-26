@@ -9,7 +9,9 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // ROADMAP §4.6 — coarse, orthogonal feature flags.
-    //   -Dwasm     : Wasm spec level (3.0 default)
+    //   -Dwasm     : Wasm spec level (3.0 default). A lower level leaves out part of
+    //                the later levels' code; it does not limit the modules accepted
+    //                (ADR-0073 revision 2026-12-26, #777)
     //   -Dwasi     : WASI version inclusion
     //   -Dengine   : engine selection (interp / jit / both)
     //   -Dstrip    : strip debug info from the CLI binary

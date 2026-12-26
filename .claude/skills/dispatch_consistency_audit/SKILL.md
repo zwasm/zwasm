@@ -28,8 +28,9 @@ The dispatch substrate must be consistent along these 4 axes:
    `pub const wasm_level: WasmLevel = ...` and the value matches the
    spec-derived classification table in `.dev/wasm_3_0_zirop_mapping.md`.
 4. **build-option DCE verification** — a `-Dwasm=v1_0` build's `nm`
-   output contains no Wasm 2.0+ symbols; a `-Dwasi=p1` build contains
-   no WASI Preview 2 symbols. (Sampled via `check_build_dce.sh`.)
+   output contains no `wasm_2_0` / `wasm_3_0` symbol (it still carries SIMD
+   and other later-level code, ADR-0073 revision 2026-12-26); a `-Dwasi=p1`
+   build contains no `wasi_p2_` symbol. (Sampled via `check_build_dce.sh`.)
 
 ## When to invoke
 
