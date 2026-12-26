@@ -35,6 +35,7 @@ const builtin = @import("builtin");
 const format = @import("format.zig");
 const parser = @import("../../../parse/parser.zig");
 const sections = @import("../../../parse/sections.zig");
+const validator_helpers = @import("../../../validate/validator_helpers.zig");
 const zir = @import("../../../ir/zir.zig");
 const runner = @import("../../runner.zig");
 const compile_mod = @import("../../compile.zig");
@@ -56,6 +57,11 @@ pub const Error = format.Error || linker.Error || sections.Error ||
     /// coupling is memory-safety-load-bearing, so the loader enforces it
     /// explicitly rather than by set-inclusion coincidence.
     ElidedArtifactNeedsGuardedHost,
+    /// ADR-0241 Decision 5: the embedded module's type section refers past a
+    /// type's own rec group, declares a supertype that is not single and
+    /// earlier, or chains supertypes deeper than 63. The load skips
+    /// validation, so it checks this itself (`typeReferencesWellFounded`).
+    InvalidTypeSection,
 };
 
 pub const Deserialized = struct {
@@ -122,10 +128,11 @@ pub fn deserializeToCompiledWasm(allocator: Allocator, cwasm_bytes: []const u8) 
     // slices in func_sigs alias these and share the CompiledWasm lifetime).
     // No type section is an empty type space, as compileWasm's no-function
     // early return treats it; a typeidx into it fails the range checks below.
-    const types: []const zir.FuncType = if (module.find(.type)) |ts|
-        (try sections.decodeTypes(a, ts.body)).items
-    else
-        &.{};
+    const types: []const zir.FuncType = if (module.find(.type)) |ts| blk: {
+        const decoded = try sections.decodeTypes(a, ts.body);
+        if (!try validator_helpers.typeReferencesWellFounded(a, &decoded)) return Error.InvalidTypeSection;
+        break :blk decoded.items;
+    } else &.{};
 
     // Imports (mirrors compile.zig:74-76 + :644-648).
     var imports_buf: ?sections.Imports = null;
@@ -504,6 +511,27 @@ fn expectFunc1SimdConstPoolAligned(module: linker.JitModule) !void {
     const rel = std.mem.find(u8, func1_bytes, &simd_align_const) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 0), @intFromPtr(&func1_bytes[rel]) % 16);
+}
+
+test "deserialize: an embedded type section that refers forward is InvalidTypeSection (ADR-0241 Decision 5)" {
+    // (type $a (struct (field (ref null $b)))) (type $b (struct (field i32)))
+    // (func (export "run") (result i32) (i32.const 1)): $a names a later group.
+    // The load does not validate, so it checks the type section itself.
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0e, 0x03, 0x5f, 0x01, 0x63, 0x01, 0x00,
+        0x5f, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x02, 0x07, 0x07, 0x01, 0x03,
+        0x72, 0x75, 0x6e, 0x00, 0x00, 0x0a, 0x06, 0x01,
+        0x04, 0x00, 0x41, 0x01, 0x0b,
+    };
+    var for_aot = try compile_mod.compileWasmForAot(testing.allocator, &bytes);
+    const cwasm = blk: {
+        defer for_aot.deinit(testing.allocator);
+        break :blk try produce.produceFromCompiledWasm(testing.allocator, &for_aot, &bytes);
+    };
+    defer testing.allocator.free(cwasm);
+    try testing.expectError(Error.InvalidTypeSection, deserializeToCompiledWasm(testing.allocator, cwasm));
 }
 
 test "v0.6 round-trip: func 1 SIMD constant pool is 16-byte aligned in the linked block (#788)" {

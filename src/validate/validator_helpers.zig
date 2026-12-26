@@ -153,24 +153,80 @@ pub fn funcTypeImportCompatible(
     return true;
 }
 
-/// ADR-0124 — validate every declared subtype relationship in a type
-/// section. For each typedef carrying declared supertype(s) (`sub` /
-/// `sub final`): at most one supertype (Wasm 3.0 GC MVP), the supertype
-/// index defined earlier (no `rec` forward refs in the flattened form),
-/// the supertype not final (`sub final` / bare comptype can't be
-/// extended), and the subtype structurally conforms. Returns false on
-/// any violation. Empty supertypes (bare comptype) are always OK.
-pub fn validateTypeSection(types: *const sections.Types) bool {
+/// ADR-0124 — validate a type section: its references are well-founded
+/// (`typeReferencesWellFounded`), and for each typedef carrying a declared
+/// supertype (`sub` / `sub final`), the supertype is not final (`sub final` /
+/// bare comptype can't be extended) and the subtype structurally conforms.
+/// Returns false on any violation. `alloc` holds one byte a type while it runs.
+pub fn validateTypeSection(alloc: std.mem.Allocator, types: *const sections.Types) std.mem.Allocator.Error!bool {
+    if (!try typeReferencesWellFounded(alloc, types)) return false;
     for (types.supertypes, 0..) |supers, i| {
         if (supers.len == 0) continue;
-        if (supers.len > 1) return false; // GC MVP allows ≤1 supertype
         const s = supers[0];
-        if (s >= types.kinds.len) return false; // supertype index out of bounds
-        if (s >= i) return false; // supertype must be declared earlier
         if (s < types.finals.len and types.finals[s]) return false; // extending a final type
         if (!typeDefIsSubtype(@intCast(i), s, types)) return false; // structural conformance
     }
     return true;
+}
+
+/// The deepest supertype chain a type section may declare; a type with no
+/// supertype has depth 0. The core spec leaves the limit to the
+/// implementation (`appendix/implementation.rst`); 63 is wasmparser's
+/// `MAX_WASM_SUBTYPING_DEPTH` and the JS API's (ADR-0241 Decision 5).
+pub const max_subtyping_depth: u32 = 63;
+
+/// Wasm 3.0 §3.2 (valid/types.rst, rectype / subtype) + ADR-0241 Decision 5 —
+/// the type section refers only backwards: every type declares at most one
+/// supertype, which comes earlier; every concrete reference in a type's
+/// definition names a type in its own rec group or an earlier one; and no
+/// supertype chain is deeper than `max_subtyping_depth`. Finality and
+/// structural conformance are `validateTypeSection`'s.
+///
+/// The `.cwasm` load runs this on the embedded module, which it does not
+/// validate (`engine/codegen/aot/load_compiled.zig`). One pass; `alloc` holds
+/// one byte a type (its depth) while it runs.
+pub fn typeReferencesWellFounded(alloc: std.mem.Allocator, types: *const sections.Types) std.mem.Allocator.Error!bool {
+    const depths = try alloc.alloc(u8, types.supertypes.len);
+    defer alloc.free(depths);
+    comptime std.debug.assert(max_subtyping_depth < std.math.maxInt(u8));
+    for (types.supertypes, 0..) |supers, i| {
+        if (supers.len > 1) return false;
+        if (supers.len == 1) {
+            const s = supers[0];
+            if (s >= i) return false;
+            // `depths[s]` is set: `s` is earlier and passed.
+            if (depths[s] == max_subtyping_depth) return false;
+            depths[i] = depths[s] + 1;
+        } else depths[i] = 0;
+        const group_end: u32 = if (i < types.rec_span.len) types.rec_span[i][1] else @intCast(i + 1);
+        switch (types.kinds[i]) {
+            .func => {
+                for (types.items[i].params) |p| if (!refersBefore(p, group_end)) return false;
+                for (types.items[i].results) |r| if (!refersBefore(r, group_end)) return false;
+            },
+            .structdef => {
+                const sd = types.struct_defs[i] orelse return false;
+                for (sd.fields) |f| if (!refersBefore(f.storage.operandType(), group_end)) return false;
+            },
+            .arraydef => {
+                const ad = types.array_defs[i] orelse return false;
+                if (!refersBefore(ad.element.storage.operandType(), group_end)) return false;
+            },
+        }
+    }
+    return true;
+}
+
+/// A value type in a type definition names, if anything, a type below
+/// `group_end`: one in the definer's own rec group or an earlier one.
+fn refersBefore(vt: ValType, group_end: u32) bool {
+    return switch (vt) {
+        .ref => |r| switch (r.heap_type) {
+            .concrete => |idx| idx < group_end,
+            .abstract => true,
+        },
+        .i32, .i64, .f32, .f64, .v128 => true,
+    };
 }
 
 /// Wasm 3.0 §3.3.13.1 — the verdict of walking a constant expression.

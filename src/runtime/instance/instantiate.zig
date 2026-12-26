@@ -635,16 +635,10 @@ fn validRefTypeIdx(vt: zir.ValType, ntypes: usize) bool {
 }
 
 fn preDecodeSectionBodies(alloc: std.mem.Allocator, module: *Module) bool {
-    // ADR-0123 Cycle 3 — type-section typed-funcref bounds check.
-    // Modules whose FuncType.params / results contain a concrete
-    // typed ref `(ref null? $idx)` are now parseable (parser was
-    // extended at cycle 92 / 10.R-valtype-widen Cycle 3); the
-    // bounds check on $idx ∈ [0, types.len) must run at module-
-    // load time, NOT lazily at validate. Without it the function-
-    // references/ref.1/2/3/6/8 invalid fixtures (each containing
-    // `(ref $1)` while only 1 type is defined) pass the no-code
-    // shortcut and reach instantiate as "valid" when spec demands
-    // invalid.
+    // ADR-0123 Cycle 3 — the type section is checked here, ahead of the
+    // per-function walk, so a module with no code section cannot skip it
+    // (the function-references/ref.1/2/3/6/8 invalid fixtures each hold
+    // `(ref $1)` while only 1 type is defined).
     if (module.find(.type)) |s| {
         var t = sections.decodeTypes(alloc, s.body) catch |e| {
             // ADR-0016 M3 — type-section decode failure (e.g. a packed
@@ -654,27 +648,16 @@ fn preDecodeSectionBodies(alloc: std.mem.Allocator, module: *Module) bool {
             return false;
         };
         defer t.deinit();
-        const ntypes = t.items.len;
-        for (t.items) |ft| {
-            for (ft.params) |p| if (!validRefTypeIdx(p, ntypes)) return false;
-            for (ft.results) |r| if (!validRefTypeIdx(r, ntypes)) return false;
-        }
-        // GC struct/array field reftypes carry concrete typeidxs too —
-        // now that rec/sub typedefs parse (cyc126), bound-check them or a
-        // fixture with an out-of-range field `(ref $N)` would slip through.
-        for (t.struct_defs) |sd| if (sd) |sdef| {
-            for (sdef.fields) |f| if (!validRefTypeIdx(f.storage.operandType(), ntypes)) return false;
+        // Every concrete reference in a definition names a type in its own
+        // rec group or an earlier one, supertypes come earlier and chain at
+        // most 63 deep (ADR-0241 Decision 5); declared subtypes conform
+        // (ADR-0124).
+        const ok = validator.validateTypeSection(alloc, &t) catch |e| {
+            diagnostic.setDiag(.validate, .other, .unknown, "type-section validation: {s}", .{@errorName(e)});
+            return false;
         };
-        for (t.array_defs) |ad| if (ad) |adef| {
-            if (!validRefTypeIdx(adef.element.storage.operandType(), ntypes)) return false;
-        };
-        // ADR-0124 — reject non-conformant `sub`/`sub final` subtype
-        // declarations (structural mismatch, extending a final type,
-        // out-of-bounds / forward supertype). Runs in the no-code path
-        // too, so type-only gc modules (type-subtyping-invalid corpus)
-        // can't bypass it.
-        if (!validator.validateTypeSection(&t)) {
-            diagnostic.setDiag(.validate, .other, .unknown, "type-section subtype validation rejected (ADR-0124)", .{});
+        if (!ok) {
+            diagnostic.setDiag(.validate, .other, .unknown, "type-section validation rejected (ADR-0124, ADR-0241)", .{});
             return false;
         }
     }
@@ -1859,6 +1842,23 @@ test "frontendValidate: an imported table's concrete element type is bounds-chec
         0x00, 0x00, // limits: min 0, no max
     };
     try testing.expect(!frontendValidate(testing.allocator, &m));
+}
+
+test "frontendValidate: a type that names a later rec group is rejected (ADR-0241 Decision 5)" {
+    // (type $a (struct (field (ref null $b)))) (type $b (struct (field i32)))
+    // (func (export "run") (result i32) (i32.const 1)). $a and $b are separate
+    // groups, so $a refers forward; the second module swaps them.
+    const head = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x03 };
+    const tail = [_]u8{
+        0x60, 0x00, 0x01, 0x7f, // type 2: () -> i32
+        0x03, 0x02, 0x01, 0x02, // function: 1 func, type 2
+        0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, // export "run"
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x01, 0x0b, // i32.const 1
+    };
+    const forward = head ++ [_]u8{ 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x01, 0x7f, 0x00 } ++ tail;
+    try testing.expect(!frontendValidate(testing.allocator, &forward));
+    const backward = head ++ [_]u8{ 0x5f, 0x01, 0x7f, 0x00, 0x5f, 0x01, 0x63, 0x00, 0x00 } ++ tail;
+    try testing.expect(frontendValidate(testing.allocator, &backward));
 }
 
 test "frontendValidate: a function section with no code section is rejected" {
