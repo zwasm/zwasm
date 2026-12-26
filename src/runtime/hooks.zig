@@ -135,14 +135,14 @@ pub fn emitMemoryGrowth(site: Site, memory_index: u32, old_pages: u64, new_pages
 const testing = std.testing;
 
 test "nextInstanceId: monotonic from 1, and 0 for no engine" {
-    var e: Engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+    var e: Engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
     try testing.expectEqual(@as(u64, 1), nextInstanceId(&e));
     try testing.expectEqual(@as(u64, 2), nextInstanceId(&e));
     try testing.expectEqual(@as(u64, 0), nextInstanceId(null));
 }
 
 test "an engine with no hooks registered emits nothing and cannot fault" {
-    var e: Engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+    var e: Engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
     emitCompile(&e, 7, true);
     emitInstantiate(&e, 1);
     emitTrap(&e, 1, fuel_trap_kind, "all fuel consumed");
@@ -163,7 +163,7 @@ fn countFuel(_: ?*anyopaque, _: u64) callconv(.c) void {
 }
 
 test "#216: an out-of-fuel trap raises both hooks; any other kind raises only trap" {
-    var e: Engine = .{ .alloc_ptr = null, .alloc_vtable = null };
+    var e: Engine = .{ .alloc_ptr = undefined, .alloc_vtable = null };
     e.hooks.trap = countTrap;
     e.hooks.fuel_exhausted = countFuel;
     seen_trap = 0;

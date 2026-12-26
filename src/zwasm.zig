@@ -520,15 +520,16 @@ test "zwasm facade Wasm 2.0 round-trip via Engine / Module / Instance / Value" {
     try std.testing.expectEqual(@as(i32, -1), results[0].i32);
 }
 
-// T1.1 — Engine + Module lifecycle, allocator strict-pass via a
-// recording wrapper. ADR-0109 §4.1 requires the user allocator
-// reach internal allocations; recording proves the path.
-const RecordingAllocator = struct {
+// T1.1 — ADR-0109 item 8: the runtime allocates from the allocator
+// `Engine.init` takes (#835). Memories with guard pages and JIT code are
+// mapped from the OS, so these fixtures declare no memory.
+const CountingAllocator = struct {
     inner: std.mem.Allocator,
+    live_allocs: usize = 0,
+    live_bytes: usize = 0,
     alloc_calls: usize = 0,
-    free_calls: usize = 0,
 
-    fn allocator(self: *RecordingAllocator) std.mem.Allocator {
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -541,37 +542,124 @@ const RecordingAllocator = struct {
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *RecordingAllocator = @ptrCast(@alignCast(ctx));
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.inner.vtable.alloc(self.inner.ptr, len, alignment, ret_addr) orelse return null;
+        self.live_allocs += 1;
+        self.live_bytes += len;
         self.alloc_calls += 1;
-        return self.inner.vtable.alloc(self.inner.ptr, len, alignment, ret_addr);
+        return p;
     }
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *RecordingAllocator = @ptrCast(@alignCast(ctx));
-        return self.inner.vtable.resize(self.inner.ptr, memory, alignment, new_len, ret_addr);
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.inner.vtable.resize(self.inner.ptr, memory, alignment, new_len, ret_addr)) return false;
+        self.live_bytes = self.live_bytes - memory.len + new_len;
+        return true;
     }
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *RecordingAllocator = @ptrCast(@alignCast(ctx));
-        return self.inner.vtable.remap(self.inner.ptr, memory, alignment, new_len, ret_addr);
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.inner.vtable.remap(self.inner.ptr, memory, alignment, new_len, ret_addr) orelse return null;
+        self.live_bytes = self.live_bytes - memory.len + new_len;
+        return p;
     }
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *RecordingAllocator = @ptrCast(@alignCast(ctx));
-        self.free_calls += 1;
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.live_allocs -= 1;
+        self.live_bytes -= memory.len;
         self.inner.vtable.free(self.inner.ptr, memory, alignment, ret_addr);
     }
 };
 
-test "zwasm facade T1.1: Engine + Module lifecycle — allocator strict-pass" {
-    var rec: RecordingAllocator = .{ .inner = std.testing.allocator };
+// (module (type $a (array (mut i8)))
+//   (func (export "big") (result i32)
+//     (array.len (array.new_default $a (i32.const 1048576)))))
+const facade_gc_array_1mib_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x5e,
+    0x78, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07,
+    0x01, 0x03, 0x62, 0x69, 0x67, 0x00, 0x00, 0x0a, 0x0e, 0x01, 0x0c, 0x00,
+    0x41, 0x80, 0x80, 0xc0, 0x00, 0xfb, 0x07, 0x00, 0xfb, 0x0f, 0x0b,
+};
 
-    var eng = try Engine.init(rec.allocator(), .{});
+test "zwasm facade T1.1: an instance and an invoke allocate from the Engine's allocator" {
+    var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+    {
+        var eng = try Engine.init(counting.allocator(), .{});
+        defer eng.deinit();
+        var mod = try eng.compile(&facade_add_wasm);
+        defer mod.deinit();
+        inline for (.{ .interp, .auto }) |kind| {
+            const before = counting.live_allocs;
+            var inst = try mod.instantiate(.{ .engine = kind });
+            defer inst.deinit();
+            try std.testing.expect(counting.live_allocs > before);
+            const calls = counting.alloc_calls;
+            var results: [1]Value = .{.{ .i32 = 0 }};
+            try inst.invoke("add", &.{ .{ .i32 = 2 }, .{ .i32 = 40 } }, &results);
+            try std.testing.expectEqual(@as(i32, 42), results[0].i32);
+            try std.testing.expect(counting.alloc_calls > calls);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
+}
+
+test "zwasm facade T1.1: a Linker instance allocates from the Engine's allocator" {
+    var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+    {
+        var eng = try Engine.init(counting.allocator(), .{});
+        defer eng.deinit();
+        var mod = try eng.compile(&facade_extend8_s_wasm);
+        defer mod.deinit();
+        var lk = eng.linker();
+        defer lk.deinit();
+        const linked = counting.live_allocs;
+        var inst = try lk.instantiate(&mod, .{});
+        defer inst.deinit();
+        try std.testing.expect(counting.live_allocs > linked);
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
+}
+
+test "zwasm facade T1.1: a GC allocation comes from the Engine's allocator" {
+    var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+    {
+        var eng = try Engine.init(counting.allocator(), .{});
+        defer eng.deinit();
+        var mod = try eng.compile(&facade_gc_array_1mib_wasm);
+        defer mod.deinit();
+        var inst = try mod.instantiate(.{});
+        defer inst.deinit();
+        const before = counting.live_bytes;
+        var results: [1]Value = .{.{ .i32 = 0 }};
+        try inst.invoke("big", &.{}, &results);
+        try std.testing.expectEqual(@as(i32, 1 << 20), results[0].i32);
+        try std.testing.expect(counting.live_bytes >= before + (1 << 20));
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
+}
+
+test "zwasm facade T1.1: Engine.init takes only the engine and its store from the allocator" {
+    // The engine's `std.Io.Threaded` comes from c_allocator (`engineNew`).
+    var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+    var eng = try Engine.init(counting.allocator(), .{});
     defer eng.deinit();
-    try std.testing.expect(rec.alloc_calls >= 1);
+    try std.testing.expectEqual(@as(usize, 2), counting.alloc_calls);
+    try std.testing.expectEqual(
+        @sizeOf(@TypeOf(eng.c_engine.*)) + @sizeOf(@TypeOf(eng.c_store.*)),
+        counting.live_bytes,
+    );
+}
 
-    var mod = try eng.compile(&facade_extend8_s_wasm);
-    defer mod.deinit();
-    // compile() invokes the native parser which allocates the
-    // sections list through the user allocator.
-    try std.testing.expect(rec.alloc_calls >= 2);
+test "zwasm facade T1.1: an allocator with no state, whose ptr is undefined, serves the runtime" {
+    inline for (.{ std.heap.page_allocator, std.heap.c_allocator, std.heap.smp_allocator }) |a| {
+        var eng = try Engine.init(a, .{});
+        defer eng.deinit();
+        var mod = try eng.compile(&facade_extend8_s_wasm);
+        defer mod.deinit();
+        var inst = try mod.instantiate(.{});
+        defer inst.deinit();
+        var results: [1]Value = .{.{ .i32 = 0 }};
+        try inst.invoke("main", &.{}, &results);
+        try std.testing.expectEqual(@as(i32, -1), results[0].i32);
+    }
 }
 
 test "zwasm facade T1.2: Module.compile rejects invalid bytes" {

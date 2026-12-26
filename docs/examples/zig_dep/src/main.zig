@@ -65,7 +65,7 @@ fn hostAdd(_: *Caller, a: i32, b: i32) i32 {
 }
 
 pub fn main() !void {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
 
     var eng = try zwasm.Engine.init(alloc, .{});
     defer eng.deinit();

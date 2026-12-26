@@ -48,7 +48,8 @@ pub const Options = struct {
 pub fn serve(gpa: Allocator, io: std.Io, bytes: []const u8, path: []const u8, opts: Options, refusal: *std.ArrayList(u8)) !u8 {
     if (!(try hasServiceHandler(gpa, bytes, path, refusal))) return error.ComponentRefused;
 
-    var eng = try Engine.init(gpa, .{});
+    // The CLI's allocator is the checked one in a safe build; runtime state stays on malloc (#835).
+    var eng = try Engine.init(std.heap.c_allocator, .{});
     defer eng.deinit();
     var host = try wasi_host.Host.init(gpa);
     defer host.deinit();
