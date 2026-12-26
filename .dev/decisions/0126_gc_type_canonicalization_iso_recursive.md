@@ -1,7 +1,7 @@
 ---
 ADR: 0126
 Title: WasmGC structural type canonicalization + iso-recursive rec-group subtyping
-Status: Accepted
+Status: Accepted. Superseded in part by ADR-0241: registry ids replace the per-instance canonical ids from its stage 2a (the JIT from stage 3).
 Date: 2026-05-29
 Related: ADR-0124 (structural subtype validation lattice), ADR-0121 (struct/array typedef parse + RTT layout), ADR-0116 (GC roots + RTT + i31), ADR-0123 (typed-ref ValType)
 ---

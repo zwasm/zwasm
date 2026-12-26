@@ -1,6 +1,6 @@
 # 0116 — WasmGC roots + RTT + i31 design: precise root walk + 8-deep display + low-bit discriminant
 
-- **Status**: Accepted (2026-05-25; Phase 10 / 10.D ADR round close)
+- **Status**: Accepted (2026-05-25; Phase 10 / 10.D ADR round close). ADR-0241 supersedes Decision 3 from its stage 2a and Decision 9 from its stage 0, and carries out Decision 7 for function references.
 - **Date**: 2026-05-25
 - **Author**: claude (autonomous loop, /continue prep path)
 - **Tags**: wasmgc, wasm-3.0, gc-roots, rtt, i31, type-hierarchy,

@@ -1,6 +1,6 @@
 # 0131 — GC type-identity table materialised for func-subtyping (not just heap need); concreteReaches authoritative in call_indirect
 
-- **Status**: Accepted (2026-06-02 — autonomous loop; D-232 root-cause fix, verified interp corpus trap 4→0 + Mac test-all green)
+- **Status**: Accepted (2026-06-02 — autonomous loop; D-232 root-cause fix, verified interp corpus trap 4→0 + Mac test-all green). ADR-0241 supersedes Decision 2 in part: `typeIdSubtype` decides in place of `concreteReaches` and `sigEq` from its stage 2a (the JIT from stage 3).
 - **Date**: 2026-06-02
 - **Author**: claude (autonomous loop)
 - **Tags**: gc, type-subtyping, call_indirect, call_ref, gc_type_infos, needs_gc_heap, ADR-0115, ADR-0116, ADR-0126, §3.3.5.5, D-232, Phase 10 / 10.G
