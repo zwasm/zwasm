@@ -101,3 +101,9 @@ than narrowing the claim to match the leak.
   guarantee to match a leak; P1/P3 violation; the fix is cheap (comptime gate).
 - **Add a treesit/grep body-containment axis to the audit** — rejected: redundant with
   the nm-grep that already works; the gap is enforcement wiring, not detection.
+
+## Revision history
+
+| Date       | SHA | Note |
+|------------|-----|------|
+| 2026-12-26 | —   | Decision 3 no longer holds: ADR-0073's "absent from binary" is narrowed (its 2026-12-26 row, #777). The premise that a feature gate in the lowering keeps 3.0 ops out of a lower-level build does not hold either: the lowering does not check the level, and tail calls and exception handling run on the interpreter in such a build. The comptime guards of Decision 1 and the gate of Decision 2 stay. |

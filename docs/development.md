@@ -32,7 +32,7 @@ The complete `-D` surface (`zig build --help` is always authoritative):
 
 | Option | Values (default first) | Effect |
 |---|---|---|
-| `-Dwasm` | `v3_0` / `v2_0` / `v1_0` | Wasm spec level; lower levels strip later proposals (incl. GC/EH at `v1_0`/`v2_0`) via compile-time DCE |
+| `-Dwasm` | `v3_0` / `v2_0` / `v1_0` | Wasm spec level. Below `v3_0` the build leaves out memory64, the GC struct, array and i31 code, and the JIT's exception-handling and tail-call code; `v1_0` also leaves out the interpreter's Wasm 2.0 handlers and part of the JIT's SIMD code. The validator, the lowering and the rest stay, so the level is not a limit on which modules are accepted: one that uses a later proposal may run or be refused, and one case aborts on the JIT (#844; ADR-0073) |
 | `-Dwasi` | `p3` / `p2` / `p1` / `none` | Ordered WASI tier. `p2` = Component Model + WASI-P2 host; `p3` adds Preview-3 native async; `p1` is the lean opt-out (strips the whole component subsystem). `none` builds the same code as `p1` today (#810) |
 | `-Dengine` | `both` / `jit` / `interp` | Meant to select the engines compiled in. Today only `--version` reads it: every value builds both engines (#809) |
 | `-Dstrip` | `false` / `true` | Strip debug info from the CLI binary |
