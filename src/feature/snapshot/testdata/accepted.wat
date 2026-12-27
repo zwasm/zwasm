@@ -15,4 +15,9 @@
     (memory.init $p (i32.const 0) (i32.const 0) (i32.const 1))
     (global.set $count (i32.const 38))
     (drop (call_indirect (type $v) (i32.const 0)))
-    (global.get $count)))
+    (global.get $count))
+  (func $dead
+    (return)
+    (data.drop $p)
+    (elem.drop 0)
+    (table.set (i32.const 0) (ref.null func))))

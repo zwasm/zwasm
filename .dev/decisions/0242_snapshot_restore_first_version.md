@@ -55,8 +55,8 @@ do none of this today.
    | A shared memory | `SharedMemory` |
    | memory64 | `Memory64` |
    | A non-default page size (custom-page-sizes) | `CustomPageSize` |
-   | `table.set/grow/fill/copy/init` in any body, or an exported table | `MutableTable` |
-   | `data.drop` or `elem.drop` in any body | `SegmentDrop` |
+   | `table.set/grow/fill/copy/init` in any body's lowered ops, or an exported table | `MutableTable` |
+   | `data.drop` or `elem.drop` in any body's lowered ops | `SegmentDrop` |
    | A mutable global of a reference type | `RefGlobal` |
    | Any struct or array type | `GcTypes` |
 
