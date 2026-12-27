@@ -2,8 +2,11 @@
 //!
 //! The runtime allocates from the allocator `init` takes (ADR-0109 item 8):
 //! the store, every module and instance, their GC heaps, traps and call
-//! buffers. Linear memories with guard pages and JIT code are mapped from the
-//! OS instead; the internal `std.Io.Threaded` comes from `c_allocator`.
+//! buffers. Linear memories with guard pages, JIT code and the process-wide
+//! JIT exception-handler tables (never freed) are mapped from the OS instead;
+//! the internal `std.Io.Threaded` and a JIT instance's by-name
+//! export lookup scratch, freed before the lookup returns, come from
+//! `c_allocator`.
 //! `compile(bytes)` invokes the native parser at `src/parse/parser.zig`
 //! directly.
 //!
@@ -14,7 +17,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const _api_instance = @import("../api/instance.zig");
-const _vec = @import("../api/vec.zig");
 const _parser = @import("../parse/parser.zig");
 const _hooks = @import("../runtime/hooks.zig");
 const _debug = @import("../runtime/debug.zig");
@@ -75,17 +77,18 @@ pub const Engine = struct {
         // `ParseFailed` and `ValidateFailed` back into one error (D-197). The
         // other two outcomes still come from `wasm_module_new`, so each input
         // produces exactly one event on this surface as on the C one.
-        var native = _parser.parse(self.alloc, bytes) catch {
+        var native = _parser.parse(self.alloc, bytes) catch |err| {
             _hooks.emitCompile(self.c_engine, bytes.len, false);
-            return error.ParseFailed;
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;
         };
         errdefer native.deinit(self.alloc);
 
-        // The c_api Module is what `instantiate` runs.
-        // The outer parse (above) already succeeded, so a null here is a
-        // VALIDATION failure (frontendValidate false), not a parse error.
-        var bv: _vec.ByteVec = .{ .size = bytes.len, .data = @constCast(bytes.ptr) };
-        const c_mod = _api_instance.wasm_module_new(self.c_store, &bv) orelse return error.ValidateFailed;
+        // The c_api Module is what `instantiate` runs. The outer parse (above)
+        // already succeeded, so `Invalid` here is a VALIDATION failure.
+        const c_mod = _api_instance.moduleNew(self.c_store, bytes) catch |err| return switch (err) {
+            error.Invalid => error.ValidateFailed,
+            error.OutOfMemory => error.OutOfMemory,
+        };
 
         return Module{
             .alloc = self.alloc,

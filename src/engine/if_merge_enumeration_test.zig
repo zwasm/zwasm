@@ -854,7 +854,9 @@ const RunResult = union(enum) {
 // One compile and instantiation per engine, then every input.
 fn runAll(bytes: []const u8, use_jit: bool, fuel: zwasm.Module.Budget) [inputs.len]RunResult {
     var out: [inputs.len]RunResult = @splat(.decline);
-    var eng = zwasm.Engine.init(testing.allocator, .{}) catch return out;
+    // `c_allocator`: ~80,000 engines, which `testing.allocator`'s checks slow
+    // several times over; this test is about the engines, not the allocator.
+    var eng = zwasm.Engine.init(std.heap.c_allocator, .{}) catch return out;
     defer eng.deinit();
     var mod = eng.compile(bytes) catch return out;
     defer mod.deinit();
