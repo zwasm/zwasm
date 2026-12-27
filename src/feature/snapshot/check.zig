@@ -96,6 +96,7 @@ pub fn check(gpa: Allocator, module_bytes: []const u8) Error!void {
         var func = zir.ZirFunc.init(0, types[type_idx], entry.locals);
         defer func.deinit(arena);
         lower.lowerFunctionBody(arena, entry.body, &func, types, &.{}) catch |err| return decodeError(err);
+        // Ops after an unconditional terminator are not lowered (`Lowerer.emit`), and no engine runs them.
         for (func.instrs.items) |ins| switch (ins.op) {
             .@"table.set", .@"table.grow", .@"table.fill", .@"table.copy", .@"table.init" => return error.MutableTable,
             .@"data.drop", .@"elem.drop" => return error.SegmentDrop,
@@ -157,7 +158,8 @@ test "snapshot check: each refused fixture gives its row's error" {
 test "snapshot check: what D2 does not refuse is accepted" {
     // Active and passive data, an active element segment behind
     // `call_indirect`, a function import, an immutable funcref global, a
-    // start function, and `0xFC 0x09` / `0x26` bytes inside immediates.
+    // start function, `0xFC 0x09` / `0x26` bytes inside immediates, and
+    // `data.drop` / `elem.drop` / `table.set` after a `return`.
     try check(testing.allocator, @embedFile("testdata/accepted.wasm"));
 }
 
