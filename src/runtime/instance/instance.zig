@@ -20,6 +20,7 @@ const std = @import("std");
 
 const runtime_mod = @import("../runtime.zig");
 const debug = @import("../debug.zig");
+const build_options = @import("build_options");
 const store_mod = @import("../store.zig");
 const sections = @import("../../parse/sections.zig");
 const zir = @import("../../ir/zir.zig");
@@ -121,10 +122,16 @@ pub const Instance = struct {
     id: u64 = 0,
     /// ADR-0240 D5 — the bytes the module was made from, borrowed from the
     /// module handle (`Module.jit_borrowers`) until `wasm_store_delete`, for a
-    /// debugger to read. Empty for an Instance built outside instantiation.
-    /// `void` without `-Ddebugger` (D12).
-    module_bytes: if (debug.enabled) []const u8 else void = if (debug.enabled) &.{} else debug.off,
+    /// debugger to read, and for a snapshot to name and check its module
+    /// (ADR-0242 D6). Empty for an Instance built outside instantiation.
+    /// `void` unless `keeps_module_bytes`.
+    module_bytes: if (keeps_module_bytes) []const u8 else void = if (keeps_module_bytes) &.{} else {},
 };
+
+/// Whether an instance keeps its module's bytes: with `-Ddebugger`
+/// (ADR-0240 D12) or `-Dsnapshot` (ADR-0242 D9). Without either, the field is
+/// `void` and no borrow is taken.
+pub const keeps_module_bytes: bool = debug.enabled or build_options.snapshot;
 
 /// Structural type of an exported entity. Mirrors the four
 /// `ImportPayload` variants in `parse/sections.zig` but with

@@ -347,7 +347,9 @@ test "without -Ddebugger, the debugger's fields are void and add no byte (ADR-02
     inline for (.{ "debugger", "debug_generation", "debug_depth" }) |n| {
         try std.testing.expect(@FieldType(Engine, n) == void);
     }
-    try std.testing.expect(@FieldType(Instance, "module_bytes") == void);
+    // `-Dsnapshot` keeps the bytes too (ADR-0242 D6).
+    if (comptime !@import("instance/instance.zig").keeps_module_bytes)
+        try std.testing.expect(@FieldType(Instance, "module_bytes") == void);
     try expectSameLayout(Engine);
     try expectSameLayout(Runtime);
     try expectSameLayout(Instance);

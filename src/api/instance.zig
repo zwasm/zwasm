@@ -1626,7 +1626,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     // parked included (`Module.jit_borrowers`). Taken last, after every
     // fallible step, so no failure path can leave it held — nothing to
     // errdefer.
-    if (comptime debug.enabled) inst.module_bytes = bytes;
+    if (comptime runtime_instance.keeps_module_bytes) inst.module_bytes = bytes;
     @constCast(module).jit_borrowers += 1;
     return inst;
 }
@@ -1854,11 +1854,11 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
         failBuiltInstance(alloc, store, inst);
         return null;
     };
-    // ADR-0240 D5 — with `-Ddebugger`, from here every failure parks the
-    // instance, so it lives until `wasm_store_delete`, and a debugger can read
-    // the bytes it was made from as long as it lives. The borrow is
-    // `Module.jit_borrowers`'.
-    if (comptime debug.enabled) {
+    // ADR-0240 D5 / ADR-0242 D6 — with `-Ddebugger` or `-Dsnapshot`, from
+    // here every failure parks the instance, so it lives until
+    // `wasm_store_delete`, and the bytes it was made from can be read as long
+    // as it lives. The borrow is `Module.jit_borrowers`'.
+    if (comptime runtime_instance.keeps_module_bytes) {
         inst.module_bytes = bytes;
         @constCast(module).jit_borrowers += 1;
     }

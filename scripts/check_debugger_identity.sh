@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # scripts/check_debugger_identity.sh — ADR-0240 D12: a build without
 # `-Ddebugger` is byte for byte the build of the tree without the debugger.
+# ADR-0242 D9 asks the same of `-Dsnapshot`: IDENTITY_OPTION names the option
+# (default: debugger).
 #
 # Builds BASE (a ref, normally the merge base) and HEAD (a ref, or the working
 # tree when omitted) the same way and compares every allocated section
@@ -15,10 +17,10 @@
 # Two controls run first, in the same scratch directory:
 #   - A/A: BASE exported to two paths of different length builds the same
 #     bytes, so a path that leaks into a section cannot pass as identity;
-#   - positive: HEAD with -Ddebugger=true must differ from BASE in `.text`,
+#   - positive: HEAD with -D$IDENTITY_OPTION=true must differ from BASE in `.text`,
 #     so a comparison that sees nothing cannot pass either.
 #
-# Run once, in the PR that adds the debugger (ADR-0240 D12). Needs readelf
+# Run once, in the PR that adds the option (ADR-0240 D12, ADR-0242 D9). Needs readelf
 # and ar. Takes several ReleaseSafe builds: minutes.
 #
 # Usage:
@@ -30,6 +32,7 @@ base_ref="${1:?usage: check_debugger_identity.sh <base-ref> [<head-ref>]}"
 head_ref="${2:-}"
 git rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null || { echo "[identity] not a commit: $base_ref" >&2; exit 2; }
 cross="${IDENTITY_CROSS-aarch64-linux-gnu x86_64-windows-gnu}"
+option="${IDENTITY_OPTION:-debugger}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/zwasm-identity.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -151,7 +154,7 @@ compare_elf "control A/A (base at two paths), CLI ReleaseSafe" \
 }
 
 # Control 2, positive.
-build "$work/head" "$work/o_head_on" -Doptimize=ReleaseSafe -Ddebugger=true
+build "$work/head" "$work/o_head_on" -Doptimize=ReleaseSafe "-D$option=true"
 text_of() { # <file>
     local l
     l="$(alloc_sections "$1" | awk '$1 == ".text"')"
@@ -159,10 +162,10 @@ text_of() { # <file>
     section_bytes "$1" $(cut -d' ' -f2,4,5 <<<"$l")
 }
 if cmp -s <(text_of "$work/o_base_safe/bin/zwasm") <(text_of "$work/o_head_on/bin/zwasm"); then
-    echo "[identity] FAIL: control: -Ddebugger=true builds the same .text as base" >&2
+    echo "[identity] FAIL: control: -D$option=true builds the same .text as base" >&2
     exit 1
 fi
-echo "[identity] control positive: -Ddebugger=true differs from base in .text"
+echo "[identity] control positive: -D$option=true differs from base in .text"
 
 # The comparisons.
 build "$work/head" "$work/o_head_safe" -Doptimize=ReleaseSafe

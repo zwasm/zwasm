@@ -136,9 +136,10 @@ do none of this today.
    - **The default build is unchanged.** In the PR that adds the option, the
      default build's `.text`, `.rodata` and `.data` equal its merge-base's,
      for the CLI and `libzwasm`.
-   - **Tests.** The forced test tier with the debugger also sets
-     `snapshot = true`, so its suite runs in `test-all` on the Linux legs.
-     `test-snapshot` runs it anywhere, with the two-process runs of
+   - **Tests.** Two forced test tiers set `snapshot = true`: the debugger's,
+     and one with `-Dsnapshot` alone, the build where Decision 6 rests on this
+     option by itself. Both run in `test-all` on the Linux legs.
+     `test-snapshot` runs both anywhere, with the two-process runs of
      Decision 10.
 
 10. **wizer is the reference.** A counter module is snapshotted by
