@@ -58,8 +58,11 @@ contract is the doc comment on `NetworkCheck`.
 The runtime allocates from the allocator `Engine.init(alloc, .{})` takes: the
 engine's modules and instances, their GC heaps, traps and call buffers, and what
 `Caller.allocator()` returns. Linear memories with guard pages and JIT code are
-mapped from the OS instead, and the engine's internal `std.Io.Threaded` comes
-from `std.heap.c_allocator`.
+mapped from the OS instead, as are the process-wide tables that register each
+JIT instance's exception handlers, which are never freed. Two things come from
+`std.heap.c_allocator`: the engine's internal `std.Io.Threaded`, and the scratch
+a JIT instance's by-name export lookup parses the module into, freed before the
+call returns.
 
 ## Types
 
@@ -172,7 +175,7 @@ or `ProcExit`, and with `error.HostTrap` otherwise.
 
 ## Errors
 
-`Engine.compile` → `error{ParseFailed, ValidateFailed}`. `Instance.invoke` /
+`Engine.compile` → `error{ParseFailed, ValidateFailed, OutOfMemory}`. `Instance.invoke` /
 `TypedFunc.call` → `InvokeError` = binding-shape errors
 (`ExportNotFound`/`NotAFunc`/`ArgArityMismatch`/`ResultArityMismatch`) ∪ the
 full `Trap` set, so callers branch on the exact spec condition.

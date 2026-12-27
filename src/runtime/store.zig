@@ -164,6 +164,11 @@ pub const Store = struct {
     /// `store.zig` ↔ `api/instance.zig` circular import. See
     /// `.dev/c_api_instance_audit_2026-05-24.md` §3 C3.
     live_instances: std.ArrayList(*anyopaque) = .empty,
+    /// #835 — how many appends into `live_instances`, `zombies`,
+    /// `jit_zombies` or `orphaned_module_bytes` found no reserved slot and
+    /// left their entry out (`api/instance.zig` `appendReserved`). Zero
+    /// unless the reservation arithmetic is wrong; tests read it.
+    reserve_misses: u32 = 0,
 
     /// Register an instance under a host-import alias. The `name`
     /// bytes are caller-owned (NOT copied). Errors only on OOM in

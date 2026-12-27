@@ -528,6 +528,8 @@ const CountingAllocator = struct {
     live_allocs: usize = 0,
     live_bytes: usize = 0,
     alloc_calls: usize = 0,
+    /// While set, every allocation fails, as a spent budget does.
+    fail: bool = false,
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{
@@ -543,6 +545,7 @@ const CountingAllocator = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail) return null;
         const p = self.inner.vtable.alloc(self.inner.ptr, len, alignment, ret_addr) orelse return null;
         self.live_allocs += 1;
         self.live_bytes += len;
@@ -551,12 +554,14 @@ const CountingAllocator = struct {
     }
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail and new_len > memory.len) return false;
         if (!self.inner.vtable.resize(self.inner.ptr, memory, alignment, new_len, ret_addr)) return false;
         self.live_bytes = self.live_bytes - memory.len + new_len;
         return true;
     }
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (self.fail and new_len > memory.len) return null;
         const p = self.inner.vtable.remap(self.inner.ptr, memory, alignment, new_len, ret_addr) orelse return null;
         self.live_bytes = self.live_bytes - memory.len + new_len;
         return p;
@@ -595,7 +600,8 @@ test "zwasm facade T1.1: an instance and an invoke allocate from the Engine's al
             var results: [1]Value = .{.{ .i32 = 0 }};
             try inst.invoke("add", &.{ .{ .i32 = 2 }, .{ .i32 = 40 } }, &results);
             try std.testing.expectEqual(@as(i32, 42), results[0].i32);
-            try std.testing.expect(counting.alloc_calls > calls);
+            // A JIT invoke allocates only its lookup scratch, from c_allocator.
+            if (kind == .interp) try std.testing.expect(counting.alloc_calls > calls) else try std.testing.expectEqual(calls, counting.alloc_calls);
         }
     }
     try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
@@ -632,6 +638,85 @@ test "zwasm facade T1.1: a GC allocation comes from the Engine's allocator" {
         try inst.invoke("big", &.{}, &results);
         try std.testing.expectEqual(@as(i32, 1 << 20), results[0].i32);
         try std.testing.expect(counting.live_bytes >= before + (1 << 20));
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
+}
+
+test "zwasm facade T1.1: an instance deleted with the allocator spent is freed by Engine.deinit" {
+    // Parking a deleted instance must not allocate: a delete cannot report
+    // a failure.
+    inline for (.{ .interp, .auto }) |kind| {
+        inline for (.{ false, true }) |by_engine| {
+            var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+            {
+                var eng = try Engine.init(counting.allocator(), .{});
+                defer eng.deinit();
+                var mod = try eng.compile(&facade_add_wasm);
+                defer mod.deinit();
+                var inst = try mod.instantiate(.{ .engine = kind });
+                try std.testing.expectEqual(kind == .auto, inst.handle.jit != null);
+                counting.fail = true;
+                // `by_engine`: left to the store's teardown, which parks it.
+                if (!by_engine) inst.deinit();
+            }
+            try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
+        }
+    }
+}
+
+test "zwasm facade T1.1: compile with the allocator spent reports OutOfMemory, not a rejection" {
+    // Fail the n-th allocation `compile` makes, for every n it makes: each
+    // outcome is OutOfMemory or success, never ParseFailed / ValidateFailed.
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        var eng = try Engine.init(failing.allocator(), .{});
+        defer eng.deinit();
+        failing.fail_index = failing.alloc_index + n;
+        var mod = eng.compile(&facade_add_wasm) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        mod.deinit();
+        try std.testing.expect(!failing.has_induced_failure);
+        break;
+    }
+    try std.testing.expect(n > 2);
+}
+
+test "zwasm facade T1.1: a JIT instance finds its exports with the allocator spent" {
+    // A spent budget must not read as a missing export.
+    var counting: CountingAllocator = .{ .inner = std.testing.allocator };
+    {
+        var eng = try Engine.init(counting.allocator(), .{});
+        defer eng.deinit();
+        var add_mod = try eng.compile(&facade_add_wasm);
+        defer add_mod.deinit();
+        var g_mod = try eng.compile(&facade_global_wasm);
+        defer g_mod.deinit();
+        var t_mod = try eng.compile(&facade_table_wasm);
+        defer t_mod.deinit();
+        var add = try add_mod.instantiate(.{ .engine = .jit });
+        defer add.deinit();
+        var g = try g_mod.instantiate(.{ .engine = .jit });
+        defer g.deinit();
+        var t = try t_mod.instantiate(.{ .engine = .jit });
+        defer t.deinit();
+        var add_interp = try add_mod.instantiate(.{ .engine = .interp });
+        defer add_interp.deinit();
+        var lk = Linker.init(&eng);
+        defer lk.deinit();
+
+        counting.fail = true;
+        try std.testing.expect(add.exportFuncSig("add") != null);
+        var results: [1]Value = .{.{ .i32 = 0 }};
+        try add.invoke("add", &.{ .{ .i32 = 2 }, .{ .i32 = 40 } }, &results);
+        try std.testing.expectEqual(@as(i32, 42), results[0].i32);
+        try std.testing.expect(g.global("g_mut") != null);
+        try std.testing.expect(t.table("t") != null);
+        // The Linker takes an interpreter source only; its lookup does not
+        // allocate, so the spent budget shows as OutOfMemory.
+        try std.testing.expectError(error.OutOfMemory, lk.defineCrossModuleFunc("m", "add", &add_interp, "add"));
     }
     try std.testing.expectEqual(@as(usize, 0), counting.live_allocs);
 }

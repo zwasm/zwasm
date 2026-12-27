@@ -184,9 +184,7 @@ pub const Instance = struct {
         // instance, so an embedder sizing buffers before `invoke` saw ExportNotFound.
         if (self.handle.runtime == null) {
             const jit = self.jitHandle() orelse return null;
-            const store = self.handle.store orelse return null;
-            const alloc = _api_instance.storeAllocator(store) orelse return null;
-            return jit.exportFuncSig(alloc, name);
+            return jit.exportFuncSig(jit_lookup_scratch, name);
         }
         for (self.handle.exports_storage) |exp| {
             if (!std.mem.eql(u8, exp.name, name)) continue;
@@ -237,9 +235,7 @@ pub const Instance = struct {
         // ADR-0200 increment 5 — JIT-backed instance: resolve idx/valtype/
         // mutability from the bytes (the JIT path keeps no `export_types`).
         if (self.jitHandle()) |jit| {
-            const store = self.handle.store orelse return null;
-            const alloc = _api_instance.storeAllocator(store) orelse return null;
-            const desc = jit.exportGlobal(alloc, name) orelse return null;
+            const desc = jit.exportGlobal(jit_lookup_scratch, name) orelse return null;
             return .{
                 .backing = .{ .jit = jit },
                 .global_idx = desc.idx,
@@ -273,9 +269,7 @@ pub const Instance = struct {
         // ADR-0200 increment 5 — JIT-backed instance: resolve idx/reftype/max
         // from the bytes (the JIT path keeps no `export_types`).
         if (self.jitHandle()) |jit| {
-            const store = self.handle.store orelse return null;
-            const alloc = _api_instance.storeAllocator(store) orelse return null;
-            const desc = jit.exportTable(alloc, name) orelse return null;
+            const desc = jit.exportTable(jit_lookup_scratch, name) orelse return null;
             return .{
                 .backing = .{ .jit = jit },
                 .table_idx = desc.idx,
@@ -497,9 +491,7 @@ pub const Instance = struct {
         args: []const _zwasm.Value,
         results: []_zwasm.Value,
     ) InvokeError!void {
-        const store = self.handle.store orelse return error.ExportNotFound;
-        const alloc = _api_instance.storeAllocator(store) orelse return error.OutOfMemory;
-
+        const alloc = jit_lookup_scratch;
         const sig = jit.exportFuncSig(alloc, name) orelse return error.ExportNotFound;
         if (args.len != sig.params.len) return error.ArgArityMismatch;
         if (results.len != sig.results.len) return error.ResultArityMismatch;
@@ -537,6 +529,13 @@ pub const Instance = struct {
             return self.unsupportedShape(sig);
     }
 };
+
+/// A JIT instance's by-name export lookups re-parse the module, and free what
+/// they parsed before returning. Their scratch is c_allocator, not the
+/// Engine's: the getters' `?T` cannot carry OutOfMemory, so a spent budget
+/// would read as a missing export. PR #792 makes the function lookups
+/// allocation-free.
+const jit_lookup_scratch = std.heap.c_allocator;
 
 /// ADR-0200 — marshal a facade `Value` to the JIT host-invoke u64 bit-carrier
 /// (declaration order). i32/f32 occupy the low 32 bits. v128/ref carriers are

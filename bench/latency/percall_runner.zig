@@ -156,7 +156,9 @@ fn verify(gpa: std.mem.Allocator) !void {
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const gpa = init.gpa;
+    // `c_allocator`, as the CLI uses: the engines allocate from it, and this
+    // measures the runtime, not a safe build's checking allocator.
+    const gpa = std.heap.c_allocator;
     const builtin = @import("builtin");
 
     var buf: [8192]u8 = undefined;

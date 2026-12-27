@@ -355,10 +355,10 @@ pub export fn wasm_trap_message(t: ?*const Trap, out: ?*wasm_c_api.ByteVec) call
     const out_ptr = out orelse return;
     out_ptr.* = .{ .size = 0, .data = null };
     const handle = t orelse return;
-    const store = handle.store orelse return;
-    const alloc = wasm_c_api.storeAllocator(store) orelse return;
+    _ = handle.store orelse return;
     const ptr = handle.message_ptr orelse return;
-    const copy = alloc.alloc(u8, handle.message_len + 1) catch return;
+    // `c_allocator`: `wasm_byte_vec_delete` frees with it.
+    const copy = std.heap.c_allocator.alloc(u8, handle.message_len + 1) catch return;
     @memcpy(copy[0..handle.message_len], ptr[0..handle.message_len]);
     copy[handle.message_len] = 0;
     out_ptr.* = .{ .size = copy.len, .data = copy.ptr };
@@ -565,6 +565,22 @@ test "wasm_trap_new / message / delete: round-trip from caller-supplied message"
     try testing.expectEqual(@as(usize, 13), out.size);
     try testing.expectEqualStrings("host failure", out.data.?[0 .. out.size - 1]);
     try testing.expectEqual(@as(u8, 0), out.data.?[out.size - 1]);
+}
+
+test "wasm_trap_message on an engine with another allocator is freed by wasm_byte_vec_delete (#835)" {
+    const e = @import("instance.zig").engineNew(testing.allocator) orelse return error.EngineAllocFailed;
+    defer wasm_c_api.wasm_engine_delete(e);
+    const s = wasm_c_api.wasm_store_new(e) orelse return error.StoreAllocFailed;
+    defer wasm_c_api.wasm_store_delete(s);
+
+    var msg_bytes = "host failure".*;
+    const msg_bv: wasm_c_api.ByteVec = .{ .size = msg_bytes.len, .data = &msg_bytes };
+    const trap = wasm_trap_new(s, &msg_bv) orelse return error.TrapAllocFailed;
+    defer wasm_trap_delete(trap);
+    var out: wasm_c_api.ByteVec = .{ .size = 0, .data = null };
+    wasm_trap_message(trap, &out);
+    defer wasm_c_api.wasm_byte_vec_delete(&out);
+    try testing.expectEqualStrings("host failure", out.data.?[0 .. out.size - 1]);
 }
 
 test "#441: the message round-trips at the same length whether the caller NUL-terminates or not" {

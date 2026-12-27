@@ -427,8 +427,7 @@ fn parkInstance(alloc: std.mem.Allocator, store: *Store, inst: *Instance) bool {
             inst.arena = null;
         }
         inst.exports_storage = &.{};
-        // EXEMPT-FALLBACK: ADR-0014 — park OOM leaks the JitInstance and the instance rather than leave an importer's bridge thunk or a funcref's owner dangling.
-        store.jit_zombies.append(alloc, inst) catch {};
+        appendReserved(store, &store.jit_zombies, inst);
         return true;
     }
     const rt = inst.runtime orelse return false;
@@ -438,9 +437,36 @@ fn parkInstance(alloc: std.mem.Allocator, store: *Store, inst: *Instance) bool {
         return false;
     };
     inst.arena = null;
-    // EXEMPT-FALLBACK: ADR-0014 — a zombie-list OOM leaks the instance, runtime and arena rather than leave cross-module references dangling.
-    store.zombies.append(alloc, .{ .runtime = rt, .arena = arena, .instance = inst }) catch {};
+    appendReserved(store, &store.zombies, .{ .runtime = rt, .arena = arena, .instance = inst });
     return true;
+}
+
+/// Append into a slot `reserveParkSlots` held. A missed reservation leaves
+/// the entry out, leaking what it would have freed, rather than writing past
+/// the list, and counts in `store.reserve_misses`.
+/// EXEMPT-FALLBACK: ADR-0014 — a leak over a use-after-free or an out-of-bounds write.
+fn appendReserved(store: *Store, list: anytype, item: @TypeOf(list.items[0])) void {
+    if (list.items.len == list.capacity) {
+        store.reserve_misses +|= 1;
+        return;
+    }
+    list.appendAssumeCapacity(item);
+}
+
+/// Reserve, while instantiation can still fail with OOM, what the instance
+/// being built may take later where nothing can fail: its `live_instances`
+/// entry, a park slot in both lists, and a slot for its module's bytes.
+/// Parking runs at instance and store delete, where an allocation failure
+/// has nowhere to go. Holds `zombies` and `jit_zombies` each at a spare slot
+/// per live instance, and `orphaned_module_bytes` at one per live or parked
+/// instance, which is at least one per module an instance still borrows.
+fn reserveParkSlots(alloc: std.mem.Allocator, store: *Store) error{OutOfMemory}!void {
+    const n = store.live_instances.items.len + 1;
+    const parked = store.zombies.items.len + store.jit_zombies.items.len;
+    try store.live_instances.ensureUnusedCapacity(alloc, 1);
+    try store.zombies.ensureUnusedCapacity(alloc, n);
+    try store.jit_zombies.ensureUnusedCapacity(alloc, n);
+    try store.orphaned_module_bytes.ensureUnusedCapacity(alloc, n + parked);
 }
 
 /// #426 — enter a heap-pinned `JitInstance` in the process-global EH registry
@@ -623,27 +649,33 @@ fn offeredBytes(bv: *const ByteVec) ?[]const u8 {
 pub export fn wasm_module_new(s: ?*Store, binary: ?*const ByteVec) callconv(.c) ?*Module {
     const store = s orelse return null;
     const bv = binary orelse return null;
-    const alloc = storeAllocator(store) orelse return null;
+    if (store.engine == null) return null;
     const slice = offeredBytes(bv) orelse return null;
 
-    // #216 — the compile funnel: both outcomes are reported from here, and the
-    // Zig facade's `Engine.compile` routes its own success and its validation
-    // failure through this same call (only its pre-parse failure is raised
-    // separately, because it returns before reaching here).
-    if (!instantiate.frontendValidate(alloc, slice)) {
+    return moduleNew(store, slice) catch null;
+}
+
+/// `wasm_module_new` with the two failures apart: `Invalid` when validation
+/// rejects the bytes, `OutOfMemory` when an allocation failed on the way.
+/// #216 — the compile funnel: both outcomes are reported from here, and the
+/// Zig facade's `Engine.compile` routes its own success and its validation
+/// failure through this same call (only its pre-parse failure is raised
+/// separately, because it returns before reaching here). Allocates from the
+/// store's Engine, which `wasm_module_delete` frees with; the store must
+/// have one.
+pub fn moduleNew(store: *Store, slice: []const u8) error{ Invalid, OutOfMemory }!*Module {
+    const alloc = storeAllocator(store).?;
+    var witness: FailureWitness = .{ .inner = alloc };
+    if (!instantiate.frontendValidate(witness.allocator(), slice)) {
         hooks.emitCompile(store.engine, slice.len, false);
-        return null;
+        return if (witness.failed) error.OutOfMemory else error.Invalid;
     }
     hooks.emitCompile(store.engine, slice.len, true);
 
     // Copy the bytes so the Module owns them past the call.
-    const owned = alloc.dupe(u8, slice) catch return null;
+    const owned = try alloc.dupe(u8, slice);
     errdefer alloc.free(owned);
-
-    const m = alloc.create(Module) catch {
-        alloc.free(owned);
-        return null;
-    };
+    const m = try alloc.create(Module);
     m.* = .{
         .store = store,
         .bytes_ptr = owned.ptr,
@@ -651,6 +683,42 @@ pub export fn wasm_module_new(s: ?*Store, binary: ?*const ByteVec) callconv(.c) 
     };
     return m;
 }
+
+/// Forwards to `inner` and records whether an allocation failed, so a pass
+/// that answers only true or false (`frontendValidate`) can be told apart
+/// from a spent allocator.
+const FailureWitness = struct {
+    inner: std.mem.Allocator,
+    failed: bool = false,
+
+    fn allocator(self: *FailureWitness) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailureWitness = @ptrCast(@alignCast(ctx));
+        const p = self.inner.rawAlloc(len, a, ra);
+        if (p == null) self.failed = true;
+        return p;
+    }
+    // A refused resize or remap is not a failure: the caller falls back to `alloc`.
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *FailureWitness = @ptrCast(@alignCast(ctx));
+        return self.inner.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *FailureWitness = @ptrCast(@alignCast(ctx));
+        return self.inner.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *FailureWitness = @ptrCast(@alignCast(ctx));
+        self.inner.rawFree(m, a, ra);
+    }
+};
 
 /// `wasm_module_validate(store, binary)` — same pipeline as
 /// `_module_new` but discards the result; returns `true` if the
@@ -688,8 +756,7 @@ pub export fn wasm_module_delete(m: ?*Module) callconv(.c) void {
     if (handle.bytes_ptr) |p| {
         const bytes = p[0..handle.bytes_len];
         if (handle.jit_borrowers > 0) {
-            // EXEMPT-FALLBACK: ADR-0014 — deferral OOM accepts a byte-buffer leak over freeing memory a parked runtime aliases.
-            store.orphaned_module_bytes.append(alloc, bytes) catch {};
+            appendReserved(store, &store.orphaned_module_bytes, bytes);
         } else {
             alloc.free(bytes);
         }
@@ -1556,6 +1623,16 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
             return reject;
         };
     }
+    // The start can instantiate into this store before `inst` is registered,
+    // and those instances take the slots reserved for it. Final, not
+    // Declined: the interpreter would run the start a second time.
+    reserveParkSlots(alloc, store) catch {
+        unregisterJitEh(jit);
+        jit.deinit(alloc);
+        alloc.destroy(jit);
+        alloc.destroy(inst);
+        return error.Final;
+    };
 
     // ADR-0200 — surface the JIT's func exports through the C-API discovery path
     // (`wasm_instance_exports` + Func handles). The JIT compiles NO
@@ -1573,12 +1650,13 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     // arena holds the decoded export items + ExportType[]; names borrow the module bytes
     // (which outlive the instance). Freed in the JIT instance teardown via `inst.arena`.
     {
+        // Final for the reason given at the reservation above.
         const arena = alloc.create(std.heap.ArenaAllocator) catch {
             unregisterJitEh(jit);
             jit.deinit(alloc);
             alloc.destroy(jit);
             alloc.destroy(inst);
-            return error.Declined;
+            return error.Final;
         };
         arena.* = std.heap.ArenaAllocator.init(alloc);
         const a = arena.allocator();
@@ -1613,7 +1691,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
             jit.deinit(alloc);
             alloc.destroy(jit);
             alloc.destroy(inst);
-            return error.Declined;
+            return error.Final;
         }
         // Retain the arena only if it backs live export storage; else release
         // it — and with it the type section decoded above, which nothing can
@@ -1626,8 +1704,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     }
 
     // D-174 live-instance registry so wasm_store_delete cascades teardown.
-    // EXEMPT-FALLBACK: D-174 — append OOM degrades to forward-order-only teardown (matches interp path).
-    store.live_instances.append(alloc, @ptrCast(inst)) catch {};
+    appendReserved(store, &store.live_instances, @ptrCast(inst));
     // #360 — this runtime aliases the module's bytes for as long as it exists,
     // parked included (`Module.jit_borrowers`). Taken last, after every
     // fallible step, so no failure path can leave it held — nothing to
@@ -1739,6 +1816,7 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
         crossStoreModuleTrap(alloc, store, trap_out);
         return null;
     }
+    reserveParkSlots(alloc, store) catch return null;
 
     // ADR-0200 — per-instance engine fork, shared by EVERY entry point
     // (`instantiateFacade`, `wasm_instance_new`, `src/zwasm/linker.zig`). `.jit`
@@ -1749,8 +1827,9 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
     // tag of its rejection. `Declined` = a capability decline (an import it
     // cannot satisfy, a body it cannot compile): the rejection is before any
     // setup side-effect (preopens, start), so the interp retry below is
-    // clean. `Final` = a `(start)` trap (the interp would trap too) or the
-    // JIT's validity VERDICT on the module (#233), which the interpreter would
+    // clean. `Final` = a `(start)` trap (the interp would trap too), an
+    // allocation failure after the start ran (the interp would run it a
+    // second time), or the JIT's validity VERDICT on the module (#233), which the interpreter would
     // not re-judge, so re-running it would run an invalid module; the reason
     // is already in `trap_out` when it could be allocated.
     // `.claude/rules/single_slot_dual_meaning.md`: a bare `null` cannot carry
@@ -1843,14 +1922,9 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
     clearWasiExitStatus(store);
     defer if (nested_entry) clearWasiExitStatus(store);
 
-    // D-174 defensive fix: register inst in the store's live-instance
-    // list so wasm_store_delete can cascade-cleanup on reverse-order
-    // teardown. If the append OOMs the inst stays out of the cascade
-    // list — instance→store teardown order still works (the normal
-    // path); reverse-order would UAF as before. Accept the OOM-degrades-
-    // to-pre-D-174-behaviour rather than complicate the success path.
-    // EXEMPT-FALLBACK: D-174 — live_instances append OOM degrades to pre-fix behaviour; full ENOMEM propagation would require redesigning wasm_instance_new's allocator contract.
-    store.live_instances.append(alloc, @ptrCast(inst)) catch {};
+    // D-174: register inst in the store's live-instance list so
+    // wasm_store_delete can cascade-cleanup on reverse-order teardown.
+    appendReserved(store, &store.live_instances, @ptrCast(inst));
 
     instantiate.instantiateRuntime(bytes, inst, inst_rt, bindings, dispatchTable()) catch {
         // Per ADR-0014 §2.1 / 6.K.2 sub-change 4: park the failed
@@ -1944,8 +2018,8 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
 }
 
 /// D-174: linear-scan + swap-remove this inst from store.live_instances.
-/// No-op when inst isn't registered (the OOM-during-append path leaves
-/// inst out of the list but otherwise live). Cheap by construction —
+/// No-op when inst isn't registered (a missed reservation in
+/// `appendReserved` leaves inst out of the list but otherwise live). Cheap by construction —
 /// typical workloads have ≤ tens of instances per store.
 fn removeFromLiveInstances(store: *Store, inst: *Instance) void {
     const inst_opaque: *anyopaque = @ptrCast(inst);
@@ -5488,6 +5562,209 @@ test "#539: a host call from a deleted instance, reached through its importer, s
     defer wasm_instance_delete(z.b);
     try testing.expect(callFirstExport(z.b, &.{}) == null);
     try testing.expectEqual(@as(u32, 1), Host.calls);
+}
+
+/// #835 — fails only the allocation it is armed for, so a retry after the
+/// failure allocates as usual.
+const OneFailureAllocator = struct {
+    inner: std.mem.Allocator,
+    index: usize = 0,
+    fail_at: usize = std.math.maxInt(usize),
+    failed: bool = false,
+    fn allocator(self: *OneFailureAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OneFailureAllocator = @ptrCast(@alignCast(ctx));
+        defer self.index += 1;
+        if (self.index == self.fail_at) {
+            self.failed = true;
+            return null;
+        }
+        return self.inner.rawAlloc(len, alignment, ret_addr);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OneFailureAllocator = @ptrCast(@alignCast(ctx));
+        self.inner.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// #835 — the shapes of an instantiation that decide what it reserves and
+/// when: a host import, a start function, and a start that instantiates into
+/// its own store before its instance is registered.
+const ParkShape = enum { plain, start, import, import_start, nested };
+
+const park_engines = [_]EngineKind{ .interp, .jit, .auto };
+
+fn parkShapeWasm(shape: ParkShape) []const u8 {
+    return switch (shape) {
+        .plain => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 },
+        // (module (func) (start 0))
+        .start => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b },
+        // (module (import "h" "h" (func)))
+        .import => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00 },
+        // (module (import "h" "h" (func)) (func call 0) (start 1))
+        .import_start, .nested => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b },
+    };
+}
+
+/// One store with `count` modules of a `ParkShape`, an instance of each, and
+/// whatever their starts instantiated. Deletes are left to the test, in its
+/// order. 64 outgrows the slack an `ArrayList` keeps, so a reservation that
+/// is short shows as a miss rather than hiding in spare capacity.
+const ParkCase = struct {
+    s: *Store,
+    empty: *Module,
+    ms: [64]*Module = undefined,
+    insts: [64]?*Instance = @splat(null),
+    count: usize,
+    ft: *types_mod.FuncType,
+    host: *Func,
+    imports_arr: [1]?*Extern = .{null},
+    imports: ExternVec = .{ .size = 0, .data = null },
+
+    const types_mod = @import("types.zig");
+    const extern_new = @import("extern_new.zig");
+
+    /// What the host import does, and what the starts instantiated. A
+    /// nesting start fills `live_instances` to its capacity, so its own
+    /// instance has a slot only if one is reserved after the start.
+    const Host = struct {
+        var store: *Store = undefined;
+        var empty: *Module = undefined;
+        var engine: EngineKind = .auto;
+        var nest: bool = false;
+        var nested: [64]*Instance = undefined;
+        var nested_len: usize = 0;
+        var calls: usize = 0;
+        /// Whether a nesting start left `live_instances` at its capacity.
+        var filled: bool = false;
+        fn cb(_: ?*const ValVec, _: ?*ValVec) callconv(.c) ?*Trap {
+            calls += 1;
+            while (nest and nested_len < nested.len and store.live_instances.items.len < store.live_instances.capacity) {
+                nested[nested_len] = instanceNewWithEngine(store, empty, null, null, engine) orelse break;
+                nested_len += 1;
+            }
+            if (nest) filled = store.live_instances.items.len == store.live_instances.capacity;
+            return null;
+        }
+    };
+
+    fn init(self: *ParkCase, e: *Engine, shape: ParkShape, engine: EngineKind, count: usize) !void {
+        const plain = parkShapeWasm(.plain);
+        const bytes = parkShapeWasm(shape);
+        self.* = .{ .s = undefined, .empty = undefined, .count = count, .ft = undefined, .host = undefined };
+        self.s = wasm_store_new(e) orelse return error.StoreAllocFailed;
+        self.empty = wasm_module_new(self.s, &.{ .size = plain.len, .data = @constCast(plain.ptr) }) orelse return error.ModuleAllocFailed;
+        for (self.ms[0..count]) |*m| {
+            m.* = wasm_module_new(self.s, &.{ .size = bytes.len, .data = @constCast(bytes.ptr) }) orelse return error.ModuleAllocFailed;
+        }
+        self.ft = types_mod.wasm_functype_new(null, null) orelse return error.FuncTypeAllocFailed;
+        self.host = extern_new.wasm_func_new(self.s, self.ft, Host.cb) orelse return error.HostFuncAllocFailed;
+        self.imports_arr = .{extern_new.wasm_func_as_extern(self.host)};
+        self.imports = .{ .size = 1, .data = &self.imports_arr };
+        Host.store = self.s;
+        Host.empty = self.empty;
+        Host.engine = engine;
+        Host.nest = shape == .nested;
+        Host.nested_len = 0;
+        Host.calls = 0;
+        Host.filled = false;
+    }
+
+    /// Instantiate module `i`; the result stays in `insts[i]`.
+    fn instantiate(self: *ParkCase, i: usize, shape: ParkShape, engine: EngineKind) ?*Instance {
+        const imports: ?*const anyopaque = switch (shape) {
+            .import, .import_start, .nested => @ptrCast(&self.imports),
+            .plain, .start => null,
+        };
+        self.insts[i] = instanceNewWithEngine(self.s, self.ms[i], imports, null, engine);
+        return self.insts[i];
+    }
+
+    fn deleteInstances(self: *ParkCase) void {
+        for (self.insts[0..self.count]) |inst| if (inst) |i| wasm_instance_delete(i);
+        for (Host.nested[0..Host.nested_len]) |i| wasm_instance_delete(i);
+        Host.nested_len = 0;
+    }
+
+    fn deleteModules(self: *ParkCase) void {
+        for (self.ms[0..self.count]) |m| wasm_module_delete(m);
+        wasm_module_delete(self.empty);
+    }
+
+    /// The store goes last, so `reserve_misses` is read while it exists.
+    fn finish(self: *ParkCase) !void {
+        wasm_func_delete(self.host);
+        types_mod.wasm_functype_delete(self.ft);
+        const misses = self.s.reserve_misses;
+        wasm_store_delete(self.s);
+        try testing.expectEqual(@as(u32, 0), misses);
+    }
+};
+
+test "an allocation failure anywhere in an instantiation misses no reservation and runs its start at most once" {
+    // Fail the n-th allocation of the instantiation, for every n it makes,
+    // in every engine and shape. `.auto` retries on the interpreter after a
+    // JIT decline, so a start that ran before the failure must not run again.
+    for (park_engines) |engine| for (std.enums.values(ParkShape)) |shape| {
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            // `c_allocator`: this test counts misses and start runs; leaks
+            // are the next test's, which fails nothing.
+            var failing: OneFailureAllocator = .{ .inner = std.heap.c_allocator };
+            const e = engineNew(failing.allocator()) orelse return error.EngineAllocFailed;
+            defer wasm_engine_delete(e);
+            var c: ParkCase = undefined;
+            try c.init(e, shape, engine, 1);
+            failing.fail_at = failing.index + n;
+            const inst = c.instantiate(0, shape, engine);
+            failing.fail_at = std.math.maxInt(usize);
+            try testing.expect(ParkCase.Host.calls <= 1);
+            c.deleteInstances();
+            c.deleteModules();
+            try c.finish();
+            if (!failing.failed) {
+                try testing.expect(inst != null);
+                break;
+            }
+        }
+    };
+}
+
+test "every order of deleting instances, their modules and their store frees everything and misses no reservation" {
+    // `interleaved` deletes each instance before the next instantiation, so
+    // the parked ones outnumber the live ones the reservation is sized by.
+    const Order = enum { instance_first, module_first, store_cascades, interleaved };
+    for (park_engines) |engine| for (std.enums.values(ParkShape)) |shape| for ([_]usize{ 1, 64 }) |count| for (std.enums.values(Order)) |order| {
+        const e = engineNew(testing.allocator) orelse return error.EngineAllocFailed;
+        defer wasm_engine_delete(e);
+        var c: ParkCase = undefined;
+        try c.init(e, shape, engine, count);
+        for (0..count) |i| {
+            const inst = c.instantiate(i, shape, engine) orelse return error.InstanceAllocFailed;
+            if (engine != .auto) try testing.expectEqual(engine == .jit, inst.jit != null);
+            if (order == .interleaved) {
+                wasm_instance_delete(inst);
+                c.insts[i] = null;
+            }
+        }
+        // Only the first start fills the list; later ones find it grown.
+        if (count == 1) try testing.expectEqual(shape == .nested, ParkCase.Host.filled);
+        switch (order) {
+            .instance_first, .interleaved => {
+                c.deleteInstances();
+                c.deleteModules();
+            },
+            .module_first => {
+                c.deleteModules();
+                c.deleteInstances();
+            },
+            // The store's teardown parks the live instances itself.
+            .store_cascades => c.deleteModules(),
+        }
+        try c.finish();
+    };
 }
 
 test "wasm 2.0 c_api cross-module Store binding: wasm_store_delete cascades over live instance" {

@@ -129,7 +129,12 @@ of the c_api binding**, adopting:
    `mem.sliceAt(offset, len)`, `mem.read(T, offset)`,
    `mem.write(offset, value)`. Bounds-checked.
 8. **Allocator strict-pass** through `Engine.init(alloc,
-   opts)`. No `c_allocator` fallback.
+   opts)`: the runtime allocates from it (#835). Two things
+   take `c_allocator` instead: the engine's `std.Io.Threaded`
+   (std requires its allocator be thread-safe), and a JIT
+   instance's by-name export lookup scratch (the getters'
+   `?T` cannot carry `OutOfMemory`). Guarded memories, JIT
+   code and the JIT exception-handler tables come from the OS.
 9. **`Caller` ctx for host functions** (first parameter of
    host functions): `caller.memory()`, `caller.engine()`,
    `caller.instance()`, `caller.alloc()`.
