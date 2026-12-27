@@ -74,6 +74,9 @@ pub fn build(b: *std.Build) void {
     // debugger's source. A Zig package opts in with
     // `b.dependency("zwasm", .{ .debugger = true })`.
     const debugger = b.option(bool, "debugger", "Compile in the interpreter debugger (ADR-0240; default: false)") orelse false;
+    // ADR-0242 D9: snapshot / restore is compiled in only on request, the same
+    // way. A Zig package opts in with `b.dependency("zwasm", .{ .snapshot = true })`.
+    const snapshot = b.option(bool, "snapshot", "Compile in snapshot / restore (ADR-0242; default: false)") orelse false;
 
     // Zig does NOT bundle compiler-rt into a static library by default (the
     // implicit default only covers exe + dynamic lib), so a NON-zig linker
@@ -115,6 +118,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "trace_ringbuffer", trace_ringbuffer);
     options.addOption(bool, "trace_stackprobe", trace_stackprobe);
     options.addOption(bool, "debugger", debugger);
+    options.addOption(bool, "snapshot", snapshot);
     options.addOption(bool, "enable_component", enable_component);
     options.addOption(bool, "enable_wasi_p3", enable_wasi_p3);
     options.addOption([]const u8, "version", zon.version);
@@ -485,6 +489,7 @@ pub fn build(b: *std.Build) void {
     comp_options.addOption(bool, "trace_ringbuffer", trace_ringbuffer);
     comp_options.addOption(bool, "trace_stackprobe", trace_stackprobe);
     comp_options.addOption(bool, "debugger", debugger);
+    comp_options.addOption(bool, "snapshot", snapshot);
     comp_options.addOption(bool, "enable_component", true);
     comp_options.addOption(bool, "enable_wasi_p3", @backingInt(comp_wasi_level) >= @backingInt(WasiLevel.p3));
     comp_options.addOption([]const u8, "version", zon.version);
@@ -529,10 +534,17 @@ pub fn build(b: *std.Build) void {
     // `.p2` and `.p3` keep both sets reachable whatever `-Dwasi` says. Like
     // `core_comp` above, but on the Debug `optimize` (like `core_tests`, not
     // `runner_optimize`) since they run the unit suite, not a corpus runner.
-    // ADR-0240 D12: a third module, `.p3` with the debugger, holds the
-    // debugger's tests (`core_debugger`).
-    const Forced = struct { level: WasiLevel, debugger: bool };
-    const forced_tiers = [_]Forced{ .{ .level = .p2, .debugger = debugger }, .{ .level = .p3, .debugger = debugger }, .{ .level = .p3, .debugger = true } };
+    // ADR-0240 D12 / ADR-0242 D9: a third module, `.p3` with the debugger and
+    // snapshot / restore, holds the tests of the opt-in features
+    // (`core_debugger`); a fourth, `.p3` with snapshot / restore alone, is the
+    // build where `-Dsnapshot` by itself keeps an instance's module bytes.
+    const Forced = struct { level: WasiLevel, debugger: bool, snapshot: bool };
+    const forced_tiers = [_]Forced{
+        .{ .level = .p2, .debugger = debugger, .snapshot = snapshot },
+        .{ .level = .p3, .debugger = debugger, .snapshot = snapshot },
+        .{ .level = .p3, .debugger = true, .snapshot = true },
+        .{ .level = .p3, .debugger = false, .snapshot = true },
+    };
     var core_forced: [forced_tiers.len]*std.Build.Module = undefined;
     for (forced_tiers, &core_forced) |forced, *slot| {
         const level = forced.level;
@@ -543,6 +555,7 @@ pub fn build(b: *std.Build) void {
         forced_options.addOption(bool, "trace_ringbuffer", trace_ringbuffer);
         forced_options.addOption(bool, "trace_stackprobe", trace_stackprobe);
         forced_options.addOption(bool, "debugger", forced.debugger);
+        forced_options.addOption(bool, "snapshot", forced.snapshot);
         forced_options.addOption(bool, "enable_component", true);
         forced_options.addOption(bool, "enable_wasi_p3", level == .p3);
         forced_options.addOption([]const u8, "version", zon.version);
@@ -562,6 +575,7 @@ pub fn build(b: *std.Build) void {
     const core_p2 = core_forced[0];
     const core_p3 = core_forced[1];
     const core_debugger = core_forced[2];
+    const core_snapshot = core_forced[3];
     // `zig build test-list` — print every DISCOVERED test name (custom list
     // runner; sweep S5(c)). Runs on `core_debugger`, the maximal file set
     // under any `-Dwasi` (`.p3` plus the debugger's tests);
@@ -583,13 +597,20 @@ pub fn build(b: *std.Build) void {
     // `core_tests` omits the async tests.
     const p3_tests = b.addTest(.{ .root_module = core_p3, .filters = test_filters });
     const run_p3_tests = b.addRunArtifact(p3_tests);
-    // ADR-0240 D12: the unit suite with the debugger compiled in. test-all
-    // runs it on Linux (CI's two Linux legs); `test-debugger` runs it anywhere.
+    // ADR-0240 D12 / ADR-0242 D9: the unit suite with the opt-in features
+    // compiled in, and the suite with `-Dsnapshot` alone. test-all runs both
+    // on Linux (CI's two Linux legs); `test-debugger` and `test-snapshot` run
+    // them anywhere.
     const debugger_tests = b.addTest(.{ .root_module = core_debugger, .filters = test_filters });
     const run_debugger_tests = b.addRunArtifact(debugger_tests);
-    const test_debugger_step = b.step("test-debugger", "Run the unit tests of the -Ddebugger build (ADR-0240)");
+    const test_debugger_step = b.step("test-debugger", "Run the unit tests of the opt-in build: -Ddebugger and -Dsnapshot (ADR-0240, ADR-0242)");
     test_debugger_step.dependOn(&run_debugger_tests.step);
-    for ([_]*std.Build.Step.Run{ run_core_tests, run_p3_tests, run_debugger_tests }) |run| addTreeInputs(b, run, "test/component/wasip3_official");
+    const snapshot_tests = b.addTest(.{ .root_module = core_snapshot, .filters = test_filters });
+    const run_snapshot_tests = b.addRunArtifact(snapshot_tests);
+    const test_snapshot_step = b.step("test-snapshot", "Run the unit tests of the -Dsnapshot build, without and with -Ddebugger (ADR-0242)");
+    test_snapshot_step.dependOn(&run_snapshot_tests.step);
+    test_snapshot_step.dependOn(&run_debugger_tests.step);
+    for ([_]*std.Build.Step.Run{ run_core_tests, run_p3_tests, run_debugger_tests, run_snapshot_tests }) |run| addTreeInputs(b, run, "test/component/wasip3_official");
 
     // `zig build test-spec-simd` — §9.9 per ADR-0045. SIMD spec
     // assertion runner (parallel to spec_assert_runner). §9.9-a
@@ -2040,7 +2061,8 @@ pub fn build(b: *std.Build) void {
     if (@backingInt(wasi_level) < @backingInt(WasiLevel.p3)) test_all_step.dependOn(&run_p3_tests.step);
     // ADR-0240 D12 / decision 51: inside the two Linux legs; past ~2 min of
     // added leg time it moves to a CI job of its own.
-    if (target.result.os.tag == .linux and !debugger) test_all_step.dependOn(&run_debugger_tests.step);
+    if (target.result.os.tag == .linux and !(debugger and snapshot)) test_all_step.dependOn(&run_debugger_tests.step);
+    if (target.result.os.tag == .linux and !(!debugger and snapshot)) test_all_step.dependOn(&run_snapshot_tests.step);
     // ADR-0174 win-harden-I: assert the resource runners FAIL on a missing
     // corpus root (no silent "0 manifests" skip) on EVERY host incl. the Windows host.
     test_all_step.dependOn(&run_simd_absent.step);

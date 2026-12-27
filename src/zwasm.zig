@@ -417,6 +417,10 @@ test {
         _ = @import("zwasm/debug_test.zig");
         _ = @import("interp/dispatch_debug_test.zig");
     }
+    // ADR-0242 D2: the check is a function of bytes, so every build runs its
+    // tests; the `-Dsnapshot` tests read a field that is `void` without it.
+    _ = @import("feature/snapshot/check.zig");
+    if (comptime @import("build_options").snapshot) _ = @import("zwasm/snapshot_test.zig");
     _ = @import("runtime/frame.zig");
     _ = @import("interp/dispatch.zig");
     _ = @import("interp/mvp.zig");
