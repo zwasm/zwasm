@@ -1,10 +1,11 @@
 //! Host calls while the host runs guest code to lower or lift a value: the
 //! guest's `cabi_realloc` and an export's post-return (Component Model,
-//! Canonical ABI: `may_leave` is false while they run). One test per runner in
-//! `host_func_marshal.enterLowering`'s callers: the call is refused, the
-//! counter is back at 0 after a refused or trapping run, and the next call
-//! works. Fixtures: `test/component/host_call_scope*.wat` (each header says
-//! what its exports do).
+//! Canonical ABI: `may_leave` is false while they run). One test per caller of
+//! `host_func_marshal.enterLowering`: a host call made below it is refused, the
+//! counter is back at 0 after the refused or trapping run, and the next call
+//! works. A single-module component imports nothing, so its two callers are
+//! tested only for the counter. Fixtures: `test/component/host_call_scope*.wat`
+//! (each header says what its exports do).
 
 const std = @import("std");
 const testing = std.testing;
@@ -99,6 +100,19 @@ test "host call scope: an argument's cabi_realloc may not call an import" {
     try testing.expectError(error.AllocFailed, component.invokeTypedBuilt(&built, "take", &arg, testing.allocator));
     try testing.expect(!marshal.inLowering());
     try invokeVoid(&built, "disarm");
+    try testing.expect((try component.invokeTypedBuilt(&built, "take", &arg, testing.allocator)) == null);
+}
+
+test "host call scope: a cabi_realloc and a post-return may call the built-ins that stay in the instance" {
+    var f: Fixture = undefined;
+    try f.init("test/component/host_call_scope.wasm");
+    defer f.deinit();
+    var built = try cwasi.buildWasiP2Component(&f.eng, testing.allocator, f.bytes, &f.host, .{});
+    defer built.deinit();
+    const arg = [_]component.ComponentValue{.{ .string = "hi" }};
+
+    try invokeVoid(&built, "arm-local");
+    try expectProbeOk(&built);
     try testing.expect((try component.invokeTypedBuilt(&built, "take", &arg, testing.allocator)) == null);
 }
 

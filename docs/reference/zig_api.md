@@ -174,7 +174,9 @@ A host fn that returns an error ends `invoke` with it when it is a `Trap` name
 or `ProcExit`, and with `error.HostTrap` otherwise.
 A host fn is not run while a component's `cabi_realloc` or post-return runs on
 the same thread (the Component Model forbids that call): the call traps with
-`error.HostTrap`.
+`error.HostTrap`. A typed invoke that lowers an argument through that
+`cabi_realloc` fails with `error.AllocFailed` instead, and a call across a
+component graph with `error.OutOfBoundsStore`.
 
 ## Errors
 
