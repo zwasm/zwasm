@@ -125,7 +125,7 @@ pub const Instance = struct {
     /// debugger to read, and for a snapshot to name and check its module
     /// (ADR-0242 D6). Empty for an Instance built outside instantiation.
     /// `void` unless `keeps_module_bytes`.
-    module_bytes: if (keeps_module_bytes) []const u8 else void = if (keeps_module_bytes) &.{} else {},
+    module_bytes: if (keeps_module_bytes) []const u8 else void = if (keeps_module_bytes) &.{} else debug.off,
 };
 
 /// Whether an instance keeps its module's bytes: with `-Ddebugger`
