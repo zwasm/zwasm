@@ -151,45 +151,103 @@ fn computeMacos(headroom: usize) usize {
 
 const StackBounds = struct { low: usize, high: usize };
 
-/// Parse the `[stack]` mapping from `/proc/self/maps` for the current
-/// process. The kernel labels only the MAIN thread's stack `[stack]`, so on
-/// any other thread this is still the main thread's range: call it only when
-/// `isMainThread()`. Uses raw `std.os.linux.*` syscalls (no allocator, no
-/// `std.Io` — Zig 0.16 routes file IO through `std.Io` which a leaf query cannot take; these
-/// wrappers are off the ADR-0070 libc boundary) so it stays valid here.
+/// The `[stack]` range from `/proc/self/maps`. The kernel labels only the MAIN
+/// thread's stack `[stack]`, so on any other thread this is still the main
+/// thread's range: call it only when `isMainThread()`. Uses raw
+/// `std.os.linux.*` syscalls (no allocator, no `std.Io` — Zig 0.16 routes file
+/// IO through `std.Io` which a leaf query cannot take; these wrappers are off
+/// the ADR-0070 libc boundary) so it stays valid here.
 fn procStackBounds() ?StackBounds {
     const linux = std.os.linux;
     const open_rc = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0);
     if (@as(isize, @bitCast(open_rc)) < 0) return null;
     const fd: linux.fd_t = @intCast(open_rc);
     defer _ = linux.close(fd);
-    // The `[stack]` entry sits at the high end of the address space, so it is
-    // the last mapping; 64 KiB comfortably holds a static binary's whole map.
-    var buf: [64 * 1024]u8 = undefined;
-    var len: usize = 0;
-    while (len < buf.len) {
-        const rc = linux.read(fd, buf[len..].ptr, buf.len - len);
-        const sr = @as(isize, @bitCast(rc));
-        if (sr < 0) return null;
-        if (sr == 0) break;
-        len += @intCast(sr);
-    }
-    return parseProcMapsStack(buf[0..len]);
+    const FdSource = struct {
+        fd: linux.fd_t,
+        fn read(src: @This(), dest: []u8) isize {
+            return @bitCast(linux.read(src.fd, dest.ptr, dest.len));
+        }
+    };
+    return scanMapsForStack(FdSource{ .fd = fd });
 }
 
-/// Pure parse of `/proc/self/maps` text: find the `[stack]` mapping and return
-/// its `low-high` address range. Split out from the syscall reader so it is
-/// host-independent and unit-testable. A maps line is
-/// `low-high perms offset dev inode  pathname`; `[stack]` is the pathname.
+/// Per-thread cache of the main thread's stack top from `procStackBounds`.
+/// The top does not move for the thread's lifetime, and reading the listing
+/// costs a syscall per window with the stack the read needs, on every JIT entry
+/// and GC scan otherwise. 0 = not read yet; a failed read is not cached.
+threadlocal var main_stack_top_cache: usize = 0;
+
+/// The main thread's stack top (`procStackBounds().high`), cached per thread.
+fn mainStackTop() ?usize {
+    if (main_stack_top_cache != 0) return main_stack_top_cache;
+    const b = procStackBounds() orelse return null;
+    main_stack_top_cache = b.high;
+    return b.high;
+}
+
+/// Read a maps listing from `source` (`read([]u8) isize`, 0 at the end, < 0 on
+/// error) to its end and return the last `[stack]` range. The listing is read
+/// whole: its length grows with the process's mappings and `[stack]` is near
+/// the end, so any cap loses it in a process that maps enough. A line longer
+/// than the window is skipped; a `[stack]` line is far shorter.
+fn scanMapsForStack(source: anytype) ?StackBounds {
+    var buf: [2 * 1024]u8 = undefined;
+    var len: usize = 0;
+    var skipping = false; // inside a line that did not fit the window
+    var found: ?StackBounds = null;
+    while (true) {
+        // An empty slice would read 0 and end the scan early.
+        std.debug.assert(len < buf.len);
+        const n = source.read(buf[len..]);
+        if (n < 0) return null;
+        len += @intCast(n);
+        var start: usize = 0;
+        while (std.mem.findScalarPos(u8, buf[0..len], start, '\n')) |nl| {
+            if (!skipping) {
+                if (parseMapsLineStack(buf[start..nl])) |b| found = b;
+            }
+            skipping = false;
+            start = nl + 1;
+        }
+        if (n == 0) {
+            if (!skipping) {
+                if (parseMapsLineStack(buf[start..len])) |b| found = b;
+            }
+            return found;
+        }
+        if (start == 0 and len == buf.len) {
+            skipping = true;
+            len = 0;
+        } else {
+            std.mem.copyForwards(u8, buf[0 .. len - start], buf[start..len]);
+            len -= start;
+        }
+    }
+}
+
+/// Pure parse of `/proc/self/maps` text: the last `[stack]` mapping's range.
 fn parseProcMapsStack(content: []const u8) ?StackBounds {
-    const idx = std.mem.findLast(u8, content, "[stack]") orelse return null;
-    const line_start = if (std.mem.findScalarLast(u8, content[0..idx], '\n')) |nl| nl + 1 else 0;
-    const line = content[line_start..idx];
-    const dash = std.mem.findScalar(u8, line, '-') orelse return null;
-    const low = std.fmt.parseInt(usize, line[0..dash], 16) catch return null;
-    const rest = line[dash + 1 ..];
-    const sp = std.mem.findScalar(u8, rest, ' ') orelse return null;
-    const high = std.fmt.parseInt(usize, rest[0..sp], 16) catch return null;
+    var found: ?StackBounds = null;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        if (parseMapsLineStack(line)) |b| found = b;
+    }
+    return found;
+}
+
+/// The `low-high` range of one maps line whose pathname is exactly `[stack]`.
+/// A line is `low-high perms offset dev inode`, then the pathname after
+/// padding; comparing the whole field keeps a file whose path contains
+/// `[stack]` from being taken for the stack.
+fn parseMapsLineStack(line: []const u8) ?StackBounds {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    const range = fields.next() orelse return null;
+    for (0..4) |_| _ = fields.next() orelse return null;
+    if (!std.mem.eql(u8, fields.rest(), "[stack]")) return null;
+    const dash = std.mem.findScalar(u8, range, '-') orelse return null;
+    const low = std.fmt.parseInt(usize, range[0..dash], 16) catch return null;
+    const high = std.fmt.parseInt(usize, range[dash + 1 ..], 16) catch return null;
     if (high <= low) return null;
     return .{ .low = low, .high = high };
 }
@@ -247,10 +305,10 @@ fn computeLinux(headroom: usize) usize {
             // extent mapped so far, not its limit.
             // True low = top - RLIMIT_STACK. Disabled if either is
             // unavailable — the prologue then relies on the OS guard page.
-            const b = procStackBounds() orelse return disabled;
+            const top = mainStackTop() orelse return disabled;
             const rlimit = linuxStackRlimit() orelse return disabled;
-            if (rlimit >= b.high) return disabled;
-            return b.high - rlimit + headroom;
+            if (rlimit >= top) return disabled;
+            return top - rlimit + headroom;
         }
     }
     const t = pthreadStackBounds() orelse return disabled;
@@ -281,10 +339,9 @@ fn computeWindows(headroom: usize) usize {
 /// like live `GcRef`s and conservatively marks them, covering refs
 /// held in JIT/host native frames that the precise interp root walk
 /// does not see. Reuses the same per-platform pthread/TIB queries as
-/// `computeStackLimit` (which returns the LOW limit). Returns `0`
-/// (disabled) on query failure / unsupported platform — the caller
-/// then skips the native-stack scan (the interp walk still runs, so
-/// correctness is preserved under the non-moving no-reclaim model).
+/// `computeStackLimit` (which returns the LOW limit). Returns `0` on
+/// query failure / unsupported platform; the collector then frees
+/// nothing that cycle (`scanNativeStackRoots`).
 pub fn nativeStackHigh() usize {
     if (comptime builtin.os.tag == .macos) {
         const high_opt = pthread_get_stackaddr_np(std.c.pthread_self());
@@ -292,8 +349,7 @@ pub fn nativeStackHigh() usize {
     } else if (comptime builtin.os.tag == .linux) {
         if (comptime !builtin.abi.isGnu()) {
             if (isMainThread()) {
-                const b = procStackBounds() orelse return 0;
-                return b.high;
+                return mainStackTop() orelse 0;
             }
         }
         const t = pthreadStackBounds() orelse return 0;
@@ -426,9 +482,49 @@ test "parseProcMapsStack: returns null when no [stack] mapping is present" {
     try testing.expectEqual(@as(?StackBounds, null), parseProcMapsStack(maps));
 }
 
+test "parseProcMapsStack: a file whose path contains [stack] is not the stack" {
+    const maps =
+        \\7ffd2c3e0000-7ffd2c401000 rw-p 00000000 00:00 0     [stack]
+        \\7f0000000000-7f0000001000 r--p 00000000 fe:01 99     /tmp/x [stack]
+        \\7f0000001000-7f0000002000 r--p 00000000 fe:01 98     /tmp/[stack]
+        \\
+    ;
+    const b = parseProcMapsStack(maps) orelse return error.NoStackMapping;
+    try testing.expectEqual(@as(usize, 0x7ffd2c3e0000), b.low);
+}
+
+test "scanMapsForStack: reads past 64 KiB, across reads, past a line longer than its window" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    var i: usize = 0;
+    while (i < 3000) : (i += 1) {
+        try text.print(testing.allocator, "{x:0>12}-{x:0>12} ---p 00000000 00:00 0\n", .{ 0x100000000 + i * 0x2000, 0x100001000 + i * 0x2000 });
+    }
+    try text.appendSlice(testing.allocator, "7f0000000000-7f0000001000 r--p 00000000 fe:01 7     /");
+    try text.appendNTimes(testing.allocator, 'a', 20 * 1024);
+    try text.appendSlice(testing.allocator, "\n7ffd2c3e0000-7ffd2c401000 rw-p 00000000 00:00 0     [stack]\n");
+    try text.appendSlice(testing.allocator, "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0     [vsyscall]\n");
+    try testing.expect(text.items.len > 64 * 1024);
+
+    const Chunked = struct {
+        data: []const u8,
+        pos: *usize,
+        fn read(src: @This(), dest: []u8) isize {
+            const n = @min(dest.len, 1000, src.data.len - src.pos.*);
+            @memcpy(dest[0..n], src.data[src.pos.*..][0..n]);
+            src.pos.* += n;
+            return @intCast(n);
+        }
+    };
+    var pos: usize = 0;
+    const b = scanMapsForStack(Chunked{ .data = text.items, .pos = &pos }) orelse return error.NoStackMapping;
+    try testing.expectEqual(@as(usize, 0x7ffd2c3e0000), b.low);
+    try testing.expectEqual(@as(usize, 0x7ffd2c401000), b.high);
+}
+
 test "nativeStackHigh: top-of-stack is above the current frame on supported hosts" {
     const high = nativeStackHigh();
-    if (high == 0) return; // unsupported / query failed — the scan caller skips
+    if (high == 0) return; // unsupported / query failed — the collector then frees nothing
     const sp = @frameAddress();
     // Stack grows down: the top (high) sits above the current frame.
     try testing.expect(high > sp);
@@ -477,4 +573,32 @@ test "computeStackLimit and nativeStackHigh: on non-glibc Linux the main thread 
     if (rlimit >= b.high) return;
     try testing.expectEqual(b.high - rlimit, computeStackLimit(0));
     try testing.expectEqual(b.high, nativeStackHigh());
+}
+
+test "computeStackLimit and nativeStackHigh: the main thread keeps its bounds when /proc/self/maps is longer than 64 KiB" {
+    if (builtin.os.tag != .linux) return;
+    if (!isMainThread()) return;
+    const want_limit = computeStackLimit(0);
+    const want_high = nativeStackHigh();
+    const want_top = (procStackBounds() orelse return).high;
+    if (want_limit == disabled or want_high == 0) return;
+
+    // Pages with alternating protections never merge, so each is its own
+    // mapping line (~50 bytes): 4096 of them make the listing ~200 KiB.
+    const linux = std.os.linux;
+    const page = std.heap.pageSize();
+    const n: usize = 4096;
+    const rc = linux.mmap(null, n * page, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (@as(isize, @bitCast(rc)) < 0) return;
+    defer _ = linux.munmap(@ptrFromInt(rc), n * page);
+    var i: usize = 0;
+    while (i < n) : (i += 2) {
+        if (@as(isize, @bitCast(linux.mprotect(@ptrFromInt(rc + i * page), page, .{}))) < 0) return;
+    }
+
+    const b = procStackBounds() orelse return error.NoStackMapping;
+    try testing.expectEqual(want_top, b.high);
+    main_stack_top_cache = 0; // so the two below read the listing, not the cache
+    try testing.expectEqual(want_high, nativeStackHigh());
+    try testing.expectEqual(want_limit, computeStackLimit(0));
 }
