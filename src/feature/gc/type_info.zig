@@ -21,6 +21,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const sections = @import("../../parse/sections.zig");
+const type_registry = @import("../../runtime/type_registry.zig");
 
 pub const Error = error{
     /// v128 field declared in a struct/array typedef. Deferred per
@@ -138,14 +139,10 @@ pub const GcTypeInfos = struct {
     entries: []TypeInfo,
     struct_infos: []?StructInfo,
     array_infos: []?ArrayInfo,
-    /// 10.G cycle 168 (ADR-0126 Phase-10a) — structural canonical id per
-    /// type. Two types with the same id are canonically equal (Wasm 3.0
-    /// GC §4.2.8): same kind + finality + canonical supertype + field/
-    /// elem/param-result structure. Concrete-ref fields fold the RAW
-    /// target index (conservative — recursive canonical-equal-but-
-    /// distinct-index refs do NOT merge yet; that's Phase-10b). Consulted
-    /// by `concreteReaches` (RTT) so ref.test on a structurally-equal
-    /// type matches (ref_test test-canon).
+    /// Canonical id per type: the smallest index iso-recursively equal to it
+    /// (Wasm 3.0 §3.3, ADR-0126), as `fillCanonicalIds` computes it. Two types
+    /// share an id exactly when they are equal. Consulted by
+    /// `concreteReachesGti` so `ref.test` on an equal type matches.
     canonical_ids: []const u64,
 };
 
@@ -264,26 +261,8 @@ pub fn materialiseGcTypes(alloc: Allocator, types: sections.Types) Error!GcTypeI
         }
     }
 
-    // ADR-0126 cyc177 (Phase-10b) — PRECISE equivalence-class canonical
-    // ids: `canonical_ids[i]` = the smallest index `j ≤ i` iso-recursively
-    // canonically equal to `i` (`sections.canonicalEqual`, which compares
-    // whole rec groups with positional intra-group / canonical inter-group
-    // refs per Wasm 3.0 GC §3.3). Two types share an id iff interchangeable,
-    // so the runtime `ref.test`/`ref.cast` canonical match (`concreteReaches`)
-    // is precise across rec-group boundaries AND keeps rec-group-distinct
-    // look-alikes separate. O(n²) pairwise; n = per-module type count (small).
     const canonical_ids = try alloc.alloc(u64, n);
-    for (0..n) |i| {
-        var rep: u32 = @intCast(i);
-        var j: u32 = 0;
-        while (j < i) : (j += 1) {
-            if (sections.canonicalEqual(&types, j, @intCast(i))) {
-                rep = j;
-                break;
-            }
-        }
-        canonical_ids[i] = rep;
-    }
+    try fillCanonicalIds(alloc, &types, canonical_ids);
 
     return .{
         .entries = entries,
@@ -291,6 +270,87 @@ pub fn materialiseGcTypes(alloc: Allocator, types: sections.Types) Error!GcTypeI
         .array_infos = array_infos,
         .canonical_ids = canonical_ids,
     };
+}
+
+/// Wasm 3.0 §3.3 (type equivalence) — `ids[i]` = the smallest index iso-recursively
+/// equal to `i` (ADR-0126), so two types share an id exactly when they are
+/// interchangeable, across rec-group boundaries, and rec-group-distinct look-alikes
+/// stay apart. A group's key names each earlier type by its id
+/// (`type_registry.appendGroupKey`), so equal keys mean equal groups. Groups are
+/// taken in order of `type_registry.referenceDepth`, which equal groups share and
+/// which puts every type a key names in a shallower group; the groups of one depth
+/// are sorted by key, and the first group of each run of equal keys gives its
+/// indices to the rest. No hashing, so no input degrades it: O(K log n) for keys
+/// of K bytes over n groups.
+fn fillCanonicalIds(alloc: Allocator, types: *const sections.Types, ids: []u64) Allocator.Error!void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n: u32 = @intCast(ids.len);
+    const ids32 = try a.alloc(u32, n);
+    @memset(ids32, type_registry.no_id);
+    const depths = try a.alloc(u32, n);
+
+    const Group = struct { start: u32, end: u32, depth: u32, key_off: usize = 0, key_len: usize = 0 };
+    var groups: std.ArrayList(Group) = .empty;
+    var max_depth: u32 = 0;
+    var start: u32 = 0;
+    while (start < n) {
+        const end = @min(type_registry.groupEnd(types, start), n);
+        const d = type_registry.referenceDepth(types, start, end, depths[0..start]);
+        @memset(depths[start..end], d);
+        try groups.append(a, .{ .start = start, .end = end, .depth = d });
+        max_depth = @max(max_depth, d);
+        start = end;
+    }
+
+    // The groups bucketed by depth, each bucket in index order.
+    const bounds = try a.alloc(u32, max_depth + 2);
+    @memset(bounds, 0);
+    for (groups.items) |g| bounds[g.depth + 1] += 1;
+    for (1..bounds.len) |i| bounds[i] += bounds[i - 1];
+    const order = try a.alloc(u32, groups.items.len);
+    const next = try a.dupe(u32, bounds[0 .. max_depth + 1]);
+    for (groups.items, 0..) |g, gi| {
+        order[next[g.depth]] = @intCast(gi);
+        next[g.depth] += 1;
+    }
+
+    var keys: std.ArrayList(u8) = .empty;
+    const ByKey = struct {
+        groups: []const Group,
+        keys: []const u8,
+        fn key(c: @This(), gi: u32) []const u8 {
+            const g = c.groups[gi];
+            return c.keys[g.key_off..][0..g.key_len];
+        }
+        fn lessThan(c: @This(), x: u32, y: u32) bool {
+            return switch (std.mem.order(u8, c.key(x), c.key(y))) {
+                .lt => true,
+                .gt => false,
+                .eq => c.groups[x].start < c.groups[y].start,
+            };
+        }
+    };
+    for (0..max_depth + 1) |d| {
+        const bucket = order[bounds[d]..bounds[d + 1]];
+        keys.clearRetainingCapacity();
+        for (bucket) |gi| {
+            const g = &groups.items[gi];
+            g.key_off = keys.items.len;
+            try type_registry.appendGroupKey(&keys, a, types, g.start, g.end, ids32[0..g.start]);
+            g.key_len = keys.items.len - g.key_off;
+        }
+        const ctx: ByKey = .{ .groups = groups.items, .keys = keys.items };
+        std.sort.pdq(u32, bucket, ctx, ByKey.lessThan);
+        var first: u32 = 0;
+        for (bucket, 0..) |gi, k| {
+            const g = groups.items[gi];
+            if (k == 0 or !std.mem.eql(u8, ctx.key(bucket[k - 1]), ctx.key(gi))) first = g.start;
+            for (g.start..g.end) |i| ids32[i] = first + @as(u32, @intCast(i - g.start));
+        }
+    }
+    for (ids, ids32) |*dst, src| dst.* = src;
 }
 
 // ============================================================
@@ -445,4 +505,219 @@ test "FieldInfo + TypeInfo extern alignment stays stable" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(FieldInfo));
     // TypeInfo: 8*4 supertype + 1 depth + 1 kind + 2 pad + 4 field_count = 40
     try testing.expectEqual(@as(usize, 40), @sizeOf(TypeInfo));
+}
+
+/// `canonical_ids` as the pairwise compare defines it: for each type, the
+/// first earlier type `sections.canonicalEqual` calls equal. Exact for the
+/// small sections the tests below generate (references nest far less than
+/// its depth guard).
+fn pairwiseCanonicalIds(types: *const sections.Types, out: []u64) void {
+    for (out, 0..) |*o, i| {
+        var rep: u32 = @intCast(i);
+        for (0..i) |j| if (sections.canonicalEqual(types, @intCast(j), @intCast(i))) {
+            rep = @intCast(j);
+            break;
+        };
+        o.* = rep;
+    }
+}
+
+fn appendLeb(buf: *std.ArrayList(u8), v: u32) !void {
+    var x = v;
+    while (true) {
+        const b: u8 = @intCast(x & 0x7f);
+        x >>= 7;
+        if (x == 0) return buf.append(testing.allocator, b);
+        try buf.append(testing.allocator, b | 0x80);
+    }
+}
+
+/// A concrete reference as a heap type: s33, so an index of 64 or more needs
+/// two bytes even below 128.
+fn appendRef(buf: *std.ArrayList(u8), nullable: bool, idx: u32) !void {
+    try buf.append(testing.allocator, if (nullable) 0x63 else 0x64);
+    var x: u32 = idx;
+    while (true) {
+        const b: u8 = @intCast(x & 0x7f);
+        x >>= 7;
+        if (x == 0 and b & 0x40 == 0) return buf.append(testing.allocator, b);
+        try buf.append(testing.allocator, b | 0x80);
+    }
+}
+
+/// The ids instantiation gives `body`'s types (`materialiseGcTypes`).
+fn canonicalIdsOf(body: []const u8, out: []u64) !void {
+    var r = try decodeAndMaterialise(body);
+    defer r.arena.deinit();
+    try testing.expectEqual(out.len, r.gti.canonical_ids.len);
+    @memcpy(out, r.gti.canonical_ids);
+}
+
+test "canonical ids: two equal chains get the same ids however deep their references nest" {
+    // Twice: c0 = (struct), c_k = (struct (field (ref null c_{k-1}))), 70 levels.
+    const levels = 70;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try appendLeb(&body, 2 * levels);
+    for (0..2) |chain| for (0..levels) |k| {
+        if (k == 0) {
+            try body.appendSlice(testing.allocator, &.{ 0x5f, 0x00 });
+        } else {
+            try body.appendSlice(testing.allocator, &.{ 0x5f, 0x01 });
+            try appendRef(&body, true, @intCast(chain * levels + k - 1));
+            try body.append(testing.allocator, 0x00);
+        }
+    };
+    var ids: [2 * levels]u64 = undefined;
+    try canonicalIdsOf(body.items, &ids);
+    for (0..levels) |k| {
+        try testing.expectEqual(@as(u64, k), ids[k]);
+        try testing.expectEqual(@as(u64, k), ids[levels + k]);
+    }
+}
+
+test "canonical ids: a chain whose every type names its predecessor twice" {
+    // Twice: c0 = (struct), c_k = (struct (field (ref null c_{k-1})) (field (ref null c_{k-1}))).
+    const levels = 40;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try appendLeb(&body, 2 * levels);
+    for (0..2) |chain| for (0..levels) |k| {
+        if (k == 0) {
+            try body.appendSlice(testing.allocator, &.{ 0x5f, 0x00 });
+        } else {
+            try body.appendSlice(testing.allocator, &.{ 0x5f, 0x02 });
+            for (0..2) |_| {
+                try appendRef(&body, true, @intCast(chain * levels + k - 1));
+                try body.append(testing.allocator, 0x00);
+            }
+        }
+    };
+    var ids: [2 * levels]u64 = undefined;
+    try canonicalIdsOf(body.items, &ids);
+    for (0..levels) |k| try testing.expectEqual(@as(u64, k), ids[levels + k]);
+}
+
+/// Append one rec group of 1–3 members to `out`, drawn from `seed`. A member
+/// is a func, struct or array whose references name its own group or an earlier
+/// type, with an earlier supertype of its kind sometimes. Drawn at `orig_start`
+/// and placed at `cur_start`: a reference inside the group follows it, one to an
+/// earlier type stays, so the same seed at another place gives an equal group.
+fn genGroup(seed: u64, orig_start: u32, cur_start: u32, kinds: []u8, out: *std.ArrayList(u8)) !u32 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const size: u32 = 1 + r.uintLessThan(u32, 3);
+    const Pick = struct {
+        orig_start: u32,
+        cur_start: u32,
+        fn place(p: @This(), idx: u32) u32 {
+            return if (idx < p.orig_start) idx else p.cur_start + (idx - p.orig_start);
+        }
+        fn val(p: @This(), rr: std.Random, list: *std.ArrayList(u8), orig_end: u32, allow_packed: bool) !void {
+            switch (rr.uintLessThan(u8, 4)) {
+                0 => try list.append(testing.allocator, if (allow_packed and rr.boolean()) 0x78 else 0x7f),
+                1 => try list.appendSlice(testing.allocator, &.{ 0x63, 0x6e }),
+                else => {
+                    const nullable = rr.boolean();
+                    try appendRef(list, nullable, p.place(rr.uintLessThan(u32, orig_end)));
+                },
+            }
+        }
+    };
+    const pick: Pick = .{ .orig_start = orig_start, .cur_start = cur_start };
+    const orig_end = orig_start + size;
+    if (size > 1 or r.boolean()) try out.appendSlice(testing.allocator, &.{ 0x4e, @intCast(size) });
+    for (0..size) |m| {
+        const orig_i = orig_start + @as(u32, @intCast(m));
+        const kind = r.uintLessThan(u8, 3);
+        kinds[orig_i] = kind;
+        kinds[cur_start + m] = kind;
+        var super: ?u32 = null;
+        if (orig_i > 0 and r.uintLessThan(u8, 3) == 0) {
+            const sup = r.uintLessThan(u32, orig_i);
+            if (kinds[sup] == kind) super = pick.place(sup);
+        }
+        const final = super == null and r.boolean();
+        if (super != null or !final) {
+            try out.append(testing.allocator, if (final) 0x4f else 0x50);
+            if (super) |sup| {
+                try out.append(testing.allocator, 0x01);
+                try appendLeb(out, sup);
+            } else try out.append(testing.allocator, 0x00);
+        }
+        switch (kind) {
+            0 => {
+                const np = r.uintLessThan(u8, 3);
+                const nr = r.uintLessThan(u8, 2);
+                try out.appendSlice(testing.allocator, &.{ 0x60, np });
+                for (0..np) |_| try pick.val(r, out, orig_end, false);
+                try out.append(testing.allocator, nr);
+                for (0..nr) |_| try pick.val(r, out, orig_end, false);
+            },
+            1 => {
+                const nf = r.uintLessThan(u8, 3);
+                try out.appendSlice(testing.allocator, &.{ 0x5f, nf });
+                for (0..nf) |_| {
+                    try pick.val(r, out, orig_end, true);
+                    try out.append(testing.allocator, @intFromBool(r.boolean()));
+                }
+            },
+            else => {
+                try out.append(testing.allocator, 0x5e);
+                try pick.val(r, out, orig_end, true);
+                try out.append(testing.allocator, @intFromBool(r.boolean()));
+            },
+        }
+    }
+    return size;
+}
+
+test "canonical ids: the one-pass ids equal the pairwise compare's over generated sections" {
+    // Half the groups repeat an earlier one at a new place, so equal types are
+    // common; the other half are fresh.
+    var equal_types: usize = 0;
+    var seed: u64 = 0;
+    while (seed < 2000) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var groups: std.ArrayList(u8) = .empty;
+        defer groups.deinit(testing.allocator);
+        var kinds: [64]u8 = undefined;
+        var seeds: [16]struct { seed: u64, start: u32 } = undefined;
+        var n_fresh: usize = 0;
+        var n: u32 = 0;
+        const n_groups = 2 + r.uintLessThan(u32, 10);
+        for (0..n_groups) |_| {
+            if (n_fresh > 0 and r.boolean()) {
+                const g = seeds[r.uintLessThan(usize, n_fresh)];
+                n += try genGroup(g.seed, g.start, n, &kinds, &groups);
+            } else {
+                const g_seed = r.int(u64);
+                seeds[n_fresh] = .{ .seed = g_seed, .start = n };
+                n_fresh += 1;
+                n += try genGroup(g_seed, n, n, &kinds, &groups);
+            }
+        }
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        try appendLeb(&body, n_groups);
+        try body.appendSlice(testing.allocator, groups.items);
+        var t = try sections.decodeTypes(testing.allocator, body.items);
+        defer t.deinit();
+        const got = try testing.allocator.alloc(u64, t.kinds.len);
+        defer testing.allocator.free(got);
+        const want = try testing.allocator.alloc(u64, t.kinds.len);
+        defer testing.allocator.free(want);
+        try canonicalIdsOf(body.items, got);
+        pairwiseCanonicalIds(&t, want);
+        if (!std.mem.eql(u64, got, want)) {
+            std.debug.print("seed {d}: one-pass {any}\npairwise {any}\n", .{ seed, got, want });
+            return error.TestUnexpectedResult;
+        }
+        for (want, 0..) |w, i| {
+            if (w != i) equal_types += 1;
+        }
+    }
+    // The generator must produce equal types often enough to test them.
+    try testing.expect(equal_types > 2000);
 }

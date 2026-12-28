@@ -192,11 +192,13 @@ fn groupSpan(types: *const Types, i: u32) [2]u32 {
 /// point outside it. This intra-vs-inter distinction is what separates,
 /// e.g., `(rec $f (struct (field (ref $f))))` (self-recursive) from
 /// `(rec $g (struct (field (ref $other))))` (external ref) even when the
-/// comptypes look identical by index. Shared by `validator` (the
-/// concrete→concrete subtype OR-arm) and `feature/gc/type_info`
-/// (equivalence-class canonical_ids) so validate-time and runtime agree.
-/// Well-founded: inter-group recursion strictly descends to earlier
-/// (lower-index) groups; the depth guard only backstops malformed input.
+/// comptypes look identical by index. Used by `validator` (the
+/// concrete→concrete subtype OR-arm); `feature/gc/type_info`'s
+/// `fillCanonicalIds` computes the same equivalence in one pass for the
+/// runtime and is tested against this function. Well-founded:
+/// inter-group recursion strictly descends to earlier (lower-index)
+/// groups. The depth guard answers "not equal" for references that nest
+/// more than 64 groups deep, where the one-pass ids answer "equal".
 pub fn canonicalEqual(types: *const Types, a: u32, b: u32) bool {
     return canonicalEqualRec(types, a, b, 0);
 }
