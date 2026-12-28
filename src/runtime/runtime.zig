@@ -148,6 +148,12 @@ pub const Runtime = struct {
     /// they manage their own slices; `deinit` then performs real
     /// frees.
     alloc: Allocator,
+    /// Allocator for buffers freed in an order other than the reverse
+    /// of their allocation: the interpreter's tail-call locals
+    /// (`dispatch.runTrampoline`). An arena keeps any free that is not
+    /// its last allocation, so the c_api path sets this to the arena's
+    /// backing allocator. Null means `alloc` (`unorderedAlloc`).
+    unordered_alloc: ?Allocator = null,
     /// Optional back-pointer to the owning `runtime/instance/instance.zig`
     /// `Instance`, erased as `?*anyopaque`; `hookSite` casts it back.
     /// Used by §9.6 / 6.K.3 cross-module dispatch to recover the source
@@ -678,6 +684,10 @@ pub const Runtime = struct {
         if (self.interrupt) |flag| {
             if (flag.load(.monotonic) != 0) return Trap.Interrupted;
         }
+    }
+
+    pub fn unorderedAlloc(self: *const Runtime) Allocator {
+        return self.unordered_alloc orelse self.alloc;
     }
 
     pub fn popFrame(self: *Runtime) Frame {

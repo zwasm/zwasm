@@ -151,15 +151,14 @@ pub fn run(
     };
 
     // Trampoline state (10.TC interp trampoline; D-187 discharge).
-    // Each tail-call switch allocates fresh callee locals; the
-    // PREVIOUS iteration's trampoline alloc is freed at the
-    // start of the next switch. The locals for the LAST callee
-    // in the chain are freed at exit (defer). The initial
+    // The tail-call switches share one locals buffer, allocated
+    // at the first switch and replaced when a callee outgrows it
+    // (`runTrampoline`); it is freed at exit (defer). The initial
     // frame's locals — alloc'd by the caller of dispatch.run
     // (`Instance.invoke` / `mvp.invoke`) — are NOT touched here;
     // the caller's own defer-free retains ownership.
     var prev_trampoline_locals: ?[]runtime.Value = null;
-    defer if (prev_trampoline_locals) |l| rt.alloc.free(l);
+    defer if (prev_trampoline_locals) |l| rt.unorderedAlloc().free(l);
 
     runTrampoline(false, rt, table, initial_instrs, &prev_trampoline_locals, {}) catch |err| return leave(rt, entry_depth, err);
 }
@@ -196,7 +195,7 @@ noinline fn runHooked(
     };
 
     var prev_trampoline_locals: ?[]runtime.Value = null;
-    defer if (prev_trampoline_locals) |l| rt.alloc.free(l);
+    defer if (prev_trampoline_locals) |l| rt.unorderedAlloc().free(l);
 
     const engine = d.engine;
     debug.enterCall(engine);
@@ -225,7 +224,7 @@ noinline fn runHooked(
 /// ADR-0232 D2: the frame `run` owns joins the trap trace as an error
 /// leaves. Called before `run`'s defers, while a tail callee's locals are
 /// still allocated. At another depth the frame is not this call's (one
-/// `run` pushed for itself, or a tail switch that failed after popping).
+/// `run` pushed for itself).
 /// An exception may yet be caught, so it records nothing.
 inline fn leave(rt: *Runtime, entry_depth: u32, err: anyerror) anyerror {
     if (owns(rt, entry_depth, err)) trap_trace.record(rt.currentFrame());
@@ -257,47 +256,51 @@ fn runTrampoline(
         // Tail-call frame switch: caller already marked done by
         // `returnCallOp` (sig leaves args at top of operand
         // stack: operand_buf[caller.operand_base..operand_len]).
-        // Pop caller frame, alloc fresh callee locals, pop args
-        // into locals, zero-init declared locals, push callee.
-        _ = rt.popFrame();
-
+        // Everything that can fail happens before the caller's frame
+        // is popped, so a failure leaves the frame count the caller
+        // of `run` expects to pop.
         const params_len = next_callee.sig.params.len;
         const total = params_len + next_callee.locals.len;
-        const new_locals = try rt.alloc.alloc(runtime.Value, total);
+        if (rt.operand_len < params_len) return error.StackOverflow;
+
+        // One buffer serves every switch of this trampoline: it is
+        // reused while the callee fits and replaced, at least doubled,
+        // when it does not. It comes from `unorderedAlloc`, not the
+        // instance arena: the arena keeps a free that is not its last
+        // allocation, and these frees interleave with the frame's.
+        const ua = rt.unorderedAlloc();
+        const prev = prev_trampoline_locals.*;
+        const buf = if (prev) |p| (if (p.len >= total) p else null) else null;
+        const owned = buf orelse try ua.alloc(runtime.Value, @max(total, if (prev) |p| p.len * 2 else 0));
+
+        _ = rt.popFrame();
+        if (buf == null) {
+            // The popped frame may have been using `prev`; nothing
+            // reads it after the pop.
+            if (prev) |p| ua.free(p);
+            prev_trampoline_locals.* = owned;
+        }
+        const new_locals = owned[0..total];
 
         // Pop args in reverse so last param popped first lands at
-        // locals[params_len-1]. operand_len underflow guard
-        // mirrors `mvp.invoke`'s defensive check.
+        // locals[params_len-1].
         var i: usize = params_len;
         while (i > 0) {
             i -= 1;
-            if (rt.operand_len == 0) {
-                rt.alloc.free(new_locals);
-                return error.StackOverflow;
-            }
             new_locals[i] = rt.popOperand();
         }
         var j: usize = params_len;
         while (j < total) : (j += 1) new_locals[j] = runtime.Value.zero;
 
+        // Cannot fail: it takes the slot the pop just freed, which is
+        // under `max_frame_depth` and already backed.
         rt.pushFrame(.{
             .sig = next_callee.sig,
             .locals = new_locals,
             .operand_base = rt.operand_len,
             .pc = 0,
             .func = next_callee,
-        }) catch |e| {
-            rt.alloc.free(new_locals);
-            return @as(anyerror!void, e);
-        };
-
-        // Free PREVIOUS iteration's trampoline alloc — that
-        // frame just got popped, and the alloc is no longer
-        // referenced. The very first switch has nothing to free
-        // (the popped frame's locals belong to the caller of
-        // dispatch.run, not the trampoline).
-        if (prev_trampoline_locals.*) |l| rt.alloc.free(l);
-        prev_trampoline_locals.* = new_locals;
+        }) catch unreachable;
 
         // Switch to the callee's instruction stream — without this
         // the outer loop would re-run the caller's instrs against
