@@ -48,14 +48,12 @@ pub const Options = struct {
 pub fn serve(gpa: Allocator, io: std.Io, bytes: []const u8, path: []const u8, opts: Options, refusal: *std.ArrayList(u8)) !u8 {
     if (!(try hasServiceHandler(gpa, bytes, path, refusal))) return error.ComponentRefused;
 
-    // The CLI's allocator is the checked one in a safe build; runtime state stays on malloc (#835).
-    var eng = try Engine.init(std.heap.c_allocator, .{});
-    defer eng.deinit();
     var host = try wasi_host.Host.init(gpa);
     defer host.deinit();
     try cli_run.configureComponentHost(&host, io, opts.argv, opts.preopens, opts.env_keys, opts.env_vals, opts.allow_network, .inherit);
-    var built = try wasi_p2.buildWasiP2Component(&eng, gpa, bytes, &host, .{});
-    defer built.deinit();
+    // The CLI's allocator is the checked one in a safe build; runtime state stays on malloc (#835).
+    var served = try Served.init(gpa, std.heap.c_allocator, bytes, &host);
+    defer served.deinit(gpa);
 
     var server = try opts.addr.listen(io, .{ .mode = .stream, .protocol = .tcp });
     defer server.deinit(io);
@@ -74,16 +72,44 @@ pub fn serve(gpa: Allocator, io: std.Io, bytes: []const u8, path: []const u8, op
         // Set before the 500 is written, so a client gone by then does not
         // hide a trap.
         var trapped = false;
-        serveConnection(gpa, io, &built, conn, server.socket.address, &trapped) catch |err|
+        serveConnection(gpa, io, &served.built, conn, server.socket.address, &trapped) catch |err|
             try printErr(io, "zwasm serve: connection failed: {t}\n", .{err});
-        if (trapped) {
-            const fresh = try wasi_p2.buildWasiP2Component(&eng, gpa, bytes, &host, .{});
-            built.deinit();
-            built = fresh;
-        }
+        if (trapped) try served.rebuild(gpa, bytes, &host);
     }
     return 0;
 }
+
+/// The component `serve` answers with, and the engine it is built into.
+const Served = struct {
+    eng: *Engine,
+    /// What each engine is initialized with.
+    runtime_alloc: Allocator,
+    built: wasi_p2.BuiltComponent,
+
+    fn init(gpa: Allocator, runtime_alloc: Allocator, bytes: []const u8, host: *wasi_host.Host) !Served {
+        const eng = try gpa.create(Engine);
+        errdefer gpa.destroy(eng);
+        eng.* = try Engine.init(runtime_alloc, .{});
+        errdefer eng.deinit();
+        return .{ .eng = eng, .runtime_alloc = runtime_alloc, .built = try wasi_p2.buildWasiP2Component(eng, gpa, bytes, host, .{}) };
+    }
+
+    fn deinit(self: *Served, gpa: Allocator) void {
+        self.built.deinit();
+        self.eng.deinit();
+        gpa.destroy(self.eng);
+    }
+
+    /// A handler that trapped leaves the instance unusable, so it is built
+    /// again, into an engine of its own: an engine frees what its instances
+    /// leave behind only at its own deinit, so the old engine goes with the
+    /// old build.
+    fn rebuild(self: *Served, gpa: Allocator, bytes: []const u8, host: *wasi_host.Host) !void {
+        const fresh = try Served.init(gpa, self.runtime_alloc, bytes, host);
+        self.deinit(gpa);
+        self.* = fresh;
+    }
+};
 
 /// Read one request from `conn`, answer it, and leave the close to the caller.
 fn serveConnection(gpa: Allocator, io: std.Io, built: *wasi_p2.BuiltComponent, conn: net.Stream, listen: net.IpAddress, trapped: *bool) !void {
@@ -315,6 +341,26 @@ pub fn parseAddr(text: []const u8) ?net.IpAddress {
     // `parseLiteral` reads a missing port as 0; `--addr` requires one.
     if (std.mem.findScalarLast(u8, text, ':') == null or text[text.len - 1] == ']') return null;
     return addr;
+}
+
+test "a rebuild leaves no instance of the build it replaces" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/http_service_await_sent.wasm", gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    var host = try wasi_host.Host.init(gpa);
+    defer host.deinit();
+    host.io = io;
+    // The runtime on the testing allocator too: an old engine left alive leaks.
+    var served = try Served.init(gpa, gpa, bytes, &host);
+    defer served.deinit(gpa);
+    for (0..3) |_| {
+        try served.rebuild(gpa, bytes, &host);
+        const store = served.eng.c_store;
+        try std.testing.expectEqual(@as(usize, 0), store.zombies.items.len + store.jit_zombies.items.len);
+    }
 }
 
 test "parseAddr: host and port, IPv6 in brackets, the port required" {
