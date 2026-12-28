@@ -47,6 +47,11 @@ pub const Exception = struct {
     /// `tag_idx` alone cannot: indices are per module. 0 = not set (the interp
     /// path, which matches on `tag`).
     jit_tag_id: u64 = 0,
+    /// Set when a `catch_ref` / `catch_all_ref` has pushed an exnref to this
+    /// exception, which the program may then keep anywhere. The interpreter's
+    /// collection treats only these payloads as roots (ADR-0160): the payload
+    /// of an exception caught without a reference is on the operand stack.
+    exnref_made: bool = false,
     payload_len: u32,
     payload: [max_payload]Value,
 

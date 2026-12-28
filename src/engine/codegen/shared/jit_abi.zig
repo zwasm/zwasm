@@ -981,6 +981,42 @@ pub fn waitIdxOf(op: zir.ZirOp) u32 {
     return if (op == .@"memory.atomic.wait64") 1 else 0;
 }
 
+/// The JIT's reference holders for a collection (ADR-0160): what this
+/// instance keeps outside the native stack. `walkJitHolders` reads them.
+fn jitHolders(rt: *JitRuntime) mark_sweep.RootSource {
+    return .{ .ctx = @ptrCast(rt), .walk = walkJitHolders };
+}
+
+/// Report every slot of `rt`'s globals, tables, element segments that are
+/// not dropped, and caught exceptions' payloads. The collector keeps only
+/// values equal to an object start, so funcrefs and nulls pass through.
+fn walkJitHolders(ctx: *anyopaque, report: mark_sweep.ReportFn, report_ctx: *anyopaque) void {
+    const rt: *const JitRuntime = @ptrCast(@alignCast(ctx));
+    if (rt.globals_count > 0) {
+        for (rt.globals_base[0..rt.globals_count]) |v| report(report_ctx, v.ref);
+    }
+    if (rt.tables_count > 0) {
+        for (rt.tables_ptr[0..rt.tables_count]) |t| {
+            for (t.refs[0..@intCast(t.len)]) |r| report(report_ctx, r);
+        }
+    }
+    if (rt.elem_segments_count > 0) {
+        for (rt.elem_segments_ptr[0..rt.elem_segments_count], 0..) |seg, i| {
+            if (i < rt.elem_dropped_count and rt.elem_dropped_ptr[i] != 0) continue;
+            for (seg.refs[0..seg.len]) |r| report(report_ctx, r);
+        }
+    }
+    // An exnref is a `*Exception` outside the GC heap; its payload is
+    // reachable only here. `EhReifyCtx` keeps every caught exception until
+    // the instance ends.
+    if (rt.eh_reify_ctx) |p| {
+        const eh: *const EhReifyCtx = @ptrCast(@alignCast(p));
+        for (eh.exceptions.items) |exc| {
+            for (exc.payload[0..@min(exc.payload_len, exc.payload.len)]) |v| report(report_ctx, v.ref);
+        }
+    }
+}
+
 /// GC-on-JIT struct allocation trampoline (ADR-0128 §2). The
 /// per-arch `struct.new` / `struct.new_default` emit materialises
 /// this fn's address + `CALL`s it (rt in X0/RDI, typeidx in W1/ESI).
@@ -1000,9 +1036,9 @@ pub fn jitGcAlloc(rt: *JitRuntime, typeidx: u32) callconv(.c) u32 {
     const gti: *const gc_type_info.GcTypeInfos = @ptrCast(@alignCast(gti_opaque));
     if (typeidx >= gti.struct_infos.len) return 0;
     const si = gti.struct_infos[typeidx] orelse return 0;
-    // D-258 / ADR-0160 — heap-pressure collect (conservative native-stack
-    // scan) BEFORE the bump, mirroring the interp `struct_ops` guard.
-    root_scope.maybeCollectJit(heap, gti);
+    // D-258 / ADR-0160 — heap-pressure collect (native stack + this
+    // instance's holders) BEFORE the bump, mirroring the interp `struct_ops` guard.
+    root_scope.maybeCollectJit(heap, gti, jitHolders(rt));
     return object_alloc.allocStructObject(heap, typeidx, si.payload_size, true) catch 0;
 }
 
@@ -1026,9 +1062,9 @@ pub fn jitGcAllocArray(rt: *JitRuntime, typeidx: u32, length: u32) callconv(.c) 
     const gti: *const gc_type_info.GcTypeInfos = @ptrCast(@alignCast(gti_opaque));
     if (typeidx >= gti.array_infos.len) return 0;
     const ai = gti.array_infos[typeidx] orelse return 0;
-    // D-258 / ADR-0160 — heap-pressure collect (conservative native-stack
-    // scan) BEFORE the bump, mirroring the interp `array_ops` guard.
-    root_scope.maybeCollectJit(heap, gti);
+    // D-258 / ADR-0160 — heap-pressure collect (native stack + this
+    // instance's holders) BEFORE the bump, mirroring the interp `array_ops` guard.
+    root_scope.maybeCollectJit(heap, gti, jitHolders(rt));
     return object_alloc.allocArrayObject(heap, typeidx, length, ai.element.size, true) catch 0;
 }
 

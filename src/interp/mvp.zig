@@ -965,6 +965,7 @@ fn findAndDispatchCatch(
                 },
                 .catch_all_ref => {
                     // catch_all_ref pushes only the exnref (no tag params).
+                    exc.exnref_made = true;
                     var exn_only: [1]Value = .{Value.fromExceptionRef(@ptrCast(exc))};
                     try dispatchCatchWithPayload(rt, frame, depth + 1 + entry.label_idx, exn_only[0..]);
                     return true;
@@ -972,6 +973,7 @@ fn findAndDispatchCatch(
                 .catch_ref => {
                     if (!catchTagMatches(rt, entry.tag_idx, exc)) continue;
                     // catch_ref pushes the tag's params followed by the exnref.
+                    exc.exnref_made = true;
                     var combined: [runtime.max_exception_payload + 1]Value = undefined;
                     for (payload, 0..) |v, j| combined[j] = v;
                     combined[payload.len] = Value.fromExceptionRef(@ptrCast(exc));
