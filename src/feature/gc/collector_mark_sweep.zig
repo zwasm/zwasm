@@ -100,11 +100,12 @@ pub const MarkSweepCollector = struct {
     /// interior / garbage stack word can never corrupt payload bytes.
     scan_native_stack: bool = false,
     /// Set true when a collection cannot mark every reachable object — an
-    /// allocation failure building the start set or growing `mark_work`, or
-    /// an undecodable header. Reclamation is live (ADR-0147), so an incomplete
-    /// mark MUST NOT sweep: `runCollection` frees nothing and clears the mark
-    /// bits the partial mark set, the heap grows one cycle, and the next
-    /// collection retries. `runCollection` resets it, so a collector reused
+    /// allocation failure building the start set or growing `mark_work`, an
+    /// undecodable header, or a native-stack scan with no known stack top.
+    /// Reclamation is live (ADR-0147), so an incomplete mark MUST NOT sweep:
+    /// `runCollection` frees nothing and clears the mark bits the partial mark
+    /// set, the heap grows one cycle, and the next collection retries (where
+    /// the stack top is never known, no collection frees). `runCollection` resets it, so a collector reused
     /// for the next collection starts complete.
     mark_incomplete: bool = false,
     /// Explicit mark work list — objects whose mark bit is set but whose
@@ -379,7 +380,14 @@ pub const MarkSweepCollector = struct {
     fn walkRootsImpl(ctx: *anyopaque, root_callback: RootCallback, root_ctx: *anyopaque) void {
         const self: *MarkSweepCollector = @ptrCast(@alignCast(ctx));
         if (!self.scan_native_stack and self.runtime == null) return;
+        // An empty heap has no object starts, so the scan needs no stack top.
+        const has_objects = self.heap.cursor > heap_mod.Heap.min_align;
+        const stack_high = if (self.scan_native_stack and has_objects) stack_limit.nativeStackHigh() else 0;
+        self.walkRootsTo(stack_high, root_callback, root_ctx);
+    }
 
+    /// `walkRootsImpl` with the native stack's top given (`stack_high`).
+    fn walkRootsTo(self: *MarkSweepCollector, stack_high: usize, root_callback: RootCallback, root_ctx: *anyopaque) void {
         // The conservative root set BOTH walks validate against: the real
         // object starts, ascending. A value reported as a root but not equal to
         // a start would, through `markFromRoot`, set a mark bit inside an object
@@ -393,7 +401,11 @@ pub const MarkSweepCollector = struct {
         // Conservative native-stack scan FIRST — runtime-independent so it
         // covers JIT frames (which hold GcRefs the interp walk cannot see) and
         // runs even when no Runtime is bound.
-        if (self.scan_native_stack) scanNativeStackRoots(starts.items, root_callback, root_ctx);
+        if (self.scan_native_stack and
+            !scanNativeStackRoots(starts.items, stack_high, root_callback, root_ctx))
+        {
+            self.mark_incomplete = true; // JIT-held roots unseen → don't sweep
+        }
 
         const rt_opaque = self.runtime orelse return;
         const rt = @as(*runtime_mod.Runtime, @ptrCast(@alignCast(rt_opaque)));
@@ -431,22 +443,25 @@ pub const MarkSweepCollector = struct {
     /// object start in `starts` (enumerated once by the caller). False
     /// positives (a non-pointer integer equal to a live object's offset)
     /// over-retain but never corrupt, per ADR-0116 §1.
-    fn scanNativeStackRoots(starts: []const GcRef, cb: RootCallback, cb_ctx: *anyopaque) void {
-        if (starts.len == 0) return;
-        const high = stack_limit.nativeStackHigh();
-        if (high == 0) return; // platform probe disabled/failed → skip (interp roots still ran)
-
+    ///
+    /// Returns false, scanning nothing, when `high` (the thread's stack top,
+    /// 0 if unknown) is not above this frame. The caller must then not sweep:
+    /// a reference only a JIT frame holds would be freed.
+    fn scanNativeStackRoots(starts: []const GcRef, high: usize, cb: RootCallback, cb_ctx: *anyopaque) bool {
+        if (starts.len == 0) return true;
         // Walk the native stack word-aligned from this frame up to the
         // thread's stack base; mark any word naming a real object start.
         // Check the full machine word AND its low 32 bits (a 64-bit
         // register may hold a zero-extended u32 ref).
         const word_size = @sizeOf(usize);
         var addr: usize = std.mem.alignForward(usize, @frameAddress(), @alignOf(usize));
+        if (high <= addr) return false;
         while (addr + word_size <= high) : (addr += word_size) {
             const word = @as(*const usize, @ptrFromInt(addr)).*;
             markIfObjectStart(@as(u64, word), starts, cb, cb_ctx);
             if (word_size > 4) markIfObjectStart(@as(u64, word & 0xFFFF_FFFF), starts, cb, cb_ctx);
         }
+        return true;
     }
 
     /// Mark `r` iff it exactly equals one of the ascending `starts`
@@ -597,6 +612,29 @@ test "MarkSweepCollector: native-stack scan marks a stack-held GcRef only when e
     c.collector().walkRoots(markCallbackForTest, &c);
     std.mem.doNotOptimizeAway(&stack_slots);
     try testing.expect(headerIsMarked(env.heap, ref));
+}
+
+test "MarkSweepCollector: a native-stack scan with no known stack top frees nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = [_]u8{ 0x01, 0x5F, 0x01, 0x7F, 0x01 };
+    const env = try buildArenaedHeap(&arena, &body);
+
+    var c = MarkSweepCollector.init(env.heap, &env.gti);
+    defer c.deinit();
+    const sz: u32 = header_size + 8;
+    for (0..4) |_| {
+        const r = try env.heap.allocate(sz);
+        const h: ObjectHeader = .{ .kind = .struct_, .info = 0 };
+        @memcpy(env.heap.bytes[r .. r + header_size], std.mem.asBytes(&h)[0..header_size]);
+    }
+
+    c.scan_native_stack = true;
+    c.walkRootsTo(0, markCallbackForTest, &c);
+    try testing.expect(c.mark_incomplete);
+    c.collector().collect();
+    try testing.expectEqual(@as(usize, 0), env.heap.free_list.items.len);
+    try testing.expect(!c.mark_incomplete);
 }
 
 test "reclamation: sweep frees dead slots (not live), allocate reuses them, cursor bounded (§15.1 chunk 2)" {
