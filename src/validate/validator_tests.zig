@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: validator unit-test catalog; P2 pure-data dominance (test blocks sharing empty_sig/validateFunction fixtures — splitting would dup them per N4) (per ADR-0099; 2026-08-27 +77 lines: call_ref/return_call_ref callee-typing regression tests, same shared-fixture catalog so N4 unchanged)
+// FILE-SIZE-EXEMPT: (cap=2700) validator unit-test catalog; P2 pure-data dominance (test blocks sharing empty_sig/validateFunction fixtures — splitting would dup them per N4) (per ADR-0099; 2026-08-27 +77 lines: call_ref/return_call_ref callee-typing regression tests, same shared-fixture catalog so N4 unchanged; 2026-12-27 +44 lines: memarg memory-index tests, same catalog)
 //! Tests for `src/frontend/validator.zig` (§9.5 / 5.2 carve-out
 //! to keep the validator under §A2's 1000-line soft cap while
 //! the per-feature handler split per ROADMAP §A12 stays queued
