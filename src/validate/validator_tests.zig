@@ -454,14 +454,15 @@ test "validate: packed i8 field — struct.get_s → i32, plain struct.get rejec
     const sd_fields = [_]sections.StructFieldType{.{ .storage = .{ .packed_ = .i8 }, .mutable = false }};
     const struct_defs = [_]?sections.StructDef{.{ .fields = &sd_fields }};
     const kinds = [_]sections.TypeKind{.structdef};
-    //   0xD0 0x6B           — ref.null struct
+    //   0xD0 0x00           — ref.null $0
     //   0xFB 0x03 0x00 0x00 — struct.get_s $0 0  (→ i32)
     //   0x1A 0x0B           — drop ; end
-    const body_get_s = [_]u8{ 0xD0, 0x6B, 0xFB, 0x03, 0x00, 0x00, 0x1A, 0x0B };
-    try validateFunctionWithGcTypes(empty_sig, &.{}, &body_get_s, &.{}, &.{}, &.{}, &kinds, &struct_defs, &.{}, 0, &.{}, 0);
+    const body_get_s = [_]u8{ 0xD0, 0x00, 0xFB, 0x03, 0x00, 0x00, 0x1A, 0x0B };
+    const items = [_]FuncType{empty_sig};
+    try validateFunctionWithGcTypes(empty_sig, &.{}, &body_get_s, &.{}, &.{}, &items, &kinds, &struct_defs, &.{}, 0, &.{}, 0);
     //   0xFB 0x02 ...       — plain struct.get $0 0 on a packed field → reject
-    const body_get = [_]u8{ 0xD0, 0x6B, 0xFB, 0x02, 0x00, 0x00, 0x1A, 0x0B };
-    const r = validateFunctionWithGcTypes(empty_sig, &.{}, &body_get, &.{}, &.{}, &.{}, &kinds, &struct_defs, &.{}, 0, &.{}, 0);
+    const body_get = [_]u8{ 0xD0, 0x00, 0xFB, 0x02, 0x00, 0x00, 0x1A, 0x0B };
+    const r = validateFunctionWithGcTypes(empty_sig, &.{}, &body_get, &.{}, &.{}, &items, &kinds, &struct_defs, &.{}, 0, &.{}, 0);
     try testing.expectError(Error.PackedFieldAccess, r);
 }
 

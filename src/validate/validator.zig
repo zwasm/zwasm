@@ -1895,131 +1895,116 @@ pub const Validator = struct {
     /// Resolve a (typeidx, fieldidx) pair to a StructDef field. Used
     /// by struct.get / struct.set (cycle 17). Returns InvalidFuncIndex
     /// on unknown typeidx, wrong kind, or out-of-range fieldidx.
-    fn lookupStructField(self: *Validator) Error!sections.StructFieldType {
+    fn lookupStructField(self: *Validator) Error!struct { typeidx: u32, field: sections.StructFieldType } {
         const typeidx = try leb128.readUleb128(u32, self.body, &self.pos);
         const fieldidx = try leb128.readUleb128(u32, self.body, &self.pos);
         if (typeidx >= self.module_types_kinds.len) return Error.InvalidFuncIndex;
         if (self.module_types_kinds[typeidx] != .structdef) return Error.InvalidFuncIndex;
         const sd = self.struct_defs[typeidx] orelse return Error.InvalidFuncIndex;
         if (fieldidx >= sd.fields.len) return Error.InvalidFuncIndex;
-        return sd.fields[fieldidx];
+        return .{ .typeidx = typeidx, .field = sd.fields[fieldidx] };
+    }
+
+    /// Wasm 3.0 §3.3.5.6 — the reference a struct or array accessor reads
+    /// or writes is `(ref null $t)` for the instruction's own `$t`: a
+    /// subtype of `$t` passes, a reference to any other type does not. The
+    /// accessor lays `$t`'s fields or elements over the object it is given.
+    fn popAccessorRef(self: *Validator, typeidx: u32) Error!void {
+        try self.popExpect(.{ .ref = .{ .nullable = true, .heap_type = .{ .concrete = typeidx } } });
     }
 
     /// Wasm spec 3.0 §3.3.5.6.2 — `struct.get typeidx fieldidx`:
-    /// pop structref, push the named field's valtype. Packed-type
+    /// pop `(ref null $t)`, push the named field's valtype. Packed-type
     /// fields (i8/i16) rejected here — caller must use struct.get_s
     /// or struct.get_u (ADR-0121 D3 defers packed types).
     fn opStructGet(self: *Validator) Error!void {
-        const field = try self.lookupStructField();
+        const sf = try self.lookupStructField();
+        const field = sf.field;
         // ADR-0125 — plain struct.get is invalid on a packed field; the
         // module must use struct.get_s / struct.get_u.
         if (field.storage.isPacked()) return Error.PackedFieldAccess;
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            // Accept abstract struct/eq/any heads OR a concrete `(ref $t)`
-            // whose typedef is a struct (struct.new now pushes concrete).
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(sf.typeidx);
         try self.pushType(field.storage.operandType());
     }
 
     /// Wasm spec 3.0 §3.3.5.6.3 — `struct.get_s` / `struct.get_u
-    /// typeidx fieldidx`: pop structref, push i32 (the packed i8/i16
+    /// typeidx fieldidx`: pop `(ref null $t)`, push i32 (the packed i8/i16
     /// field sign-/zero-extended). Valid ONLY on packed fields (ADR-0125).
     fn opStructGetPacked(self: *Validator) Error!void {
-        const field = try self.lookupStructField();
+        const sf = try self.lookupStructField();
+        const field = sf.field;
         if (!field.storage.isPacked()) return Error.PackedFieldAccess;
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(sf.typeidx);
         try self.pushType(.i32);
     }
 
     /// Wasm spec 3.0 §3.3.5.6.4 — `struct.set typeidx fieldidx`:
-    /// pop value (matching field.storage.operandType()) + pop structref, push
+    /// pop value (matching field.storage.operandType()) + pop `(ref null $t)`, push
     /// nothing. Field must be mutable.
     fn opStructSet(self: *Validator) Error!void {
-        const field = try self.lookupStructField();
+        const sf = try self.lookupStructField();
+        const field = sf.field;
         if (!field.mutable) return Error.StackTypeMismatch;
         try self.popExpect(field.storage.operandType());
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.structref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(sf.typeidx);
     }
 
     /// Resolve typeidx to an ArrayDef (cycle 18 helper). Returns
     /// InvalidFuncIndex on unknown typeidx or non-arraydef kind.
-    fn lookupArrayDef(self: *Validator) Error!sections.ArrayDef {
+    fn lookupArrayDef(self: *Validator) Error!struct { typeidx: u32, def: sections.ArrayDef } {
         const typeidx = try leb128.readUleb128(u32, self.body, &self.pos);
         if (typeidx >= self.module_types_kinds.len) return Error.InvalidFuncIndex;
         if (self.module_types_kinds[typeidx] != .arraydef) return Error.InvalidFuncIndex;
-        return self.array_defs[typeidx] orelse return Error.InvalidFuncIndex;
+        return .{ .typeidx = typeidx, .def = self.array_defs[typeidx] orelse return Error.InvalidFuncIndex };
     }
 
     /// Wasm spec 3.0 §3.3.5.6.10 — `array.get typeidx`: pop i32 idx
-    /// + arrayref, push element.valtype. Packed types (ADR-0121 D3)
+    /// + `(ref null $t)`, push element.valtype. Packed types (ADR-0121 D3)
     /// reject via get_s/_u routes in dispatch.
     fn opArrayGet(self: *Validator) Error!void {
-        const ad = try self.lookupArrayDef();
+        const la = try self.lookupArrayDef();
+        const ad = la.def;
         // ADR-0125 — plain array.get is invalid on a packed element.
         if (ad.element.storage.isPacked()) return Error.PackedFieldAccess;
         try self.popExpect(.i32);
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(la.typeidx);
         try self.pushType(ad.element.storage.operandType());
     }
 
     /// Wasm spec 3.0 §3.3.5.6.11 — `array.get_s` / `array.get_u
-    /// typeidx`: pop i32 idx + arrayref, push i32 (packed i8/i16 element
+    /// typeidx`: pop i32 idx + `(ref null $t)`, push i32 (packed i8/i16 element
     /// sign-/zero-extended). Valid ONLY on packed elements (ADR-0125).
     fn opArrayGetPacked(self: *Validator) Error!void {
-        const ad = try self.lookupArrayDef();
+        const la = try self.lookupArrayDef();
+        const ad = la.def;
         if (!ad.element.storage.isPacked()) return Error.PackedFieldAccess;
         try self.popExpect(.i32);
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(la.typeidx);
         try self.pushType(.i32);
     }
 
     /// Wasm spec 3.0 §3.3.5.6.12 — `array.set typeidx`: pop value
-    /// + i32 idx + arrayref. Element type must be mutable.
+    /// + i32 idx + `(ref null $t)`. Element type must be mutable.
     fn opArraySet(self: *Validator) Error!void {
-        const ad = try self.lookupArrayDef();
+        const la = try self.lookupArrayDef();
+        const ad = la.def;
         if (!ad.element.mutable) return Error.StackTypeMismatch;
         try self.popExpect(ad.element.storage.operandType());
         try self.popExpect(.i32);
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(la.typeidx);
     }
 
     /// Wasm spec 3.0 §3.3.5.6.14 — `array.fill typeidx`: pop count
-    /// (i32) + value + i32 idx + arrayref. Element type must be
-    /// mutable. Stack effect (top first): count, value, idx, arrayref.
+    /// (i32) + value + i32 idx + `(ref null $t)`. Element type must be
+    /// mutable. Stack effect (top first): count, value, idx, ref.
     fn opArrayFill(self: *Validator) Error!void {
-        const ad = try self.lookupArrayDef();
+        const la = try self.lookupArrayDef();
+        const ad = la.def;
         if (!ad.element.mutable) return Error.StackTypeMismatch;
         try self.popExpect(.i32); // count
         try self.popExpect(ad.element.storage.operandType()); // fill value
         try self.popExpect(.i32); // idx
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
-        }
+        try self.popAccessorRef(la.typeidx);
     }
 
     /// True iff array element `src` is assignable to `dst` (covariant, as
@@ -2031,32 +2016,25 @@ pub const Validator = struct {
         return self.subtypeCtx(src.storage.operandType(), dst.storage.operandType());
     }
 
-    fn popArrayRef(self: *Validator) Error!void {
-        const top = try self.popAny();
-        switch (top) {
-            .bot, .bot_ref => {},
-            .known => |t| if (!(t.isAnyRef() or t.isEqRef() or self.subtypeCtx(t, ValType.arrayref))) return Error.StackTypeMismatch,
-        }
-    }
-
     /// Wasm spec 3.0 §3.3.5.6.14 — `array.copy dst_typeidx src_typeidx`:
-    /// pop [len:i32, src_off:i32, src_ref, dst_off:i32, dst_ref]. dst
+    /// pop [len:i32, src_off:i32, src_ref, dst_off:i32, dst_ref], each
+    /// ref `(ref null $t)` for its own type index. dst
     /// element must be mutable; src element must be assignable to dst's.
     fn opArrayCopy(self: *Validator) Error!void {
         const dst = try self.lookupArrayDef(); // dst typeidx (read first)
         const src = try self.lookupArrayDef(); // src typeidx
-        if (!dst.element.mutable) return Error.StackTypeMismatch;
-        if (!self.arrayElemAssignable(src.element, dst.element)) return Error.StackTypeMismatch;
+        if (!dst.def.element.mutable) return Error.StackTypeMismatch;
+        if (!self.arrayElemAssignable(src.def.element, dst.def.element)) return Error.StackTypeMismatch;
         try self.popExpect(.i32); // len
         try self.popExpect(.i32); // src_off
-        try self.popArrayRef(); // src_ref
+        try self.popAccessorRef(src.typeidx); // src_ref
         try self.popExpect(.i32); // dst_off
-        try self.popArrayRef(); // dst_ref
+        try self.popAccessorRef(dst.typeidx); // dst_ref
     }
 
     /// Wasm spec 3.0 §3.3.5.6.16/17 — `array.init_data $t $d` /
     /// `array.init_elem $t $e`: pop [len:i32, src_off:i32, dst_off:i32,
-    /// dst_ref]. $t element mutable; data variant needs a numeric/packed
+    /// dst_ref: (ref null $t)]. $t element mutable; data variant needs a numeric/packed
     /// element + data-count section; elem variant needs the segment
     /// reftype assignable to the element.
     fn opArrayInitSeg(self: *Validator, kind: ArrayNewSegKind) Error!void {
@@ -2081,7 +2059,7 @@ pub const Validator = struct {
         try self.popExpect(.i32); // len
         try self.popExpect(.i32); // src_off
         try self.popExpect(.i32); // dst_off
-        try self.popArrayRef(); // dst_ref
+        try self.popAccessorRef(typeidx); // dst_ref
     }
 
     const ArrayNewVariant = enum { with_init, default };
