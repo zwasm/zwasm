@@ -57,6 +57,7 @@ const setup = @import("emit_setup.zig");
 const computeOutgoingMaxBytes = setup.computeOutgoingMaxBytes;
 const computeLocalLayout = setup.computeLocalLayout;
 const jit_abi = @import("../shared/jit_abi.zig");
+const decline_note = @import("../shared/decline_note.zig");
 const exception_table = @import("../shared/exception_table.zig");
 const trap_registry = @import("../../../platform/trap_registry.zig"); // ADR-0202 D3
 const build_options = @import("build_options");
@@ -1757,8 +1758,8 @@ pub fn compile(
                                         for (params, 0..) |param, k| {
                                             const target_vreg = label_vregs[base + k];
                                             const slot_off: u14 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
-                                            switch (param) {
-                                                .f32, .f64 => {
+                                            switch (jit_abi.payloadClass(param)) {
+                                                .fp => {
                                                     const dest = try gpr.fpDefSpilled(alloc, target_vreg, 0);
                                                     const word = if (param == .f32)
                                                         inst.encLdrSImm(dest, abi.runtime_ptr_save_gpr, slot_off)
@@ -1767,10 +1768,14 @@ pub fn compile(
                                                     try gpr.writeU32(allocator, &buf, word);
                                                     try gpr.fpStoreSpilled(allocator, &buf, alloc, spill_base_off, target_vreg, 0);
                                                 },
-                                                .i32, .i64, .v128, .ref => {
+                                                .gpr => {
                                                     const dest_reg = try gpr.gprDefSpilled(alloc, target_vreg, 0);
                                                     try gpr.writeU32(allocator, &buf, inst.encLdrImm(dest_reg, abi.runtime_ptr_save_gpr, slot_off));
                                                     try gpr.gprStoreSpilled(allocator, &buf, alloc, spill_base_off, target_vreg, 0);
+                                                },
+                                                .declined => {
+                                                    decline_note.set("try_table", .v128_exception_payload);
+                                                    return Error.UnsupportedOp;
                                                 },
                                             }
                                         }
@@ -1881,9 +1886,8 @@ pub fn compile(
                             try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, @intCast(jit_abi.reify_exnref_fn_off)));
                             try gpr.writeU32(allocator, &buf, inst.encBLR(16));
                             var exn_gpr_idx: u8 = 0;
-                            if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| switch (p) {
-                                .i32, .i64, .ref => exn_gpr_idx += 1,
-                                else => {},
+                            if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| {
+                                if (jit_abi.payloadClass(p) == .gpr) exn_gpr_idx += 1;
                             };
                             if (exn_gpr_idx != 0 and exn_gpr_idx < 8) {
                                 try gpr.writeU32(allocator, &buf, inst.encOrrReg(@intCast(exn_gpr_idx), 31, 0)); // MOV X<idx>, X0
@@ -1899,8 +1903,8 @@ pub fn compile(
                             var n_fp: u8 = 0;
                             for (ctx.tagParams(tag_idx), 0..) |param, k| {
                                 const slot_off: u14 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
-                                switch (param) {
-                                    .f32, .f64 => {
+                                switch (jit_abi.payloadClass(param)) {
+                                    .fp => {
                                         if (n_fp >= 8) return Error.UnsupportedOp;
                                         const word = if (param == .f32)
                                             inst.encLdrSImm(@intCast(n_fp), abi.runtime_ptr_save_gpr, slot_off)
@@ -1909,14 +1913,15 @@ pub fn compile(
                                         try gpr.writeU32(allocator, &buf, word);
                                         n_fp += 1;
                                     },
-                                    .i32, .i64, .ref => {
+                                    .gpr => {
                                         if (n_gpr >= 8) return Error.UnsupportedOp;
                                         try gpr.writeU32(allocator, &buf, inst.encLdrImm(@intCast(n_gpr), abi.runtime_ptr_save_gpr, slot_off));
                                         n_gpr += 1;
                                     },
-                                    // v128 in an exception payload (8-byte slot)
-                                    // cannot reach a 16-byte V return; decline.
-                                    .v128 => return Error.UnsupportedOp,
+                                    .declined => {
+                                        decline_note.set("try_table", .v128_exception_payload);
+                                        return Error.UnsupportedOp;
+                                    },
                                 }
                             }
                         }

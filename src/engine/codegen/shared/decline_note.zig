@@ -36,6 +36,10 @@ pub const Reason = union(enum) {
     /// through a general register, so a 16-byte element has no path (D-495).
     /// The JIT declines rather than mis-marshalling; the interpreter runs it.
     v128_array_element,
+    /// A `throw` or a `catch` landing pad that moves a v128 tag parameter:
+    /// the payload buffer carries 8-byte slots only
+    /// (`jit_abi.payloadClass`). The interpreter runs it.
+    v128_exception_payload,
 };
 
 pub const Note = struct {
