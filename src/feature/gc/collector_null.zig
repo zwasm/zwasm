@@ -58,7 +58,7 @@ pub const NullCollector = struct {
 
     fn walkRoots(_: *anyopaque, _: RootCallback, _: *anyopaque) void {
         // No-op per ADR-0115 §10. Production collectors walk per
-        // ADR-0116 (operand stack / frame locals / globals).
+        // ADR-0116 / ADR-0160.
     }
 };
 

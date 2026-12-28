@@ -48,7 +48,8 @@ pub const Collector = struct {
     /// Run a collection cycle. `collector_null` is a no-op;
     /// `collector_mark_sweep` does STW mark+sweep.
     collectFn: *const fn (ctx: *anyopaque) void,
-    /// Walk all live roots (operand stack, frame locals, globals)
+    /// Walk all live roots (operand stack, frame locals, globals,
+    /// tables, element segments, exception payloads; ADR-0160)
     /// invoking `callback` per discovered root. `collector_null`
     /// is a no-op; production collectors walk per ADR-0116.
     walkRootsFn: *const fn (ctx: *anyopaque, root_callback: RootCallback, root_ctx: *anyopaque) void,

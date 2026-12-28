@@ -9,9 +9,8 @@
 //! so the no-race invariant is structurally satisfied.
 //!
 //! The scope also lets the host register "extra roots" — GcRefs
-//! it's currently holding outside the Runtime's operand stack,
-//! locals, and globals (e.g., refs returned from a previous
-//! invocation and stashed in host memory). These extra roots are
+//! it's currently holding outside the Runtime (e.g., refs returned
+//! from a previous invocation and stashed in host memory). These extra roots are
 //! marked alongside the Runtime-walked roots when `collect()` fires.
 //!
 //! ## Usage
@@ -66,7 +65,8 @@ pub const RootScope = struct {
     }
 
     /// Trigger a full mark + sweep cycle. Walks Runtime roots
-    /// (operand stack + frame locals + globals via the collector's
+    /// (stack, locals, globals, tables, element segments and exception
+    /// payloads via the collector's
     /// vtable), marks each extra root, then runs sweep.
     pub fn collect(self: *RootScope) void {
         // Phase 1: walk Runtime roots through the vtable's walker.
@@ -115,21 +115,23 @@ pub fn maybeCollect(
 
 /// Wasm spec §4.5 (GC reclamation) — JIT-path heap-pressure collect
 /// (ADR-0160 / D-258). Unlike `maybeCollect`, NO `*Runtime` is bound:
-/// GC-on-JIT runs pure-JIT (no interp↔JIT bridging; ADR-0128 §22), so a
-/// precise Runtime-buffer root walk would be empty. Every live GcRef is
-/// instead on the native stack at the trampoline CALL (caller-saved
-/// spilled pre-call; callee-saved saved in the `callconv(.c)` trampoline
-/// frame), so the conservative scan finds them all. Drives the collector
-/// directly (RootScope's value-add — rt + extra-roots — is absent here).
-/// Correctness of the conservative-only model is pinned by D-261.
+/// GC-on-JIT runs pure-JIT (no interp↔JIT bridging; ADR-0128 §22). Roots
+/// come from two places: the conservative native-stack scan, which finds
+/// every GcRef in flight at the trampoline CALL (caller-saved spilled
+/// pre-call; callee-saved saved in the `callconv(.c)` trampoline frame,
+/// pinned by D-261), and `holders`, the instance's globals, tables,
+/// element segments and caught exceptions, which no stack holds. Drives
+/// the collector directly (RootScope's extra-roots list is absent here).
 pub fn maybeCollectJit(
     heap: *heap_mod.Heap,
     gti: *const type_info_mod.GcTypeInfos,
+    holders: ms_mod.RootSource,
 ) void {
     if (!heap.shouldCollect()) return;
     var coll = ms_mod.MarkSweepCollector.init(heap, gti);
     defer coll.deinit();
-    coll.scan_native_stack = true; // conservative-only; no bindRuntime (ADR-0160)
+    coll.scan_native_stack = true; // no bindRuntime (ADR-0160)
+    coll.holders = holders;
     const c = coll.collector();
     c.walkRoots(markCallbackJit, @ptrCast(&coll));
     c.collect();

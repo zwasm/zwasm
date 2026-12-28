@@ -78,6 +78,20 @@ pub const SweepStats = struct {
     dead_bytes: u32 = 0,
 };
 
+/// Reports one value a holder keeps. `walkRootsImpl` passes each value
+/// through the object-start check, so a holder can report every slot
+/// as it is, funcrefs and nulls included.
+pub const ReportFn = *const fn (report_ctx: *anyopaque, value: u64) void;
+
+/// A holder of references outside the native stack that a collection must
+/// walk when no `Runtime` describes it (ADR-0160): the JIT's globals,
+/// tables, element segments and caught exceptions. Zone 1 names no engine
+/// type, so the engine passes its own state as `ctx` and a `walk` over it.
+pub const RootSource = struct {
+    ctx: *anyopaque,
+    walk: *const fn (ctx: *anyopaque, report: ReportFn, report_ctx: *anyopaque) void,
+};
+
 pub const MarkSweepCollector = struct {
     heap: *Heap,
     gc_type_infos: *const GcTypeInfos,
@@ -85,7 +99,8 @@ pub const MarkSweepCollector = struct {
     last_stats: SweepStats = .{},
     /// Runtime back-pointer for root enumeration (cycle 27).
     /// `walkRootsImpl` casts this to `*runtime.Runtime` to scan
-    /// the operand stack + frame locals + globals. Held as
+    /// the operand stack + frame locals + globals + tables + element
+    /// segments + exception payloads. Held as
     /// `?*anyopaque` so this Zone 1 file doesn't import the
     /// Runtime concrete type (avoids zone-import cycle —
     /// runtime.zig already references collector via Heap chain).
@@ -99,6 +114,9 @@ pub const MarkSweepCollector = struct {
     /// VALIDATED object starts (see `scanNativeStackRoots`), so an
     /// interior / garbage stack word can never corrupt payload bytes.
     scan_native_stack: bool = false,
+    /// The JIT's holders (ADR-0160), walked after the native stack. Null
+    /// on the interpreter, whose holders `walkRootsImpl` reads from `runtime`.
+    holders: ?RootSource = null,
     /// Set true when a collection cannot mark every reachable object — an
     /// allocation failure building the start set or growing `mark_work`, an
     /// undecodable header, or a native-stack scan with no known stack top.
@@ -362,10 +380,11 @@ pub const MarkSweepCollector = struct {
     }
 
     /// Conservative root walker (cycle 27). Builds the live object-start
-    /// set once, then enumerates Runtime's operand stack + per-frame locals
-    /// + globals; a `Value` slot is reported as a root only when `v.ref`
-    /// EQUALS a real object start (via `markIfObjectStart`), the same check
-    /// the native-stack scan applies. A non-start in-range value — an i32 /
+    /// set once, then enumerates the native stack, the `holders` source, and
+    /// Runtime's operand stack + per-frame locals + globals + tables + live
+    /// element segments + exception payloads; a `Value` slot is reported as
+    /// a root only when `v.ref` EQUALS a real object start (via
+    /// `markIfObjectStart`), the same check the native-stack scan applies. A non-start in-range value — an i32 /
     /// i64 a guest placed in a slot — is not reported, so `markFromRoot`
     /// never sets a mark bit inside an object or traces its bytes as a header.
     ///
@@ -375,11 +394,11 @@ pub const MarkSweepCollector = struct {
     /// ADR-0116 §1 (precise tracing needs per-slot type tracking the
     /// validator drops at runtime).
     ///
-    /// Returns silently if neither `scan_native_stack` nor a bound Runtime
-    /// gives it roots (cycle-26 β tests exercise sweep-without-roots).
+    /// Returns silently if none of `scan_native_stack`, `holders` and a bound
+    /// Runtime gives it roots (cycle-26 β tests exercise sweep-without-roots).
     fn walkRootsImpl(ctx: *anyopaque, root_callback: RootCallback, root_ctx: *anyopaque) void {
         const self: *MarkSweepCollector = @ptrCast(@alignCast(ctx));
-        if (!self.scan_native_stack and self.runtime == null) return;
+        if (!self.scan_native_stack and self.holders == null and self.runtime == null) return;
         // An empty heap has no object starts, so the scan needs no stack top.
         const has_objects = self.heap.cursor > heap_mod.Heap.min_align;
         const stack_high = if (self.scan_native_stack and has_objects) stack_limit.nativeStackHigh() else 0;
@@ -407,6 +426,11 @@ pub const MarkSweepCollector = struct {
             self.mark_incomplete = true; // JIT-held roots unseen → don't sweep
         }
 
+        if (self.holders) |src| {
+            var sink: HolderSink = .{ .starts = starts.items, .cb = root_callback, .cb_ctx = root_ctx };
+            src.walk(src.ctx, HolderSink.report, @ptrCast(&sink));
+        }
+
         const rt_opaque = self.runtime orelse return;
         const rt = @as(*runtime_mod.Runtime, @ptrCast(@alignCast(rt_opaque)));
 
@@ -427,7 +451,41 @@ pub const MarkSweepCollector = struct {
         for (rt.globals) |gptr| {
             markIfObjectStart(gptr.*.ref, starts.items, root_callback, root_ctx);
         }
+        // Tables, imported ones included (they alias the exporter's entries).
+        for (rt.tables) |t| {
+            for (t.refs) |v| markIfObjectStart(v.ref, starts.items, root_callback, root_ctx);
+        }
+        // Element segments not yet dropped: `table.init` / `array.new_elem`
+        // can still copy their objects out.
+        for (rt.elems, 0..) |seg, si| {
+            if (si < rt.elem_dropped.len and rt.elem_dropped[si]) continue;
+            for (seg) |v| markIfObjectStart(v.ref, starts.items, root_callback, root_ctx);
+        }
+        // Payloads of exceptions an exnref was made for. An exnref names an
+        // `Exception` outside the GC heap, so no walk above reaches what it
+        // holds. `live_exceptions` keeps every throw until the Runtime ends;
+        // one caught without a reference has its payload on the operand stack
+        // already, so only `exnref_made` ones are walked (as the JIT keeps only
+        // those, in `EhReifyCtx`).
+        for (rt.live_exceptions.items) |exc| {
+            if (!exc.exnref_made) continue;
+            for (exc.payload[0..@min(exc.payload_len, exc.payload.len)]) |v| {
+                markIfObjectStart(v.ref, starts.items, root_callback, root_ctx);
+            }
+        }
     }
+
+    /// Carries one collection's start set and callback to a `RootSource`.
+    const HolderSink = struct {
+        starts: []const GcRef,
+        cb: RootCallback,
+        cb_ctx: *anyopaque,
+
+        fn report(ctx: *anyopaque, value: u64) void {
+            const self: *const HolderSink = @ptrCast(@alignCast(ctx));
+            markIfObjectStart(value, self.starts, self.cb, self.cb_ctx);
+        }
+    };
 
     /// Conservative native-stack root scan (§15.1 / ADR-0128 §2). A
     /// non-moving collector that may run while a JIT frame is live must
@@ -796,6 +854,41 @@ test "MarkSweepCollector.walkRoots: enumerates operand-stack GcRefs (10.G op_gc 
     col.walkRoots(Collected.cb, @ptrCast(rt));
     try testing.expectEqual(@as(usize, 1), Collected.seen_len);
     try testing.expectEqual(ref1, Collected.seen[0]);
+}
+
+test "MarkSweepCollector.walkRoots: an exception's payload is a root only once an exnref was made for it (ADR-0160)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = [_]u8{ 0x01, 0x5F, 0x01, 0x7F, 0x01 };
+    const env = try buildArenaedHeap(&arena, &body);
+    const a = arena.allocator();
+    const rt = try a.create(runtime_mod.Runtime);
+    rt.* = runtime_mod.Runtime.init(a);
+
+    const sz: u32 = header_size + 8;
+    const hdr: ObjectHeader = .{ .kind = .struct_, .info = 0 };
+    const kept = try env.heap.allocate(sz);
+    @memcpy(env.heap.bytes[kept .. kept + header_size], std.mem.asBytes(&hdr)[0..header_size]);
+    const dropped = try env.heap.allocate(sz);
+    @memcpy(env.heap.bytes[dropped .. dropped + header_size], std.mem.asBytes(&hdr)[0..header_size]);
+
+    // `throwOp` keeps every throw in `live_exceptions`. One was caught by
+    // `catch_ref` (exnref made); the other by a plain `catch`, which moved
+    // its payload to the operand stack, where the program then dropped it.
+    const with_ref = try a.create(runtime_mod.Exception);
+    with_ref.* = runtime_mod.Exception.init(0, &.{.{ .ref = @as(u64, kept) }});
+    with_ref.exnref_made = true;
+    const without_ref = try a.create(runtime_mod.Exception);
+    without_ref.* = runtime_mod.Exception.init(0, &.{.{ .ref = @as(u64, dropped) }});
+    try rt.live_exceptions.append(a, with_ref);
+    try rt.live_exceptions.append(a, without_ref);
+
+    var c = MarkSweepCollector.init(env.heap, &env.gti);
+    defer c.deinit();
+    c.bindRuntime(@ptrCast(rt));
+    c.collector().walkRoots(markCallbackForTest, &c);
+    try testing.expect(headerIsMarked(env.heap, kept));
+    try testing.expect(!headerIsMarked(env.heap, dropped));
 }
 
 test "MarkSweepCollector.walkRoots: filters i31-tagged + null + out-of-range (10.G op_gc cycle 27)" {
