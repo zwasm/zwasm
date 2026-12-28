@@ -1052,3 +1052,122 @@ test "JitModule re-registers the combined block for a wrapper-thunk module (ADR-
         compiled.module.trap_func_entries[0].oob_stub_off != trap_registry.FuncEntry.no_stub,
     );
 }
+
+// The bridge thunk is a JIT entry into another
+// instance's runtime, and the probe reads the RUNNING instance's
+// `stack_limit`; `beginJitEntry` writes only the instance the host entered.
+// (module (func (export "get") (result i32) i32.const 42))
+const limit_exporter_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x67,
+    0x65, 0x74, 0x00, 0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+};
+// (module (func $r (export "rec") (result i32) call $r))
+const recurse_exporter_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72,
+    0x65, 0x63, 0x00, 0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b,
+};
+// (module (import "b" <name> (func $f (result i32)))
+//         (func (export "test") (result i32) call $f))
+fn limitImporterWasm(comptime name: *const [3]u8) [48]u8 {
+    const head = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+        0x00, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x01, 0x62, 0x03,
+    };
+    const tail = [_]u8{
+        0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x74, 0x65,
+        0x73, 0x74, 0x00, 0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b,
+    };
+    return head ++ name.* ++ tail;
+}
+
+test "JitInstance.initLinked: a call across the bridge runs the callee under the caller's stack limit" {
+    const gpa = testing.allocator;
+    var b_inst = try runner.JitInstance.init(gpa, &limit_exporter_wasm);
+    defer b_inst.deinit(gpa);
+    const target = b_inst.exportedFuncTarget(gpa, "get") orelse return error.TestUnexpectedResult;
+    const a_bytes = limitImporterWasm("get");
+    var a_inst = try runner.JitInstance.initLinked(gpa, &a_bytes, &.{}, &.{target}, &.{}, &.{});
+    defer a_inst.deinit(gpa);
+    // The host has entered only A; B's limit is the field default.
+    try testing.expectEqual(@as(usize, 0), b_inst.owned.rt.stack_limit);
+    try testing.expectEqual(@as(?u64, 42), try a_inst.invoke(gpa, "test", &.{}));
+    try testing.expect(a_inst.owned.rt.stack_limit != 0);
+    try testing.expectEqual(a_inst.owned.rt.stack_limit, b_inst.owned.rt.stack_limit);
+}
+
+test "JitInstance.initLinked: runaway recursion in a callee the host never entered traps stack_overflow" {
+    const gpa = testing.allocator;
+    var b_inst = try runner.JitInstance.init(gpa, &recurse_exporter_wasm);
+    defer b_inst.deinit(gpa);
+    const target = b_inst.exportedFuncTarget(gpa, "rec") orelse return error.TestUnexpectedResult;
+    const a_bytes = limitImporterWasm("rec");
+    var a_inst = try runner.JitInstance.initLinked(gpa, &a_bytes, &.{}, &.{target}, &.{}, &.{});
+    defer a_inst.deinit(gpa);
+    try testing.expectError(entry.Error.Trap, a_inst.invoke(gpa, "test", &.{}));
+    try testing.expectEqual(trap_surface.TrapKind.stack_overflow, trap_surface.jitTrapCode(a_inst.owned.rt.trap_kind).?);
+}
+
+// (module (type $t (func (result i32))) (import "b" "get" (func $g (type $t)))
+//   (table 1 funcref) (elem (i32.const 0) $g)
+//   (func (export "test") (type $t) i32.const 0 return_call_indirect (type $t)))
+const tail_importer_get_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x01, 0x62, 0x03, 0x67, 0x65, 0x74,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01,
+    0x07, 0x08, 0x01, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00, 0x01, 0x09, 0x07,
+    0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00,
+    0x41, 0x00, 0x13, 0x00, 0x00, 0x0b,
+};
+
+// `tail_importer_get_wasm` with the import named "rec".
+const tail_importer_rec_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x01, 0x62, 0x03, 0x72, 0x65, 0x63,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01,
+    0x07, 0x08, 0x01, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00, 0x01, 0x09, 0x07,
+    0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00,
+    0x41, 0x00, 0x13, 0x00, 0x00, 0x0b,
+};
+
+// (module (func (export "get") (result i32) unreachable))
+const unreachable_exporter_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x67,
+    0x65, 0x74, 0x00, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b,
+};
+
+test "JitInstance.initLinked: return_call_indirect from the entry frame into the bridge runs the callee under the caller's stack limit" {
+    const gpa = testing.allocator;
+    var b_inst = try runner.JitInstance.init(gpa, &limit_exporter_wasm);
+    defer b_inst.deinit(gpa);
+    const target = b_inst.exportedFuncTarget(gpa, "get") orelse return error.TestUnexpectedResult;
+    var a_inst = try runner.JitInstance.initLinked(gpa, &tail_importer_get_wasm, &.{}, &.{target}, &.{}, &.{});
+    defer a_inst.deinit(gpa);
+    try testing.expectEqual(@as(?u64, 42), try a_inst.invoke(gpa, "test", &.{}));
+    try testing.expect(a_inst.owned.rt.stack_limit != 0);
+    try testing.expectEqual(a_inst.owned.rt.stack_limit, b_inst.owned.rt.stack_limit);
+}
+
+test "JitInstance.initLinked: runaway recursion reached by return_call_indirect from the entry frame traps stack_overflow" {
+    const gpa = testing.allocator;
+    var b_inst = try runner.JitInstance.init(gpa, &recurse_exporter_wasm);
+    defer b_inst.deinit(gpa);
+    const target = b_inst.exportedFuncTarget(gpa, "rec") orelse return error.TestUnexpectedResult;
+    var a_inst = try runner.JitInstance.initLinked(gpa, &tail_importer_rec_wasm, &.{}, &.{target}, &.{}, &.{});
+    defer a_inst.deinit(gpa);
+    try testing.expectError(entry.Error.Trap, a_inst.invoke(gpa, "test", &.{}));
+    try testing.expectEqual(trap_surface.TrapKind.stack_overflow, trap_surface.jitTrapCode(a_inst.owned.rt.trap_kind).?);
+}
+
+test "JitInstance.initLinked: a trap in the callee reached by return_call_indirect from the entry frame reaches the host" {
+    const gpa = testing.allocator;
+    var b_inst = try runner.JitInstance.init(gpa, &unreachable_exporter_wasm);
+    defer b_inst.deinit(gpa);
+    const target = b_inst.exportedFuncTarget(gpa, "get") orelse return error.TestUnexpectedResult;
+    var a_inst = try runner.JitInstance.initLinked(gpa, &tail_importer_get_wasm, &.{}, &.{target}, &.{}, &.{});
+    defer a_inst.deinit(gpa);
+    try testing.expectError(entry.Error.Trap, a_inst.invoke(gpa, "test", &.{}));
+    try testing.expectEqual(trap_surface.TrapKind.unreachable_, trap_surface.jitTrapCode(a_inst.owned.rt.trap_kind).?);
+}

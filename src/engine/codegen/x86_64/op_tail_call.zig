@@ -136,6 +136,23 @@ pub fn emitLoadCalleeRtSameModule(
     try buf.appendSlice(allocator, enc.slice());
 }
 
+/// After `frame_teardown` has popped the grand-caller's R15, put the
+/// caller's runtime back in R15 for a `JMP R11` whose target came from a
+/// table or a funcref. The target may be an ADR-0066 bridge thunk, which
+/// reads the caller's runtime from R15 (its `stack_limit`, and the #381
+/// trap relay's destination); from the entry frame the popped value is
+/// whatever the host left there. The source is the register
+/// `emitLoadCalleeRtSameModule` has just written and the teardown does not
+/// touch. Every grand-caller tolerates R15 changing: a same-module frame
+/// pinned the same value, a bridge thunk POPs its own, and the host entry
+/// seams (`entry.zig`) save R15 or list it as clobbered.
+pub fn emitReinstallCallerRt(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+) !void {
+    try buf.appendSlice(allocator, inst.encMovRR(.q, abi.runtime_ptr_save_gpr, .rdi).slice());
+}
+
 /// Emit step (5) of the ADR-0112 D4 tail-call sequence: the
 /// `JMP R11` unconditional indirect branch to the callee entry.
 /// Caller MUST have already loaded the callee target into R11
@@ -300,7 +317,8 @@ fn emitCrossModuleReturnCall(
 ///       D-294 sentinel does not fire),
 ///   (7) MOV RDI, R15 (emitLoadCalleeRtSameModule),
 ///   (8) frame_teardown.emit (ADD RSP + POP R15? + POP RBP, no RET),
-///   (9) JMP R11 (emitTailJump).
+///   (9) MOV R15, RDI (emitReinstallCallerRt),
+///   (10) JMP R11 (emitTailJump).
 ///
 /// Why this may JMP to an import while the direct cross-module path
 /// refuses to: see the arm64 mirror's note. A cross-module wasm
@@ -460,6 +478,7 @@ pub fn emitIndirectReturnCall(
         .frame_bytes = ctx.frame_bytes,
         .uses_runtime_ptr = ctx.uses_runtime_ptr,
     });
+    try emitReinstallCallerRt(ctx.allocator, ctx.buf);
     try emitTailJump(ctx.allocator, ctx.buf, tail_target_gpr);
 }
 
@@ -512,6 +531,7 @@ pub fn emitReturnCallRef(
         .frame_bytes = ctx.frame_bytes,
         .uses_runtime_ptr = ctx.uses_runtime_ptr,
     });
+    try emitReinstallCallerRt(ctx.allocator, ctx.buf);
     try emitTailJump(ctx.allocator, ctx.buf, tail_target_gpr);
 }
 
@@ -564,6 +584,16 @@ test "op_tail_call x86_64: emitLoadCalleeRtSameModule emits MOV RDI, R15 (4C 89 
     try testing.expectEqual(@as(u8, 0x4C), buf.items[0]);
     try testing.expectEqual(@as(u8, 0x89), buf.items[1]);
     try testing.expectEqual(@as(u8, 0xFF), buf.items[2]);
+}
+
+test "op_tail_call x86_64: emitReinstallCallerRt emits MOV R15, RDI (49 89 FF)" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+
+    try emitReinstallCallerRt(testing.allocator, &buf);
+    // 49 = REX.W + REX.B (R15 is the r/m side), 89 = MOV r/m64, r64,
+    // FF = ModR/M mod=11, reg=7 (RDI), rm=7 (R15 low 3).
+    try testing.expectEqualSlices(u8, &.{ 0x49, 0x89, 0xFF }, buf.items);
 }
 
 test "op_tail_call x86_64: emitLoadCalleeRtSameModule uses abi.runtime_ptr_save_gpr (R15) as source" {
