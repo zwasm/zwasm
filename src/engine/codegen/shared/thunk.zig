@@ -42,10 +42,11 @@ const arch_thunk = switch (builtin.target.cpu.arch) {
 ///
 /// The per-arch modules own the layout and its byte count; this
 /// facade deliberately does NOT restate either. Both numbers have
-/// moved four times (D-144 grew arm64 56 → 96; D-238 / ADR-0185 a
+/// moved five times (D-144 grew arm64 56 → 96; D-238 / ADR-0185 a
 /// grew x86_64 27 → 40; #381 grew x86_64 40 → 79 and arm64 96 → 120;
-/// ADR-0228 grew x86_64 79 → 126 and arm64 120 → 168) and the copy
-/// here was stale for two of them.
+/// ADR-0228 grew x86_64 79 → 126 and arm64 120 → 168; the stack-limit
+/// copy grew x86_64 126 → 140 and arm64 168 → 176) and the copy here
+/// was stale for two of them.
 ///
 /// What IS this facade's contract, and holds on both arches:
 /// - **Call-and-return**, not a tail-jump (D-142 fix (A)): the
@@ -57,6 +58,10 @@ const arch_thunk = switch (builtin.target.cpu.arch) {
 ///   and relayed onto the caller's runtime on the way out (#381), so
 ///   a trap raised inside the callee reaches the importer's existing
 ///   post-call check.
+/// - The callee runs under the caller's `stack_limit`: the thunk
+///   copies it into the callee's runtime on the way in, because the
+///   callee's prologue probe reads its own runtime and only a host
+///   entry (`entry.zig:beginJitEntry`) writes that.
 /// - An RBP / X29 frame-link makes the thunk frame a chain link for
 ///   the cross-instance EH unwinder (D-238 / ADR-0185 a, ADR-0134 D1).
 /// - The callee's signature decides the frame (ADR-0228, #390): the
@@ -228,8 +233,8 @@ const test_sig: zir.FuncType = .{ .params = &.{}, .results = &.{.i32} };
 
 test "thunk_bytes: matches arch-specific constant" {
     switch (builtin.target.cpu.arch) {
-        .aarch64 => try testing.expectEqual(@as(usize, 168), thunk_bytes), // #381: 96→120 (trap relay); ADR-0228: 120→168 (overflow copy)
-        .x86_64 => try testing.expectEqual(@as(usize, 126), thunk_bytes), // D-238/ADR-0185 a: 27→40 (RBP frame-link); #381: 40→79 (entry clear + trap relay); ADR-0228: 79→126 (overflow copy)
+        .aarch64 => try testing.expectEqual(@as(usize, 176), thunk_bytes), // #381: 96→120 (trap relay); ADR-0228: 120→168 (overflow copy); 168→176 (stack-limit copy)
+        .x86_64 => try testing.expectEqual(@as(usize, 140), thunk_bytes), // D-238/ADR-0185 a: 27→40 (RBP frame-link); #381: 40→79 (entry clear + trap relay); ADR-0228: 79→126 (overflow copy); 126→140 (stack-limit copy)
         else => unreachable,
     }
 }

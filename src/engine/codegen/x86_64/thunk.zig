@@ -16,7 +16,8 @@
 //! reserves for it — entry-arg0 normally, arg1 when the return is
 //! MEMORY-class and entry-arg0 carries the hidden result-buffer pointer the
 //! importer LEA'd (`op_call.zig:emitCall`); **(5)** clears and relays the
-//! callee's trap fields (#381); **(6)** keeps `CALL RAX` 16-byte aligned.
+//! callee's trap fields (#381); **(6)** keeps `CALL RAX` 16-byte aligned;
+//! **(7)** gives the callee the caller's `stack_limit`.
 //! Mirrors the arm64 thunk (`arm64/thunk.zig`).
 //!
 //! Layout (`sh` = `shadow_space_bytes`: 0 SysV / 32 Win64; `n` = overflow
@@ -41,20 +42,22 @@
 //! 0x36    45 31 D2                            XOR  R10D, R10D    ; #381 entry clear
 //! 0x39    48 B? <callee_rt LE 8 bytes>        MOV  rt, imm64     ; RDI/RCX, or RSI/RDX when MEMORY-class
 //! 0x43    4C 89 ?? <40 LE4>                   MOV  [rt+40], R10  ; clear callee trap_flag|kind
-//! 0x4A    48 B8 <callee_entry LE 8 bytes>     MOV  RAX, imm64
-//! 0x54    FF D0                               CALL RAX           ; RSP ≡ 0 (mod 16) here
-//! 0x56    48 81 C4 <sh+8n+ap LE4>             ADD  RSP, sh+8n+ap ; drop copy + pads
-//! 0x5D    41 5F                               POP  R15           ; restore caller's R15
-//! 0x5F    49 BB <callee_rt LE 8 bytes>        MOV  R11, imm64    ; #381 trap relay: callee_rt
-//! 0x69    4D 8B 93 <40 LE4>                   MOV  R10, [R11+40] ; trap_flag|trap_kind pair
-//! 0x70    4D 85 D2                            TEST R10, R10
-//! 0x73    74 07                               JE   +7            ; no trap -> skip
-//! 0x75    4D 89 97 <40 LE4>                   MOV  [R15+40], R10 ; relay onto the CALLER
-//! 0x7C    5D                                  POP  RBP           ; restore importer's RBP
-//! 0x7D    C3                                  RET                ; return to importer
+//! 0x4A    4D 8B 97 <224 LE4>                  MOV  R10, [R15+224]; caller's stack_limit
+//! 0x51    4C 89 ?? <224 LE4>                  MOV  [rt+224], R10 ; becomes the callee's
+//! 0x58    48 B8 <callee_entry LE 8 bytes>     MOV  RAX, imm64
+//! 0x62    FF D0                               CALL RAX           ; RSP ≡ 0 (mod 16) here
+//! 0x64    48 81 C4 <sh+8n+ap LE4>             ADD  RSP, sh+8n+ap ; drop copy + pads
+//! 0x6B    41 5F                               POP  R15           ; restore caller's R15
+//! 0x6D    49 BB <callee_rt LE 8 bytes>        MOV  R11, imm64    ; #381 trap relay: callee_rt
+//! 0x77    4D 8B 93 <40 LE4>                   MOV  R10, [R11+40] ; trap_flag|trap_kind pair
+//! 0x7E    4D 85 D2                            TEST R10, R10
+//! 0x81    74 07                               JE   +7            ; no trap -> skip
+//! 0x83    4D 89 97 <40 LE4>                   MOV  [R15+40], R10 ; relay onto the CALLER
+//! 0x8A    5D                                  POP  RBP           ; restore importer's RBP
+//! 0x8B    C3                                  RET                ; return to importer
 //! ```
 //!
-//! 126 bytes. Every per-signature difference is an immediate or a register
+//! 140 bytes. Every per-signature difference is an immediate or a register
 //! number of the same encoded length, so ONE `thunk_bytes` serves every
 //! callee and both conventions and the arena stays slot-indexed. The copy
 //! is a loop rather than `n` unrolled moves for the same reason: the arg cap
@@ -147,7 +150,7 @@ comptime {
 /// Total thunk size in bytes — see the layout table. One shape for every
 /// callee: the signature only changes immediates and same-length register
 /// numbers.
-pub const thunk_bytes: usize = 126;
+pub const thunk_bytes: usize = 140;
 
 /// Emit one bridge thunk into `buf[0..thunk_bytes]` for a callee of
 /// signature `sig`. `buf` MUST be exactly `thunk_bytes` long; the caller is
@@ -181,6 +184,7 @@ pub fn emitThunkCc(comptime cc: abi.Cc, buf: []u8, callee_rt: usize, callee_entr
     // hidden result-buffer pointer (`op_call.zig:emitCall`, MEMORY-class).
     const rt_gpr: abi.Gpr = if (sig.results.len > 2) tables.arg_gprs[1] else tables.entry_arg0_gpr;
     const flag_off: i32 = jit_abi.trap_flag_off;
+    const limit_off: i32 = jit_abi.stack_limit_off;
     // Importer's overflow region, as seen from this frame: word 0 at
     // `[RBP + 16 + shadow]` (16 = saved RBP + return address).
     const src_start: i32 = @intCast(16 + shadow);
@@ -222,6 +226,11 @@ pub fn emitThunkCc(comptime cc: abi.Cc, buf: []u8, callee_rt: usize, callee_entr
     put(buf, &off, inst.encXorRR(.d, .r10, .r10));
     put(buf, &off, inst.encMovImm64Q(rt_gpr, callee_rt));
     put(buf, &off, inst.encStoreR64MemDisp32(.r10, rt_gpr, flag_off));
+    // The callee's probe reads ITS runtime's `stack_limit`, which only a host
+    // entry writes; hand it the caller's, written for this thread (R15 still
+    // holds caller_rt).
+    put(buf, &off, inst.encMovR64FromMemDisp32(.r10, .r15, limit_off));
+    put(buf, &off, inst.encStoreR64MemDisp32(.r10, rt_gpr, limit_off));
     // CALL the callee (RSP ≡ 0 mod 16 here); its RET returns to the ADD.
     put(buf, &off, inst.encMovImm64Q(.rax, callee_entry));
     put(buf, &off, inst.encCallReg(.rax));
@@ -268,11 +277,13 @@ const off_loop: usize = 32;
 const off_sub_shadow: usize = 47;
 const off_mov_rt: usize = 57;
 const off_clear_store: usize = 67;
-const off_mov_rax: usize = 74;
-const off_call: usize = 84;
-const off_add_rsp: usize = 86;
-const off_pop_r15: usize = 93;
-const off_relay: usize = 95;
+const off_limit_load: usize = 74;
+const off_limit_store: usize = 81;
+const off_mov_rax: usize = 88;
+const off_call: usize = 98;
+const off_add_rsp: usize = 100;
+const off_pop_r15: usize = 107;
+const off_relay: usize = 109;
 
 fn imm32At(buf: []const u8, at: usize) i32 {
     return @bitCast(std.mem.readInt(u32, buf[at..][0..4], .little));
@@ -302,19 +313,23 @@ test "emitThunk: byte-exact layout for known constants (SysV, no overflow, one r
     try testing.expectEqualSlices(u8, &.{ 0x48, 0xBF, 0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE }, buf[57..67]);
     // MOV [RDI+40], R10 (REX.WR=4C, 89, mod=10 reg=r10(2) rm=rdi(7) = 97).
     try testing.expectEqualSlices(u8, &.{ 0x4C, 0x89, 0x97, 0x28, 0x00, 0x00, 0x00 }, buf[67..74]);
+    // MOV R10, [R15+224] (REX.WRB=4D, 8B, mod=10 reg=r10(2) rm=r15(7) = 97).
+    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x8B, 0x97, 0xE0, 0x00, 0x00, 0x00 }, buf[74..81]);
+    // MOV [RDI+224], R10
+    try testing.expectEqualSlices(u8, &.{ 0x4C, 0x89, 0x97, 0xE0, 0x00, 0x00, 0x00 }, buf[81..88]);
     // MOV RAX, callee_entry
-    try testing.expectEqualSlices(u8, &.{ 0x48, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12 }, buf[74..84]);
-    try testing.expectEqualSlices(u8, &.{ 0xFF, 0xD0 }, buf[84..86]); // CALL RAX
-    try testing.expectEqualSlices(u8, &.{ 0x48, 0x81, 0xC4, 0x08, 0x00, 0x00, 0x00 }, buf[86..93]); // ADD RSP,8
-    try testing.expectEqualSlices(u8, &.{ 0x41, 0x5F }, buf[93..95]); // POP R15
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12 }, buf[88..98]);
+    try testing.expectEqualSlices(u8, &.{ 0xFF, 0xD0 }, buf[98..100]); // CALL RAX
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0x81, 0xC4, 0x08, 0x00, 0x00, 0x00 }, buf[100..107]); // ADD RSP,8
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x5F }, buf[107..109]); // POP R15
     // #381 trap relay — MOV R11, callee_rt (REX.WB=49 + B8+r11.low3=3 = BB).
-    try testing.expectEqualSlices(u8, &.{ 0x49, 0xBB, 0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE }, buf[95..105]);
-    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x8B, 0x93, 0x28, 0x00, 0x00, 0x00 }, buf[105..112]); // MOV R10,[R11+40]
-    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x85, 0xD2 }, buf[112..115]); // TEST R10,R10
-    try testing.expectEqualSlices(u8, &.{ 0x74, 0x07 }, buf[115..117]); // JE +7 (skips the store)
-    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x89, 0x97, 0x28, 0x00, 0x00, 0x00 }, buf[117..124]); // MOV [R15+40],R10
-    try testing.expectEqual(@as(u8, 0x5D), buf[124]); // POP RBP
-    try testing.expectEqual(@as(u8, 0xC3), buf[125]); // RET
+    try testing.expectEqualSlices(u8, &.{ 0x49, 0xBB, 0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE }, buf[109..119]);
+    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x8B, 0x93, 0x28, 0x00, 0x00, 0x00 }, buf[119..126]); // MOV R10,[R11+40]
+    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x85, 0xD2 }, buf[126..129]); // TEST R10,R10
+    try testing.expectEqualSlices(u8, &.{ 0x74, 0x07 }, buf[129..131]); // JE +7 (skips the store)
+    try testing.expectEqualSlices(u8, &.{ 0x4D, 0x89, 0x97, 0x28, 0x00, 0x00, 0x00 }, buf[131..138]); // MOV [R15+40],R10
+    try testing.expectEqual(@as(u8, 0x5D), buf[138]); // POP RBP
+    try testing.expectEqual(@as(u8, 0xC3), buf[139]); // RET
 }
 
 // #385 — the Win64 layout, checked from whatever host runs the tests. The
@@ -486,4 +501,27 @@ test "emitThunk: D-142 R15 save/restore + D-238 RBP frame around CALL" {
     try testing.expectEqualSlices(u8, &.{ 0x41, 0x5F }, buf[off_pop_r15..][0..2]); // POP R15
     try testing.expectEqual(@as(u8, 0x5D), buf[thunk_bytes - 2]); // POP RBP
     try testing.expectEqual(@as(u8, 0xC3), buf[thunk_bytes - 1]); // RET
+}
+
+// The limit copy loads from the CALLER's runtime (R15)
+// and stores into the register the callee's prologue reads its runtime from,
+// on both conventions and for a MEMORY-class callee.
+test "emitThunkCc: the callee gets the caller's stack_limit, through the callee's runtime register" {
+    const limit_off: i32 = jit_abi.stack_limit_off;
+    const load = inst.encMovR64FromMemDisp32(.r10, .r15, limit_off);
+    inline for ([_]abi.Cc{ .sysv, .win64 }) |cc| {
+        const tables = switch (cc) {
+            .sysv => abi.sysv,
+            .win64 => abi.win64,
+        };
+        for ([_]zir.FuncType{ sigOf(&.{}, &one), sigOf(i32s[0..2], &three) }, [_]abi.Gpr{ tables.entry_arg0_gpr, tables.arg_gprs[1] }) |sig, rt_gpr| {
+            var buf: [thunk_bytes]u8 = undefined;
+            emitThunkCc(cc, &buf, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, sig);
+            try testing.expectEqualSlices(u8, load.slice(), buf[off_limit_load..off_limit_store]);
+            const store = inst.encStoreR64MemDisp32(.r10, rt_gpr, limit_off);
+            try testing.expectEqualSlices(u8, store.slice(), buf[off_limit_store..off_mov_rax]);
+            // `rt` was loaded with callee_rt before, and nothing in between writes it.
+            try testing.expectEqual(@as(u64, 0x1111_2222_3333_4444), std.mem.readInt(u64, buf[off_mov_rt + 2 ..][0..8], .little));
+        }
+    }
 }

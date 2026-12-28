@@ -10,7 +10,8 @@
 //! importer's overflow (stack) arguments** into its own outgoing area so the
 //! callee finds them at `[X29, #16 + …]` — directly above the frame of
 //! whoever BLR'd it, which is this thunk, not the importer (ADR-0228, #390) —
-//! and clearing + relaying the callee's trap fields (#381).
+//! clearing + relaying the callee's trap fields (#381), and giving the callee
+//! the caller's `stack_limit`.
 //!
 //! The save block is DERIVED from `abi.reserved_invariant_gprs` (#413): the
 //! hand-written six-register list it replaced skipped X23, the globals base,
@@ -30,41 +31,43 @@
 //! 0x08    STR R0, [SP, #16]                 ; save caller's cohort: X19 = caller_rt,
 //! ..      STR Ri, [SP, #16 + 8*i]           ;   X23 globals_base, X24 typeidx_base,
 //! 0x20    STR R6, [SP, #64]                 ;   X25 table_size, X26 funcptr_base, X27 mem_limit, X28 vm_base
-//! 0x24    ADR X16, +116                     ; X16 ← literal pool base
+//! 0x24    ADR X16, +124                     ; X16 ← literal pool base
 //! 0x28    LDR X0,  [X16]                    ; X0  ← callee_rt
 //! 0x2C    STR X0,  [SP, #72]                ; #381: park callee_rt in the frame
 //! 0x30    STR XZR, [X0, #40]                ; #381 entry clear: callee trap_flag|kind
-//! 0x34    LDR X16, [X16, #8]                ; X16 ← callee_entry
-//! 0x38    SUB SP, SP, #cb                   ; outgoing area for the copied words
-//! 0x3C    MOVZ X9, #n                       ; words left to copy
-//! 0x40    CBZ  X9, +7                       ; n == 0 → BLR
-//! 0x44    ADD  X10, X29, #80                ; importer's overflow word 0 (above this frame)
-//! 0x48    ADD  X11, SP, #0                  ; this frame's word 0
-//! 0x4C    SUB  X9, X9, #1                   ; loop:
-//! 0x50    LDR  X17, [X10, X9, LSL #3]
-//! 0x54    STR  X17, [X11, X9, LSL #3]
-//! 0x58    CBNZ X9, -3                       ; until word 0 is copied
-//! 0x5C    BLR X16                           ; CALL (LR ← PC+4)
-//! 0x60    ADD SP, SP, #cb                   ; drop the outgoing area
-//! 0x64    LDR R0, [SP, #16]                 ; RESTORE caller's cohort
+//! 0x34    LDR X17, [X19, #224]              ; caller's stack_limit
+//! 0x38    STR X17, [X0, #224]               ; becomes the callee's
+//! 0x3C    LDR X16, [X16, #8]                ; X16 ← callee_entry
+//! 0x40    SUB SP, SP, #cb                   ; outgoing area for the copied words
+//! 0x44    MOVZ X9, #n                       ; words left to copy
+//! 0x48    CBZ  X9, +7                       ; n == 0 → BLR
+//! 0x4C    ADD  X10, X29, #80                ; importer's overflow word 0 (above this frame)
+//! 0x50    ADD  X11, SP, #0                  ; this frame's word 0
+//! 0x54    SUB  X9, X9, #1                   ; loop:
+//! 0x58    LDR  X17, [X10, X9, LSL #3]
+//! 0x5C    STR  X17, [X11, X9, LSL #3]
+//! 0x60    CBNZ X9, -3                       ; until word 0 is copied
+//! 0x64    BLR X16                           ; CALL (LR ← PC+4)
+//! 0x68    ADD SP, SP, #cb                   ; drop the outgoing area
+//! 0x6C    LDR R0, [SP, #16]                 ; RESTORE caller's cohort
 //! ..      LDR Ri, [SP, #16 + 8*i]
-//! 0x7C    LDR R6, [SP, #64]
-//! 0x80    LDR X16, [SP, #72]                ; #381 relay: X16 ← callee_rt
-//! 0x84    LDR X17, [X16, #40]               ; X17 ← callee trap_flag|trap_kind
-//! 0x88    CBZ X17, +2                       ; no trap → skip the store
-//! 0x8C    STR X17, [X19, #40]               ; relay onto the CALLER's runtime
-//! 0x90    LDP X29, X30, [SP], #80           ; restore FP+LR, pop frame
-//! 0x94    RET                               ; return to importer
-//! 0x98    .quad callee_rt                   ; literal pool
-//! 0xA0    .quad callee_entry
+//! 0x84    LDR R6, [SP, #64]
+//! 0x88    LDR X16, [SP, #72]                ; #381 relay: X16 ← callee_rt
+//! 0x8C    LDR X17, [X16, #40]               ; X17 ← callee trap_flag|trap_kind
+//! 0x90    CBZ X17, +2                       ; no trap → skip the store
+//! 0x94    STR X17, [X19, #40]               ; relay onto the CALLER's runtime
+//! 0x98    LDP X29, X30, [SP], #80           ; restore FP+LR, pop frame
+//! 0x9C    RET                               ; return to importer
+//! 0xA0    .quad callee_rt                   ; literal pool
+//! 0xA8    .quad callee_entry
 //! ```
 //!
-//! 38 × 4-byte instructions + 16-byte literal pool = 168 bytes. Every
+//! 40 × 4-byte instructions + 16-byte literal pool = 176 bytes. Every
 //! per-signature difference is an immediate (`#n`, `#cb`), so ONE
 //! `thunk_bytes` serves every callee and the arena stays slot-indexed. The
 //! copy is a loop rather than `n` unrolled pairs for the same reason (the
 //! arg cap is 128). `ADR X16, +<offset>` resolves from the ADR's PC (0x24)
-//! to the literal pool (0x98) — distance = 116 bytes.
+//! to the literal pool (0xA0) — distance = 124 bytes.
 //!
 //! Overflow copy (ADR-0228, #390 shape 1): the importer wrote overflow word
 //! `k` at `[SP, #8k]` and BLR'd; this thunk's 80-byte frame now sits below
@@ -135,10 +138,11 @@ comptime {
         @compileError("bridge thunk relays onto X19 = runtime_ptr_save_gpr; it must be in the saved cohort");
 }
 
-/// Instruction count — see the layout table: 2 (frame) + cohort saves + 6
-/// (pool, X0, park, clear, entry, SUB SP) + 2 (count, CBZ) + 2 (bases) + 4
-/// (loop) + 2 (BLR, ADD SP) + cohort restores + 4 (relay) + 2 (LDP, RET).
-const n_insns: usize = 2 + cohort.len + 6 + 2 + 2 + 4 + 2 + cohort.len + 4 + 2;
+/// Instruction count — see the layout table: 2 (frame) + cohort saves + 8
+/// (pool, X0, park, clear, limit load + store, entry, SUB SP) + 2 (count, CBZ)
+/// + 2 (bases) + 4 (loop) + 2 (BLR, ADD SP) + cohort restores + 4 (relay) + 2
+/// (LDP, RET).
+const n_insns: usize = 2 + cohort.len + 8 + 2 + 2 + 4 + 2 + cohort.len + 4 + 2;
 /// Total thunk size in bytes: the instructions + two quad literals.
 pub const thunk_bytes: usize = n_insns * 4 + 16;
 
@@ -185,6 +189,7 @@ pub fn emitThunk(buf: []u8, callee_rt: usize, callee_entry: usize, sig: zir.Func
     // (setup.zig refuses the instantiation), so both immediates fit here.
     std.debug.assert(sigFitsThunk(sig));
     const flag_off: u15 = jit_abi.trap_flag_off;
+    const limit_off: u15 = jit_abi.stack_limit_off;
 
     var off: usize = 0;
     const put = struct {
@@ -218,6 +223,11 @@ pub fn emitThunk(buf: []u8, callee_rt: usize, callee_entry: usize, sig: zir.Func
     put(buf, &off, inst.encStrImm(0, inst.sp_reg, callee_rt_slot));
     // STR XZR, [X0, #40] — #381 entry clear while X0 still holds callee_rt.
     put(buf, &off, inst.encStrImm(inst.xzr, 0, flag_off));
+    // The callee's probe reads ITS runtime's `stack_limit`, which only a host
+    // entry writes; hand it the caller's, written for this thread (X19 still
+    // holds caller_rt).
+    put(buf, &off, inst.encLdrImm(17, abi.runtime_ptr_save_gpr, limit_off));
+    put(buf, &off, inst.encStrImm(17, 0, limit_off));
     // LDR X16, [X16, #8] — X16 ← callee_entry.
     put(buf, &off, inst.encLdrImm(16, 16, 8));
     // Overflow copy (ADR-0228): SUB SP for the words, then copy them from
@@ -282,9 +292,9 @@ fn wordAt(buf: []const u8, i: usize) u32 {
     return std.mem.readInt(u32, buf[i * 4 ..][0..4], .little);
 }
 
-test "thunk_bytes: 38 instructions + 16-byte pool for the seven-register cohort" {
+test "thunk_bytes: 40 instructions + 16-byte pool for the seven-register cohort" {
     try testing.expectEqual(@as(usize, 7), cohort.len);
-    try testing.expectEqual(@as(usize, 168), thunk_bytes);
+    try testing.expectEqual(@as(usize, 176), thunk_bytes);
     try testing.expectEqual(@as(u15, 80), frame_bytes);
     try testing.expectEqual(@as(u15, 72), callee_rt_slot);
 }
@@ -307,13 +317,17 @@ test "emitThunk: encoding round-trip via helpers" {
         try testing.expectEqual(inst.encStrImm(reg, inst.sp_reg, 16 + 8 * k), wordAt(&buf, i));
         i += 1;
     }
-    try testing.expectEqual(inst.encAdr(16, 116), wordAt(&buf, i));
+    try testing.expectEqual(inst.encAdr(16, 124), wordAt(&buf, i));
     i += 1;
     try testing.expectEqual(inst.encLdrImm(0, 16, 0), wordAt(&buf, i));
     i += 1;
     try testing.expectEqual(inst.encStrImm(0, inst.sp_reg, callee_rt_slot), wordAt(&buf, i));
     i += 1;
     try testing.expectEqual(inst.encStrImm(inst.xzr, 0, jit_abi.trap_flag_off), wordAt(&buf, i)); // #381 entry clear
+    i += 1;
+    try testing.expectEqual(inst.encLdrImm(17, 19, jit_abi.stack_limit_off), wordAt(&buf, i)); // caller's limit
+    i += 1;
+    try testing.expectEqual(inst.encStrImm(17, 0, jit_abi.stack_limit_off), wordAt(&buf, i)); // → callee's
     i += 1;
     try testing.expectEqual(inst.encLdrImm(16, 16, 8), wordAt(&buf, i));
     i += 1;
@@ -400,8 +414,8 @@ test "emitThunk: the overflow copy follows callStackArgBytes at the 8-byte strid
             const overflow = abi.callStackArgBytes(.aapcs64, sig);
             const cb: u12 = @intCast((overflow + 15) & ~@as(u32, 15));
             try testing.expectEqual(@as(u32, 0), cb % 16);
-            // SUB SP / MOVZ sit right after the entry LDR (index 2 + cohort + 5).
-            const at = 2 + cohort.len + 5;
+            // SUB SP / MOVZ sit right after the entry LDR (index 2 + cohort + 7).
+            const at = 2 + cohort.len + 7;
             try testing.expectEqual(inst.encSubImm12(inst.sp_reg, inst.sp_reg, cb), wordAt(&buf, at));
             try testing.expectEqual(inst.encMovzImm16(9, @intCast(overflow / 8)), wordAt(&buf, at + 1));
             // ...and the ADD after the BLR undoes exactly the SUB.
@@ -411,7 +425,19 @@ test "emitThunk: the overflow copy follows callStackArgBytes at the 8-byte strid
     // Seven ints fit X1..X7; the eighth is the first word.
     var buf: [thunk_bytes]u8 = undefined;
     emitThunk(&buf, 0, 0, sigOf(i32s[0..8], &one));
-    try testing.expectEqual(inst.encMovzImm16(9, 1), wordAt(&buf, 2 + cohort.len + 6));
+    try testing.expectEqual(inst.encMovzImm16(9, 1), wordAt(&buf, 2 + cohort.len + 8));
+}
+
+// Fixed words for the limit copy: it loads from X19
+// (caller_rt) and stores through X0, loaded with callee_rt two words earlier.
+test "emitThunk: the callee gets the caller's stack_limit, through X0 = callee_rt" {
+    var buf: [thunk_bytes]u8 = undefined;
+    emitThunk(&buf, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, sigOf(i32s[0..2], &three));
+    const at = 2 + cohort.len + 4;
+    try testing.expectEqual(@as(u15, 224), jit_abi.stack_limit_off);
+    try testing.expectEqual(@as(u32, 0xF9400200), wordAt(&buf, at - 3)); // LDR X0, [X16]
+    try testing.expectEqual(@as(u32, 0xF9407271), wordAt(&buf, at)); // LDR X17, [X19, #224]
+    try testing.expectEqual(@as(u32, 0xF9007011), wordAt(&buf, at + 1)); // STR X17, [X0, #224]
 }
 
 test "emitThunk: distinct callee pairs differ only in the literal pool" {
