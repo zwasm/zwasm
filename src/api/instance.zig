@@ -409,7 +409,9 @@ pub export fn wasm_store_delete(s: ?*Store) callconv(.c) void {
 /// its partial writes, Wasm 2.0); without one the runtime is freed. Per
 /// ADR-0014 §2.1 / 6.K.2 sub-change 4.
 ///
-/// JIT (#360): always parks with its `JitInstance`. A cross-module func import
+/// JIT (#360): always parks with its `JitInstance`. That includes an instance
+/// whose instantiation failed in or after its start, or, for a module without
+/// a start, after the point where one would have run. A cross-module func import
 /// bakes the exporter's `&owned.rt` and entry address into the importer's
 /// bridge thunk (D-225), so the exporter must outlive every importer. Per
 /// ADR-0228 "exporter" means the DEFINING instance: in a chain A→B→C, C's
@@ -1578,8 +1580,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     // memory / tables, BEFORE the instance is surfaced. A start trap fails
     // instantiation (mirrors the interp path; `trap_out` carries the trap). An
     // imported start is unsupported here → fail so an `.auto` caller can retry on
-    // interp rather than silently skip it. `inst` is not registered or given an
-    // arena until after it, so its teardown is the jit and the struct alone.
+    // interp rather than silently skip it.
     const inst = alloc.create(Instance) catch {
         unregisterJitEh(jit);
         jit.deinit(alloc);
@@ -1594,6 +1595,10 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
         .jit = jit,
     };
     jit.setOwner(inst);
+    // D-174 — so `wasm_store_delete` cascades to it. Before the start, as in the
+    // interpreter arm: a start can instantiate into this store, and the
+    // `reserveParkSlots` of that nested instantiation must count this instance.
+    appendReserved(store, &store.live_instances, @ptrCast(inst));
     {
         // #345 — while the start function runs it OWNS the status, exactly as
         // an outermost `wasm_func_call` does: it can reach `proc_exit`, and a
@@ -1607,32 +1612,29 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
         jit.runStart() catch |err| {
             // An imported start is `UnsupportedEntrySignature`: a decline the
             // interpreter can run, so no trap is left for it to return beside
-            // its instance (PR #429 review). Anything else trapped: final —
-            // the trap reads the runtime's kind, so it is built before the
-            // JIT is torn down.
-            const reject: JitReject = if (err == error.UnsupportedEntrySignature) error.Declined else error.Final;
-            if (reject == error.Final) {
-                // No shape to name: the start is `[] -> []`, and the one
-                // decline it can raise is already `Declined` above (#431).
-                reportInstantiateTrap(alloc, store, inst_id, jitErrKind(err, jit.owned.rt.trap_kind), trap_out);
+            // its instance (PR #429 review). Nothing ran, so nothing can
+            // refer to the instance and it is freed.
+            if (err == error.UnsupportedEntrySignature) {
+                removeFromLiveInstances(store, inst);
+                unregisterJitEh(jit);
+                jit.deinit(alloc);
+                alloc.destroy(jit);
+                alloc.destroy(inst);
+                return error.Declined;
             }
-            unregisterJitEh(jit);
-            jit.deinit(alloc);
-            alloc.destroy(jit);
-            alloc.destroy(inst);
-            return reject;
+            // Anything else trapped. No shape to name: the start is `[] -> []`,
+            // and the one decline it can raise is handled above (#431).
+            reportInstantiateTrap(alloc, store, inst_id, jitErrKind(err, jit.owned.rt.trap_kind), trap_out);
+            borrowModuleBytes(module, inst, bytes);
+            failBuiltInstance(alloc, store, inst);
+            return error.Final;
         };
     }
-    // The start can instantiate into this store before `inst` is registered,
-    // and those instances take the slots reserved for it. Final, not
-    // Declined: the interpreter would run the start a second time.
-    reserveParkSlots(alloc, store) catch {
-        unregisterJitEh(jit);
-        jit.deinit(alloc);
-        alloc.destroy(jit);
-        alloc.destroy(inst);
-        return error.Final;
-    };
+    // From here a failure parks the instance, as the start trap above does:
+    // the start may have handed its functions to another instance. And it is
+    // Final, not Declined: the interpreter would run the start a second time.
+    // A module without a start takes the same path; it needs neither.
+    borrowModuleBytes(module, inst, bytes);
 
     // ADR-0200 — surface the JIT's func exports through the C-API discovery path
     // (`wasm_instance_exports` + Func handles). The JIT compiles NO
@@ -1650,12 +1652,8 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
     // arena holds the decoded export items + ExportType[]; names borrow the module bytes
     // (which outlive the instance). Freed in the JIT instance teardown via `inst.arena`.
     {
-        // Final for the reason given at the reservation above.
         const arena = alloc.create(std.heap.ArenaAllocator) catch {
-            unregisterJitEh(jit);
-            jit.deinit(alloc);
-            alloc.destroy(jit);
-            alloc.destroy(inst);
+            failBuiltInstance(alloc, store, inst);
             return error.Final;
         };
         arena.* = std.heap.ArenaAllocator.init(alloc);
@@ -1687,10 +1685,7 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
         if (!built) {
             arena.deinit();
             alloc.destroy(arena);
-            unregisterJitEh(jit);
-            jit.deinit(alloc);
-            alloc.destroy(jit);
-            alloc.destroy(inst);
+            failBuiltInstance(alloc, store, inst);
             return error.Final;
         }
         // Retain the arena only if it backs live export storage; else release
@@ -1703,15 +1698,15 @@ fn instantiateJit(store: *Store, module: *const Module, builder_state: anytype, 
         }
     }
 
-    // D-174 live-instance registry so wasm_store_delete cascades teardown.
-    appendReserved(store, &store.live_instances, @ptrCast(inst));
-    // #360 — this runtime aliases the module's bytes for as long as it exists,
-    // parked included (`Module.jit_borrowers`). Taken last, after every
-    // fallible step, so no failure path can leave it held — nothing to
-    // errdefer.
+    return inst;
+}
+
+/// #360 — `inst` aliases the module's bytes for as long as it exists, parked
+/// included (`Module.jit_borrowers`). Nothing decrements the count, so call this
+/// only where every later failure parks `inst` instead of freeing it.
+fn borrowModuleBytes(module: *const Module, inst: *Instance, bytes: []const u8) void {
     if (comptime runtime_instance.keeps_module_bytes) inst.module_bytes = bytes;
     @constCast(module).jit_borrowers += 1;
-    return inst;
 }
 
 /// Shape produced by either the c_api Extern path (`wasm_instance_new`)
@@ -1742,10 +1737,10 @@ const BuildBindingsCApi = struct {
     }
 };
 
-/// Tear down a fully-built instance whose post-build finalize failed
-/// (instantiateRuntime trap OR start-function trap). Parks the committed
-/// runtime, arena and instance as a zombie when an arena exists
-/// (`parkInstance`), else frees.
+/// Tear down a registered instance whose instantiation failed after it may
+/// have been reached from another one (instantiateRuntime trap, start-function
+/// trap, or a JIT instance's export decode after its start). Parks it
+/// (`parkInstance`); an interpreter instance without an arena is freed.
 fn failBuiltInstance(alloc: std.mem.Allocator, store: *Store, inst: *Instance) void {
     const parked = parkInstance(alloc, store, inst);
     removeFromLiveInstances(store, inst);
@@ -5590,9 +5585,24 @@ const OneFailureAllocator = struct {
 };
 
 /// #835 — the shapes of an instantiation that decide what it reserves and
-/// when: a host import, a start function, and a start that instantiates into
-/// its own store before its instance is registered.
-const ParkShape = enum { plain, start, import, import_start, nested };
+/// when: a host import, a start function, a start that instantiates into its
+/// own store, and a start that traps, having instantiated or not.
+const ParkShape = enum {
+    plain,
+    start,
+    import,
+    import_start,
+    nested,
+    start_trap,
+    nested_trap,
+
+    fn fails(self: ParkShape) bool {
+        return self == .start_trap or self == .nested_trap;
+    }
+    fn nests(self: ParkShape) bool {
+        return self == .nested or self == .nested_trap;
+    }
+};
 
 const park_engines = [_]EngineKind{ .interp, .jit, .auto };
 
@@ -5605,6 +5615,10 @@ fn parkShapeWasm(shape: ParkShape) []const u8 {
         .import => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00 },
         // (module (import "h" "h" (func)) (func call 0) (start 1))
         .import_start, .nested => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b },
+        // (module (func unreachable) (start 0))
+        .start_trap => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b },
+        // (module (import "h" "h" (func)) (func call 0 unreachable) (start 1))
+        .nested_trap => &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x01, 0x0a, 0x07, 0x01, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0b },
     };
 }
 
@@ -5627,8 +5641,8 @@ const ParkCase = struct {
     const extern_new = @import("extern_new.zig");
 
     /// What the host import does, and what the starts instantiated. A
-    /// nesting start fills `live_instances` to its capacity, so its own
-    /// instance has a slot only if one is reserved after the start.
+    /// nesting start fills `live_instances` to its capacity, so a
+    /// reservation that leaves its own instance out shows as a miss.
     const Host = struct {
         var store: *Store = undefined;
         var empty: *Module = undefined;
@@ -5666,7 +5680,7 @@ const ParkCase = struct {
         Host.store = self.s;
         Host.empty = self.empty;
         Host.engine = engine;
-        Host.nest = shape == .nested;
+        Host.nest = shape.nests();
         Host.nested_len = 0;
         Host.calls = 0;
         Host.filled = false;
@@ -5675,8 +5689,8 @@ const ParkCase = struct {
     /// Instantiate module `i`; the result stays in `insts[i]`.
     fn instantiate(self: *ParkCase, i: usize, shape: ParkShape, engine: EngineKind) ?*Instance {
         const imports: ?*const anyopaque = switch (shape) {
-            .import, .import_start, .nested => @ptrCast(&self.imports),
-            .plain, .start => null,
+            .import, .import_start, .nested, .nested_trap => @ptrCast(&self.imports),
+            .plain, .start, .start_trap => null,
         };
         self.insts[i] = instanceNewWithEngine(self.s, self.ms[i], imports, null, engine);
         return self.insts[i];
@@ -5725,7 +5739,7 @@ test "an allocation failure anywhere in an instantiation misses no reservation a
             c.deleteModules();
             try c.finish();
             if (!failing.failed) {
-                try testing.expect(inst != null);
+                try testing.expectEqual(shape.fails(), inst == null);
                 break;
             }
         }
@@ -5742,7 +5756,11 @@ test "every order of deleting instances, their modules and their store frees eve
         var c: ParkCase = undefined;
         try c.init(e, shape, engine, count);
         for (0..count) |i| {
-            const inst = c.instantiate(i, shape, engine) orelse return error.InstanceAllocFailed;
+            const inst = c.instantiate(i, shape, engine) orelse {
+                try testing.expect(shape.fails());
+                continue;
+            };
+            try testing.expect(!shape.fails());
             if (engine != .auto) try testing.expectEqual(engine == .jit, inst.jit != null);
             if (order == .interleaved) {
                 wasm_instance_delete(inst);
@@ -5750,7 +5768,7 @@ test "every order of deleting instances, their modules and their store frees eve
             }
         }
         // Only the first start fills the list; later ones find it grown.
-        if (count == 1) try testing.expectEqual(shape == .nested, ParkCase.Host.filled);
+        if (count == 1) try testing.expectEqual(shape.nests(), ParkCase.Host.filled);
         switch (order) {
             .instance_first, .interleaved => {
                 c.deleteInstances();
@@ -5765,6 +5783,119 @@ test "every order of deleting instances, their modules and their store frees eve
         }
         try c.finish();
     };
+}
+
+/// An exporter holding a funcref table, and an importer whose start puts one
+/// of its own functions in it. The function returns a constant: a JIT callee
+/// reached through another instance's table runs on the caller's state (#536).
+const PublishCase = struct {
+    s: *Store,
+    m_e: *Module,
+    exporter: *Instance,
+    exports: ExternVec,
+
+    // (module (type $t (func (result i32))) (table $tb 1 funcref)
+    //   (func (export "store") (param funcref) (table.set $tb (i32.const 0) (local.get 0)))
+    //   (func (export "callit") (result i32) (call_indirect (type $t) (i32.const 0))))
+    const exporter_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x70, 0x00, 0x03, 0x03, 0x02, 0x01, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x07, 0x12, 0x02, 0x05, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x00, 0x00, 0x06, 0x63, 0x61, 0x6c, 0x6c, 0x69, 0x74, 0x00, 0x01, 0x0a, 0x12, 0x02, 0x08, 0x00, 0x41, 0x00, 0x20, 0x00, 0x26, 0x00, 0x0b, 0x07, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b };
+    // (module (import "e" "store" (func $store (param funcref)))
+    //   (func $f (result i32) (i32.const 42)) (elem declare func $f)
+    //   (func $start (call $store (ref.func $f))) (start $start))
+    const importer_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x03, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x70, 0x00, 0x60, 0x00, 0x00, 0x02, 0x0b, 0x01, 0x01, 0x65, 0x05, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x00, 0x01, 0x03, 0x03, 0x02, 0x00, 0x02, 0x08, 0x01, 0x02, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x01, 0x0a, 0x0d, 0x02, 0x04, 0x00, 0x41, 0x2a, 0x0b, 0x06, 0x00, 0xd2, 0x01, 0x10, 0x00, 0x0b };
+    // The same, with `unreachable` last in `$start`.
+    const importer_trap_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x03, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x70, 0x00, 0x60, 0x00, 0x00, 0x02, 0x0b, 0x01, 0x01, 0x65, 0x05, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x00, 0x01, 0x03, 0x03, 0x02, 0x00, 0x02, 0x08, 0x01, 0x02, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x01, 0x0a, 0x0e, 0x02, 0x04, 0x00, 0x41, 0x2a, 0x0b, 0x07, 0x00, 0xd2, 0x01, 0x10, 0x00, 0x00, 0x0b };
+
+    fn init(e: *Engine, engine: EngineKind) !PublishCase {
+        const s = wasm_store_new(e) orelse return error.StoreAllocFailed;
+        const m_e = wasm_module_new(s, &.{ .size = exporter_wasm.len, .data = @constCast(&exporter_wasm) }) orelse return error.ModuleAllocFailed;
+        const exporter = instanceNewWithEngine(s, m_e, null, null, engine) orelse return error.InstanceAllocFailed;
+        var self: PublishCase = .{ .s = s, .m_e = m_e, .exporter = exporter, .exports = .{ .size = 0, .data = null } };
+        wasm_instance_exports(exporter, &self.exports);
+        return self;
+    }
+
+    fn deinit(self: *PublishCase) void {
+        wasm_extern_vec_delete(&self.exports);
+        wasm_instance_delete(self.exporter);
+        wasm_module_delete(self.m_e);
+        wasm_store_delete(self.s);
+    }
+
+    fn importerModule(self: *PublishCase, bytes: []const u8) !*Module {
+        return wasm_module_new(self.s, &.{ .size = bytes.len, .data = @constCast(bytes.ptr) }) orelse error.ModuleAllocFailed;
+    }
+
+    fn instantiate(self: *PublishCase, m: *Module, trap: ?*?*Trap, engine: EngineKind) ?*Instance {
+        var imports_arr: [1]?*Extern = .{self.exports.data.?[0]};
+        var imports: ExternVec = .{ .size = 1, .data = &imports_arr };
+        return instanceNewWithEngine(self.s, m, @ptrCast(&imports), trap, engine);
+    }
+
+    /// Call through the exporter's table; null when that trapped.
+    fn callit(self: *PublishCase) !?i32 {
+        const f = wasm_extern_as_func(self.exports.data.?[1]) orelse return error.NoFunc;
+        var res: [1]Val = undefined;
+        var rv: ValVec = .{ .size = 1, .data = &res };
+        const av: ValVec = .{ .size = 0, .data = null };
+        if (wasm_func_call(f, &av, &rv)) |t| {
+            trap_surface.wasm_trap_delete(t);
+            return null;
+        }
+        return res[0].of.i32;
+    }
+};
+
+test "a function a trapping start stored in another instance still runs, its module deleted" {
+    for (park_engines) |engine| {
+        const e = engineNew(testing.allocator) orelse return error.EngineAllocFailed;
+        defer wasm_engine_delete(e);
+        var c = try PublishCase.init(e, engine);
+        defer c.deinit();
+        try testing.expectEqual(@as(?i32, null), try c.callit());
+        const m = try c.importerModule(&PublishCase.importer_trap_wasm);
+        var trap: ?*Trap = null;
+        try testing.expect(c.instantiate(m, &trap, engine) == null);
+        trap_surface.wasm_trap_delete(trap orelse return error.NoTrap);
+        // The parked JIT instance aliases the module's bytes.
+        if (engine != .interp) try testing.expectEqual(@as(u32, 1), m.jit_borrowers);
+        wasm_module_delete(m);
+        try testing.expectEqual(@as(?i32, 42), try c.callit());
+        try testing.expectEqual(@as(u32, 0), c.s.reserve_misses);
+    }
+}
+
+test "a function a start stored in another instance still runs when a later allocation fails the instantiation" {
+    for ([_]EngineKind{ .interp, .jit }) |engine| {
+        var stored_then_failed: usize = 0;
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            // `c_allocator`: what a failed compile leaks is not this test's.
+            var failing: OneFailureAllocator = .{ .inner = std.heap.c_allocator };
+            const e = engineNew(failing.allocator()) orelse return error.EngineAllocFailed;
+            defer wasm_engine_delete(e);
+            var c = try PublishCase.init(e, engine);
+            defer c.deinit();
+            const m = try c.importerModule(&PublishCase.importer_wasm);
+            failing.fail_at = failing.index + n;
+            const inst = c.instantiate(m, null, engine);
+            failing.fail_at = std.math.maxInt(usize);
+            if (inst) |i| wasm_instance_delete(i);
+            wasm_module_delete(m);
+            // Null: the start never ran, so nothing was stored.
+            if (try c.callit()) |got| {
+                try testing.expectEqual(@as(i32, 42), got);
+                if (inst == null) stored_then_failed += 1;
+            } else try testing.expect(inst == null);
+            try testing.expectEqual(@as(u32, 0), c.s.reserve_misses);
+            if (!failing.failed) {
+                try testing.expect(inst != null);
+                break;
+            }
+        }
+        // The JIT arm decodes the exports after the start; the interpreter
+        // allocates nothing there.
+        if (engine == .jit) try testing.expect(stored_then_failed > 0);
+    }
 }
 
 test "wasm 2.0 c_api cross-module Store binding: wasm_store_delete cascades over live instance" {
