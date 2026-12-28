@@ -22,6 +22,7 @@ const zwasm = @import("../zwasm.zig");
 
 const Allocator = std.mem.Allocator;
 const Instance = @import("../zwasm/instance.zig").Instance;
+const marshal = @import("../zwasm/host_func_marshal.zig");
 const Value = zwasm.Value;
 
 pub const ComponentValue = @import("../feature/component/value.zig").ComponentValue;
@@ -158,6 +159,8 @@ pub fn invokeTypedCore(
         if (pr_inst) |pri| {
             var pr_args = [_]Value{resbuf[0]};
             const pa: []Value = if (ret_ct == null) pr_args[0..0] else pr_args[0..1];
+            marshal.enterLowering();
+            defer marshal.leaveLowering();
             try pri.invoke(pr.name, pa, &.{});
         }
     }

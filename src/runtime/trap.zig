@@ -61,7 +61,9 @@ pub const Trap = error{
     /// instruction). Spec reason: "all fuel consumed".
     OutOfFuel,
     /// A host callback returned a trap or an error that is not one (#519), or
-    /// the embedder binding could not complete the call (issue #331).
+    /// the embedder binding could not complete the call (issue #331), or a
+    /// host function was called while a component's `cabi_realloc` or
+    /// post-return runs (`host_func_marshal.inLowering`).
     /// Host-originated: nothing in the guest faulted, so this must not be
     /// conflated with `Unreachable`. Spec-external, same class as `Interrupted`
     /// / `OutOfFuel`. Surfaces as `binding_error` ("host invocation error") on

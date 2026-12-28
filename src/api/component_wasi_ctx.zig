@@ -28,6 +28,7 @@ const Caller = @import("../zwasm/caller.zig").Caller;
 
 const Allocator = std.mem.Allocator;
 const Instance = @import("../zwasm/instance.zig").Instance;
+const marshal = @import("../zwasm/host_func_marshal.zig");
 const Trap = @import("../runtime/trap.zig").Trap;
 const Value = @import("../zwasm.zig").Value;
 const rt_value = @import("../runtime/value.zig");
@@ -475,6 +476,8 @@ pub const WasiP2Ctx = struct {
             .{ self.realloc_instance orelse return WasiP2Error.NoRealloc, self.realloc_name };
         var args = [_]Value{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = @bitCast(alignment) }, .{ .i32 = @bitCast(size) } };
         var res = [_]Value{.{ .i32 = 0 }};
+        marshal.enterLowering();
+        defer marshal.leaveLowering();
         inst.invoke(name, &args, &res) catch |e| return guestCallbackError(e, WasiP2Error.ReallocFailed);
         const ptr: u32 = @bitCast(res[0].i32);
         if (ptr == 0 and size != 0) return WasiP2Error.ReallocFailed;

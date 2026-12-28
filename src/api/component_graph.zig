@@ -107,6 +107,8 @@ const GraphChild = struct {
             .{ .i32 = @bitCast(new_size) },
         };
         var res = [_]Value{.{ .i32 = 0 }};
+        marshal.enterLowering();
+        defer marshal.leaveLowering();
         inst.invoke(self.realloc_name, &args, &res) catch return canon.ReallocError.AllocFailed;
         const ptr: u32 = @bitCast(res[0].i32);
         if (ptr == 0 and new_size != 0) return canon.ReallocError.AllocFailed;

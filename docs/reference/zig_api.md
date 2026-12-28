@@ -172,6 +172,9 @@ its WASI came from `defineWasi`, `Instance.wasiExitCode()` then returns its code
 — whichever Linker's instance ran it; the next `invoke` clears it.
 A host fn that returns an error ends `invoke` with it when it is a `Trap` name
 or `ProcExit`, and with `error.HostTrap` otherwise.
+A host fn is not run while a component's `cabi_realloc` or post-return runs on
+the same thread (the Component Model forbids that call): the call traps with
+`error.HostTrap`.
 
 ## Errors
 

@@ -44,6 +44,32 @@ pub fn HostFnCtx(comptime Sig: type) type {
 /// host fn. Set through `linker.defineFuncCtxMapped` / `defineFuncRawMapped`.
 pub const HostErrorMap = *const fn (anyerror) anyerror;
 
+/// How many runs of guest code the host made to lower or lift a value are
+/// active on this thread: a `cabi_realloc` or a post-return. Component Model,
+/// Canonical ABI: the instance's `may_leave` is false while they run, so a host
+/// call made below one of them traps. Per thread because execution is
+/// synchronous (no fibers): every guest frame on this thread above a raised
+/// counter descends from that run, whatever core instance or component it
+/// passes through. Async callbacks and resource destructors are not such runs
+/// and keep calling imports.
+threadlocal var lowering_depth: u32 = 0;
+
+/// Raise the counter for the guest code the host is about to run; pair with
+/// `leaveLowering` on every exit (`defer`).
+pub fn enterLowering() void {
+    lowering_depth += 1;
+}
+
+pub fn leaveLowering() void {
+    std.debug.assert(lowering_depth > 0);
+    lowering_depth -= 1;
+}
+
+/// True while a `cabi_realloc` or a post-return runs on this thread.
+pub fn inLowering() bool {
+    return lowering_depth != 0;
+}
+
 /// Comptime-emitted thunk for a given host-fn signature. Returns
 /// the function pointer compatible with `runtime.HostCall.fn_ptr`.
 pub fn thunkFor(comptime Sig: type) *const fn (*_runtime.Runtime, *anyopaque) anyerror!void {
@@ -56,6 +82,7 @@ pub fn thunkFor(comptime Sig: type) *const fn (*_runtime.Runtime, *anyopaque) an
     return struct {
         fn t(rt: *_runtime.Runtime, ctx: *anyopaque) anyerror!void {
             const wrapper: *HostFnCtx(Sig) = @ptrCast(@alignCast(ctx));
+            if (inLowering()) return error.HostTrap;
 
             // Pop Wasm-typed params in reverse — last pushed is on top.
             // params[0] is *Caller, supplied separately.
@@ -114,6 +141,7 @@ pub const raw_max_words = 32;
 /// push the results. The single thunk every `defineFuncRaw` host fn shares.
 pub fn rawThunk(rt: *_runtime.Runtime, ctx: *anyopaque) anyerror!void {
     const wrapper: *RawHostFnCtx = @ptrCast(@alignCast(ctx));
+    if (inLowering()) return error.HostTrap;
     std.debug.assert(wrapper.n_params <= raw_max_words and wrapper.n_results <= raw_max_words);
     var args_buf: [raw_max_words]RuntimeValue = undefined;
     var results_buf: [raw_max_words]RuntimeValue = undefined;
