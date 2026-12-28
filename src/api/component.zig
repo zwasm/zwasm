@@ -26,6 +26,7 @@ const Allocator = std.mem.Allocator;
 const Engine = @import("../zwasm/engine.zig").Engine;
 const Module = @import("../zwasm/module.zig").Module;
 const Instance = @import("../zwasm/instance.zig").Instance;
+const marshal = @import("../zwasm/host_func_marshal.zig");
 const Value = zwasm.Value;
 const PrimValType = ctypes.PrimValType;
 
@@ -220,6 +221,8 @@ pub const ComponentInstance = struct {
 
         if (post_return) |pr| {
             var pr_args = [_]Value{.{ .i32 = @bitCast(ret_ptr) }};
+            marshal.enterLowering();
+            defer marshal.leaveLowering();
             try self.core.invoke(pr, &pr_args, &.{});
         }
         return owned;
@@ -262,6 +265,8 @@ fn builtRealloc(p: *anyopaque, old_ptr: u32, old_size: u32, alignment: u32, new_
         .{ .i32 = @bitCast(new_size) },
     };
     var res = [_]Value{.{ .i32 = 0 }};
+    marshal.enterLowering();
+    defer marshal.leaveLowering();
     inst.invoke(ctx.realloc_name, &args, &res) catch return canon.ReallocError.AllocFailed;
     const ptr: u32 = @bitCast(res[0].i32);
     if (ptr == 0 and new_size != 0) return canon.ReallocError.AllocFailed;
@@ -347,6 +352,8 @@ fn reallocViaGuest(ctx: *anyopaque, old_ptr: u32, old_size: u32, alignment: u32,
         .{ .i32 = @bitCast(new_size) },
     };
     var results = [_]Value{.{ .i32 = 0 }};
+    marshal.enterLowering();
+    defer marshal.leaveLowering();
     self.core.invoke(self.realloc_name, &args, &results) catch return canon.ReallocError.AllocFailed;
     const ptr: u32 = @bitCast(results[0].i32);
     if (ptr == 0 and new_size != 0) return canon.ReallocError.AllocFailed; // null = OOM
