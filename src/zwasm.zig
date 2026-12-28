@@ -781,6 +781,23 @@ test "zwasm facade: compile distinguishes ValidateFailed from ParseFailed (D-197
     try std.testing.expectError(error.ValidateFailed, eng.compile(&parse_ok_validate_fail));
 }
 
+test "zwasm facade: compile refuses a load whose memidx names no memory" {
+    var eng = try Engine.init(std.testing.allocator, .{});
+    defer eng.deinit();
+
+    // (memory 1) (func i32.const 0 i32.load 5 drop): one memory, memidx 5.
+    const bad_memidx = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func: 1 func of type 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0a, 0x0b, 0x01, 0x09, 0x00, // code: 1 body, 9 bytes, 0 locals
+        0x41, 0x00, 0x28, 0x42, 0x05,
+        0x00, 0x1a, 0x0b,
+    };
+    try std.testing.expectError(error.ValidateFailed, eng.compile(&bad_memidx));
+}
+
 test "zwasm facade T1.3: Instance.invoke happy-path (untyped raw Value)" {
     var eng = try Engine.init(std.testing.allocator, .{});
     defer eng.deinit();
