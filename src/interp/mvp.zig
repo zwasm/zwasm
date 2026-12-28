@@ -397,24 +397,7 @@ fn callOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_secti
             // D-331A: fingerprint linear memory at every host-call boundary so an
             // interp trace can be diffed against the JIT's fd_write/poll_oneoff hooks.
             if (dbg.on("mem.cksum")) dbg.print("mem.cksum", "interp {d} {x}", .{ idx, dbg.fnv1a(rt.memory) });
-            hc.fn_ptr(rt, hc.ctx) catch |err| {
-                // Cross-module EH (10.E-eh-tail cycle 120): a cross-
-                // module call's thunk transfers an uncaught throw into
-                // `rt.pending_exception` (cross_module.zig). Unlike a
-                // same-module ZIR callee — whose frame `invoke` pops
-                // before searching the CALLER's try_table — the thunk
-                // leaves no frame on `rt`, so the catch in THIS calling
-                // func's own frame must be searched here before
-                // re-raising.
-                if (err == Trap.UncaughtException and rt.pending_exception != null and rt.frame_len > 0) {
-                    const exc = rt.pending_exception.?;
-                    if (try findAndDispatchCatch(rt, rt.currentFrame(), exc)) {
-                        rt.pending_exception = null;
-                        return;
-                    }
-                }
-                return err;
-            };
+            hc.fn_ptr(rt, hc.ctx) catch |err| return catchAtCallSite(rt, err);
             return;
         }
     }
@@ -492,7 +475,7 @@ fn callIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.te
         return Trap.IndirectCallTypeMismatch;
     }
 
-    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee)) return;
+    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, true)) return;
     const dispatch_tbl = rt.table orelse return Trap.Unreachable;
     try invoke(rt, dispatch_tbl, callee);
 }
@@ -535,7 +518,7 @@ fn callRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_se
         return Trap.IndirectCallTypeMismatch;
     }
 
-    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee)) return;
+    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, true)) return;
     const dispatch_tbl = rt.table orelse return Trap.Unreachable;
     try invoke(rt, dispatch_tbl, callee);
 }
@@ -547,8 +530,10 @@ fn callRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_se
 /// owned by another runtime runs in ITS context — own globals / memory /
 /// tables — via `invokeCrossRuntime` (D-325). Either way the callee runs
 /// nested, so a tail form follows with `tailReturn`: the trampoline (D-187)
-/// swaps frames only within one runtime (#538).
-fn routeForeignCallee(rt: *Runtime, callee_rt: *Runtime, func_idx: u32, callee: *const zir.ZirFunc) anyerror!bool {
+/// swaps frames only within one runtime (#538). `search_here` (false for the
+/// tail forms) has an uncaught throw of another runtime's callee searched in
+/// this frame; a host-call slot's error propagates as it is.
+fn routeForeignCallee(rt: *Runtime, callee_rt: *Runtime, func_idx: u32, callee: *const zir.ZirFunc, comptime search_here: bool) anyerror!bool {
     if (func_idx < callee_rt.host_calls.len) {
         if (callee_rt.host_calls[func_idx]) |hc| {
             try hc.fn_ptr(rt, hc.ctx);
@@ -558,10 +543,30 @@ fn routeForeignCallee(rt: *Runtime, callee_rt: *Runtime, func_idx: u32, callee: 
     if (callee_rt != rt) {
         // The interp DispatchTable (ZirOp→handler) is shared, so pass ours.
         const dispatch_tbl = rt.table orelse return Trap.Unreachable;
-        try invokeCrossRuntime(rt, callee_rt, dispatch_tbl, callee);
+        invokeCrossRuntime(rt, callee_rt, dispatch_tbl, callee) catch |err| {
+            if (!search_here) return err;
+            try catchAtCallSite(rt, err);
+        };
         return true;
     }
     return false;
+}
+
+/// The calling frame's catch search for a callee that leaves no frame on `rt`
+/// (a host-call thunk, a callee of another runtime): such a callee hands an
+/// uncaught throw back in `rt.pending_exception` (cross-module EH, 10.E-eh-tail
+/// cycle 120), and the `try_table`s of THIS frame are searched here before
+/// re-raising. A same-runtime ZIR callee gets the same search from `invoke`
+/// after its frame is popped. Not for the tail forms: their frame is gone.
+fn catchAtCallSite(rt: *Runtime, err: anyerror) anyerror!void {
+    if (err == Trap.UncaughtException and rt.pending_exception != null and rt.frame_len > 0) {
+        const exc = rt.pending_exception.?;
+        if (try findAndDispatchCatch(rt, rt.currentFrame(), exc)) {
+            rt.pending_exception = null;
+            return;
+        }
+    }
+    return err;
 }
 
 /// Tail-call epilogue shared by the `return_call*` family. After
@@ -624,7 +629,7 @@ fn returnCallRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.t
     const expected = rt.module_types[instr.payload];
     if (!sigEq(callee.sig, expected)) return Trap.IndirectCallTypeMismatch;
 
-    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee)) return tailReturn(rt);
+    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, false)) return tailReturn(rt);
     signalTailCall(rt, callee);
 }
 
@@ -680,7 +685,7 @@ fn returnCallIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispa
     const expected = rt.module_types[instr.payload];
     if (!sigEq(callee.sig, expected)) return Trap.IndirectCallTypeMismatch;
 
-    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee)) return tailReturn(rt);
+    if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, false)) return tailReturn(rt);
     signalTailCall(rt, callee);
 }
 
@@ -692,11 +697,19 @@ inline fn sigEq(a: zir.FuncType, b: zir.FuncType) bool {
     return true;
 }
 
-/// Invoke a callee on the given runtime. Made public per
-/// ADR-0014 §2.1 / 6.K.3 so the cross-module call thunk in
-/// `c_api/instance.zig` can dispatch source-instance bodies on
-/// the source instance's runtime.
+/// Invoke a callee on the runtime its caller runs on: an uncaught throw
+/// is searched in the caller's frame once the callee's is popped. A call
+/// into another runtime enters through `invokeCrossRuntime`. Public for
+/// `mvp_tests.zig`.
 pub fn invoke(rt: *Runtime, table: *const DispatchTable, callee: *const zir.ZirFunc) anyerror!void {
+    return invokeFrame(rt, table, callee, true);
+}
+
+/// `invoke`'s body. `search_caller` is false for the entry frame of a
+/// cross-runtime call (`invokeCrossRuntime`): its caller is on the other
+/// runtime, so the frame below it on `rt` is not its caller: the throw goes
+/// back to the caller's runtime, whose own search finds the caller's handler.
+fn invokeFrame(rt: *Runtime, table: *const DispatchTable, callee: *const zir.ZirFunc, comptime search_caller: bool) anyerror!void {
     // D-288 / ADR-0167: each wasm call recurses on the host stack here
     // (~8 KiB/frame). Trap CallStackExhausted at the real per-OS native
     // limit BEFORE a SEGV. On every default stack this binds before the
@@ -738,7 +751,7 @@ pub fn invoke(rt: *Runtime, table: *const DispatchTable, callee: *const zir.ZirF
     // it lives on Runtime, not on the per-frame operand stack;
     // the underlying `*Exception` survives via `rt.live_exceptions`.
     run_err catch |err| {
-        if (err == Trap.UncaughtException and rt.pending_exception != null and rt.frame_len > 0) {
+        if (search_caller and err == Trap.UncaughtException and rt.pending_exception != null and rt.frame_len > 0) {
             const exc = rt.pending_exception.?;
             const caller = rt.currentFrame();
             if (try findAndDispatchCatch(rt, caller, exc)) {
@@ -753,7 +766,7 @@ pub fn invoke(rt: *Runtime, table: *const DispatchTable, callee: *const zir.ZirF
 /// Invoke `callee` (which belongs to `callee_rt`) from `caller_rt` when the two
 /// runtimes differ — the callee must execute in ITS OWN runtime context (own
 /// globals / memory / tables), not the caller's. Transfers the args from the
-/// caller's operand stack to the callee's, runs `invoke` against `callee_rt`,
+/// caller's operand stack to the callee's, runs `invokeFrame` against `callee_rt`,
 /// and transfers the results back (mirrors `cross_module.thunk`; both share
 /// this so the cross-runtime contract has a single home). Used by
 /// `call_indirect` / `call_ref` / their tail-call variants when a table /
@@ -769,13 +782,17 @@ pub fn invokeCrossRuntime(
     const num_params: u32 = @intCast(callee.sig.params.len);
     if (caller_rt.operand_len < num_params) return Trap.StackOverflow;
     const args_start = caller_rt.operand_len - num_params;
+    // On every error `callee_rt` keeps the operand stack it was entered with:
+    // a frame of `callee_rt` lower on the call stack may resume on it.
+    const callee_base = callee_rt.operand_len;
+    errdefer callee_rt.operand_len = callee_base;
     var i: u32 = 0;
     while (i < num_params) : (i += 1) {
         try callee_rt.pushOperand(caller_rt.operand_buf[args_start + i]);
     }
     caller_rt.operand_len = args_start;
 
-    invoke(callee_rt, callee_dispatch, callee) catch |err| {
+    invokeFrame(callee_rt, callee_dispatch, callee, false) catch |err| {
         // Cross-runtime exception propagation (mirrors cross_module.thunk):
         // hand an uncaught throw to the caller so ITS catch search matches.
         if (err == Trap.UncaughtException) {

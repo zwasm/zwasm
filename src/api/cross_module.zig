@@ -6,15 +6,17 @@
 //!
 //!   1. pops args off the importer's operand stack,
 //!   2. pushes them onto the source instance's runtime,
-//!   3. runs the source's body via `mvp.invoke` against the
-//!      source's runtime context (memory, globals, frame stack),
+//!   3. runs the source's body via `mvp.invokeCrossRuntime` against
+//!      the source's runtime context (memory, globals, frame stack),
 //!   4. copies results back to the importer's operand stack.
 //!
-//! Cycle safety: Wasm instantiation order rules out cyclic
-//! cross-module calls (a module must be fully instantiated
-//! before any other module that imports from it). Re-entry into
-//! a still-running runtime would clobber its inline `operand_buf`
-//! and its frame stack. We do not add runtime cycle detection.
+//! Re-entry: the source's runtime may already be running when it is
+//! called (two instances calling into each other through imports or
+//! funcrefs). Each cross-runtime call nests on top of that runtime's
+//! frame and operand stacks and leaves them as it found them, on return
+//! and on every error (`invokeCrossRuntime`), so a frame suspended lower
+//! on that runtime resumes on its own state. We do not add runtime cycle
+//! detection.
 //!
 //! Carved out of `c_api/instance.zig` purely to keep that file
 //! under the §A2 hard cap (2000 lines). Logically the same code
