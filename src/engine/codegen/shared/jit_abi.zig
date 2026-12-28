@@ -40,6 +40,7 @@ const mark_sweep = @import("../../../feature/gc/collector_mark_sweep.zig");
 // ref.test / ref.cast share the interp's subtype-check core (one algorithm,
 // two runtimes) — see `gcRefMatchesNonNullCore`.
 const ref_test_ops = @import("../../../instruction/wasm_3_0/ref_test_ops.zig");
+const accessAddress = @import("../../../instruction/wasm_1_0/memory.zig").accessAddress;
 const build_options = @import("build_options");
 
 // Build-level guard (matches emit.zig): the GC / subtyping JIT helpers below
@@ -765,6 +766,21 @@ pub fn defaultTableGrowReject(rt: *JitRuntime, tableidx: u32, init: u64, delta: 
     return -1;
 }
 
+/// The atomic helpers' alignment + bounds test, through the interpreter's
+/// rule (`memory.zig` `accessAddress`). `ea` arrives already summed by the
+/// emitted code. On a trap sets the flag + kind and returns false.
+fn atomicAccessOk(rt: *JitRuntime, ea: u64, width: u64) bool {
+    _ = accessAddress(ea, 0, width, rt.mem_limit, true) catch |e| {
+        rt.trap_flag = 1;
+        rt.trap_kind = switch (e) {
+            error.Unaligned => 14, // unaligned_atomic
+            error.OutOfBounds => 6, // oob_memory
+        };
+        return false;
+    };
+    return true;
+}
+
 /// Production `atomic_rmw_fn` (ADR-0168). Reads `old` at `rt.vm_base +
 /// ea`, applies the rmw op, writes back, returns `old` zero-extended.
 /// Alignment trap BEFORE bounds (spec exec step 8 precedes 14a). Width
@@ -775,16 +791,7 @@ pub fn defaultTableGrowReject(rt: *JitRuntime, tableidx: u32, init: u64, delta: 
 pub fn defaultAtomicRmw(rt: *JitRuntime, ea: u64, operand: u64, opcode: u32) callconv(.c) u64 {
     const width: u64 = opcode & 0xff;
     const kind: u32 = opcode >> 8;
-    if (ea & (width - 1) != 0) {
-        rt.trap_flag = 1;
-        rt.trap_kind = 14; // unaligned_atomic
-        return 0;
-    }
-    if (ea + width > rt.mem_limit) {
-        rt.trap_flag = 1;
-        rt.trap_kind = 6; // oob_memory
-        return 0;
-    }
+    if (!atomicAccessOk(rt, ea, width)) return 0;
     const ptr = rt.vm_base + ea;
     return switch (width) {
         1 => rmwAt(u8, ptr, operand, kind),
@@ -885,16 +892,7 @@ fn cmpxchgFn(comptime W: type) *const fn (rt: *JitRuntime, ea: u64, expected: u6
     return &struct {
         fn f(rt: *JitRuntime, ea: u64, expected: u64, replacement: u64) callconv(.c) u64 {
             const width = @sizeOf(W);
-            if (ea & (width - 1) != 0) {
-                rt.trap_flag = 1;
-                rt.trap_kind = 14; // unaligned_atomic
-                return 0;
-            }
-            if (ea + width > rt.mem_limit) {
-                rt.trap_flag = 1;
-                rt.trap_kind = 6; // oob_memory
-                return 0;
-            }
+            if (!atomicAccessOk(rt, ea, width)) return 0;
             const slot = (rt.vm_base + ea)[0..@sizeOf(W)];
             const old = std.mem.readInt(W, slot, .little);
             if (old == @as(W, @truncate(expected))) {
@@ -940,16 +938,7 @@ pub fn isAtomicCmpxchg(op: zir.ZirOp) bool {
 /// return 0 (the single-threaded substrate never has waiters). Valid on
 /// a non-shared memory. Args: count was already dropped by the emit.
 pub fn defaultAtomicNotify(rt: *JitRuntime, ea: u64) callconv(.c) u32 {
-    if (ea & 3 != 0) {
-        rt.trap_flag = 1;
-        rt.trap_kind = 14; // unaligned_atomic
-        return 0;
-    }
-    if (ea + 4 > rt.mem_limit) {
-        rt.trap_flag = 1;
-        rt.trap_kind = 6; // oob_memory
-        return 0;
-    }
+    if (!atomicAccessOk(rt, ea, 4)) return 0;
     return 0;
 }
 
@@ -961,16 +950,7 @@ fn waitFn(comptime W: type) *const fn (rt: *JitRuntime, ea: u64, expected: u64) 
     return &struct {
         fn f(rt: *JitRuntime, ea: u64, expected: u64) callconv(.c) u32 {
             const width = @sizeOf(W);
-            if (ea & (width - 1) != 0) {
-                rt.trap_flag = 1;
-                rt.trap_kind = 14; // unaligned_atomic
-                return 0;
-            }
-            if (ea + width > rt.mem_limit) {
-                rt.trap_flag = 1;
-                rt.trap_kind = 6; // oob_memory
-                return 0;
-            }
+            if (!atomicAccessOk(rt, ea, width)) return 0;
             if (rt.mem0_shared == 0) {
                 rt.trap_flag = 1;
                 rt.trap_kind = 15; // expected_shared_memory
@@ -1800,6 +1780,34 @@ test "JitRuntime: total size = 736 bytes" {
     // #426 review appends `eh_handler_rt` (usize +8, trailing) → 720 + 8 = 728,
     // then `eh_thrown_tag_id` (u64 +8, trailing) → 728 + 8 = 736.
     try testing.expectEqual(@as(u32, 736), head_size);
+}
+
+test "atomic helpers: an access whose last byte lies past 2^64 traps oob_memory" {
+    var mem: [16]u8 = @splat(0);
+    var rt: JitRuntime = std.mem.zeroes(JitRuntime);
+    rt.vm_base = &mem;
+    rt.mem_limit = mem.len;
+    rt.mem0_shared = 1;
+    const near_top: u64 = 0xFFFF_FFFF_FFFF_FFF8; // aligned for every width
+    for (0..4) |i| {
+        rt.trap_flag = 0;
+        rt.trap_kind = 0;
+        _ = switch (i) {
+            0 => defaultAtomicRmw(&rt, near_top, 1, (0 << 8) | 8),
+            1 => default_atomic_cmpxchg_fns[3](&rt, near_top, 0, 1),
+            2 => defaultAtomicNotify(&rt, near_top + 4),
+            else => waitFn(u64)(&rt, near_top, 0),
+        };
+        try testing.expectEqual(@as(u32, 1), rt.trap_flag);
+        try testing.expectEqual(@as(u32, 6), rt.trap_kind);
+    }
+    // In bounds still works; alignment still traps first.
+    rt.trap_flag = 0;
+    try testing.expectEqual(@as(u64, 0), defaultAtomicRmw(&rt, 8, 5, (0 << 8) | 8));
+    try testing.expectEqual(@as(u32, 0), rt.trap_flag);
+    try testing.expectEqual(@as(u64, 5), defaultAtomicRmw(&rt, 8, 0, (0 << 8) | 8));
+    _ = defaultAtomicRmw(&rt, near_top + 1, 0, (0 << 8) | 8);
+    try testing.expectEqual(@as(u32, 14), rt.trap_kind);
 }
 
 test "rethrowFromExnref: a reified exnref names its tag by identity, not by index (#426 review)" {
