@@ -1563,6 +1563,22 @@ pub const eh_handler_fp_off: u12 = @offsetOf(JitRuntime, "eh_handler_fp");
 pub const eh_payload_buf_off: u16 = @offsetOf(JitRuntime, "eh_payload_buf");
 pub const eh_payload_len_off: u16 = @offsetOf(JitRuntime, "eh_payload_len");
 
+/// How one tag parameter crosses `eh_payload_buf`: an 8-byte slot moved
+/// through a general register or an FP register. A v128 has no 8-byte form,
+/// so the JIT declines a `throw` or a landing pad that would move one (the
+/// interpreter runs the module). Every throw and catch emit site, on both
+/// arches, switches on this rather than on the value type, so a type can
+/// reach a register arm only by a line here.
+pub const PayloadClass = enum { gpr, fp, declined };
+
+pub fn payloadClass(t: zir.ValType) PayloadClass {
+    return switch (t) {
+        .i32, .i64, .ref => .gpr,
+        .f32, .f64 => .fp,
+        .v128 => .declined,
+    };
+}
+
 /// D-327 / ADR-0120 D6 — exnref reify callout slot (X-form, 8-byte fn
 /// pointer); the catch_ref / catch_all_ref landing pad BLRs through it.
 pub const reify_exnref_fn_off: u16 = @offsetOf(JitRuntime, "reify_exnref_fn");
@@ -1974,6 +1990,24 @@ test "JitRuntime: eh_payload_buf + eh_payload_len offsets (ADR-0120)" {
     if ((eh_payload_len_off & 3) != 0) @compileError("eh_payload_len_off not 4-aligned");
     // eh_payload_len immediately follows the 16×u64 buf.
     try testing.expectEqual(@as(u16, eh_payload_buf_off) + 128, eh_payload_len_off);
+}
+
+test "payloadClass: every value type has a class, and only 8-byte types reach a register" {
+    // One row per `ValType` tag: a new tag fails here until it is given a
+    // row, and a row is a deliberate choice of slot path or decline.
+    const Tag = std.meta.Tag(zir.ValType);
+    for (std.enums.values(Tag)) |tag| {
+        const t: zir.ValType = switch (tag) {
+            .ref => zir.ValType.funcref,
+            inline else => |k| k,
+        };
+        const want: PayloadClass = switch (tag) {
+            .i32, .i64, .ref => .gpr,
+            .f32, .f64 => .fp,
+            .v128 => .declined,
+        };
+        try testing.expectEqual(want, payloadClass(t));
+    }
 }
 
 test "reifyExnref: snapshots thrown tag + payload into a *Exception (ADR-0120 D6 / D-327)" {

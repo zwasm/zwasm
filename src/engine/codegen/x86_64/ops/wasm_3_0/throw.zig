@@ -37,6 +37,7 @@ const abi = @import("../../abi.zig");
 const gpr = @import("../../gpr.zig");
 const inst = @import("../../inst.zig");
 const jit_abi = @import("../../../shared/jit_abi.zig");
+const decline_note = @import("../../../shared/decline_note.zig");
 const op_call = @import("../../op_call.zig");
 const zir = @import("../../../../../ir/zir.zig");
 
@@ -75,15 +76,19 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
             i -= 1;
             const val_vreg = ctx.pushed_vregs.pop().?;
             const slot_off: i32 = @intCast(jit_abi.eh_payload_buf_off + i * 8);
-            switch (params[i]) {
-                .f32, .f64 => {
+            switch (jit_abi.payloadClass(params[i])) {
+                .fp => {
                     const kind: inst.SseScalarKind = if (params[i] == .f32) .f32 else .f64;
                     const src_xmm = try gpr.xmmLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, val_vreg, 0);
                     try ctx.buf.appendSlice(ctx.allocator, inst.encMovssMovsdXmmMemBaseDisp32(kind, true, src_xmm, abi.runtime_ptr_save_gpr, slot_off).slice());
                 },
-                .i32, .i64, .v128, .ref => {
+                .gpr => {
                     const stage_reg = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, val_vreg, 0);
                     try ctx.buf.appendSlice(ctx.allocator, inst.encStoreR64MemDisp32(stage_reg, abi.runtime_ptr_save_gpr, slot_off).slice());
+                },
+                .declined => {
+                    decline_note.set("throw", .v128_exception_payload);
+                    return ctx_mod.Error.UnsupportedOp;
                 },
             }
         }

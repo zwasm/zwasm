@@ -61,6 +61,7 @@ const build_options = @import("build_options");
 const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
     @backingInt(@TypeOf(build_options.wasm_level).v3_0);
 const jit_abi = @import("../shared/jit_abi.zig");
+const decline_note = @import("../shared/decline_note.zig");
 const exception_table = @import("../shared/exception_table.zig");
 const types = @import("types.zig");
 const ctx_mod = @import("ctx.zig");
@@ -1013,17 +1014,21 @@ pub fn compile(
                                 for (params, 0..) |param, k| {
                                     const target_vreg = label_vregs[base + k];
                                     const off: i32 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
-                                    switch (param) {
-                                        .f32, .f64 => {
+                                    switch (jit_abi.payloadClass(param)) {
+                                        .fp => {
                                             const kind: inst.SseScalarKind = if (param == .f32) .f32 else .f64;
                                             const dest_xmm = try gpr.xmmDefSpilled(alloc, target_vreg, 0);
                                             try buf.appendSlice(allocator, inst.encMovssMovsdXmmMemBaseDisp32(kind, false, dest_xmm, abi.runtime_ptr_save_gpr, off).slice());
                                             try gpr.xmmStoreSpilled(allocator, &buf, alloc, spill_base_off, target_vreg, 0);
                                         },
-                                        .i32, .i64, .v128, .ref => {
+                                        .gpr => {
                                             const dest_reg = try gpr.gprDefSpilled(alloc, target_vreg, 0);
                                             try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(dest_reg, abi.runtime_ptr_save_gpr, off).slice());
                                             try gpr.gprStoreSpilled(allocator, &buf, alloc, spill_base_off, target_vreg, 0);
+                                        },
+                                        .declined => {
+                                            decline_note.set("try_table", .v128_exception_payload);
+                                            return Error.UnsupportedOp;
                                         },
                                     }
                                 }
@@ -1100,9 +1105,8 @@ pub fn compile(
                         try buf.appendSlice(allocator, inst.encCallReg(.rax).slice());
                         try op_call.emitShadowFree(allocator, &buf, outgoing_max_bytes);
                         var exn_gpr_idx: u8 = 0;
-                        if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| switch (p) {
-                            .i32, .i64, .ref => exn_gpr_idx += 1,
-                            else => {},
+                        if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| {
+                            if (jit_abi.payloadClass(p) == .gpr) exn_gpr_idx += 1;
                         };
                         if (exn_gpr_idx < gpr_result_regs.len and gpr_result_regs[exn_gpr_idx] != abi.return_gpr) {
                             try buf.appendSlice(allocator, inst.encMovRR(.q, gpr_result_regs[exn_gpr_idx], abi.return_gpr).slice());
@@ -1118,8 +1122,8 @@ pub fn compile(
                         var xmm_used: u8 = 0;
                         for (ctx.tagParams(tag_idx), 0..) |param, k| {
                             const off: i32 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
-                            switch (param) {
-                                .f32, .f64 => {
+                            switch (jit_abi.payloadClass(param)) {
+                                .fp => {
                                     // > 2 register-class results already declined above
                                     // (return_is_memory_class), so the cap is never hit;
                                     // decline rather than silently drop a result if it is.
@@ -1128,14 +1132,15 @@ pub fn compile(
                                     try buf.appendSlice(allocator, inst.encMovssMovsdXmmMemBaseDisp32(sse_kind, false, xmm_result_regs[xmm_used], abi.runtime_ptr_save_gpr, off).slice());
                                     xmm_used += 1;
                                 },
-                                .i32, .i64, .ref => {
+                                .gpr => {
                                     if (gpr_used >= gpr_result_regs.len) return Error.UnsupportedOp;
                                     try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(gpr_result_regs[gpr_used], abi.runtime_ptr_save_gpr, off).slice());
                                     gpr_used += 1;
                                 },
-                                // v128 in an exception payload (8-byte slot) cannot
-                                // reach a 16-byte XMM return; decline to the interp.
-                                .v128 => return Error.UnsupportedOp,
+                                .declined => {
+                                    decline_note.set("try_table", .v128_exception_payload);
+                                    return Error.UnsupportedOp;
+                                },
                             }
                         }
                     }
