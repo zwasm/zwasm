@@ -2668,7 +2668,7 @@ fn defineSynth(lk: *Linker, ns: []const u8, e: SynthExport, ctx: *WasiP2Ctx) !vo
             switch (rb.kind) {
                 .new => try defineMapped(lk, ns, e.name, @ptrCast(rbc), fn (*Caller, u32) WasiP2Error!u32, p2GuestResourceNew, mapGuestFault),
                 .drop => try defineMapped(lk, ns, e.name, @ptrCast(rbc), fn (*Caller, u32) WasiP2Error!void, p2GuestResourceDrop, mapGuestFault),
-                .rep => try defineMapped(lk, ns, e.name, @ptrCast(rbc), fn (*Caller, u32) WasiP2Error!u32, p2GuestResourceRep, mapGuestFault),
+                .rep => try linker_mod.defineInstanceBuiltin(lk, ns, e.name, @ptrCast(rbc), fn (*Caller, u32) WasiP2Error!u32, p2GuestResourceRep, mapGuestFault),
             }
         },
         .task_return_builtin => try defineMapped(lk, ns, e.name, ctx, fn (*Caller, i32) WasiP2Error!void, p2TaskReturn, mapGuestFault),
@@ -2689,15 +2689,15 @@ fn defineSynth(lk: *Linker, ns: []const u8, e: SynthExport, ctx: *WasiP2Ctx) !vo
             try ctx.cb_ctxs.append(ctx.alloc, cbc);
             if (cb.is_set) {
                 if (cb.slot.is_i64) {
-                    try defineMapped(lk, ns, e.name, @ptrCast(cbc), fn (*Caller, i64) WasiP2Error!void, p2ContextSet64, mapGuestFault);
+                    try linker_mod.defineInstanceBuiltin(lk, ns, e.name, @ptrCast(cbc), fn (*Caller, i64) WasiP2Error!void, p2ContextSet64, mapGuestFault);
                 } else {
-                    try defineMapped(lk, ns, e.name, @ptrCast(cbc), fn (*Caller, u32) WasiP2Error!void, p2ContextSet32, mapGuestFault);
+                    try linker_mod.defineInstanceBuiltin(lk, ns, e.name, @ptrCast(cbc), fn (*Caller, u32) WasiP2Error!void, p2ContextSet32, mapGuestFault);
                 }
             } else {
                 if (cb.slot.is_i64) {
-                    try defineMapped(lk, ns, e.name, @ptrCast(cbc), fn (*Caller) WasiP2Error!i64, p2ContextGet64, mapGuestFault);
+                    try linker_mod.defineInstanceBuiltin(lk, ns, e.name, @ptrCast(cbc), fn (*Caller) WasiP2Error!i64, p2ContextGet64, mapGuestFault);
                 } else {
-                    try defineMapped(lk, ns, e.name, @ptrCast(cbc), fn (*Caller) WasiP2Error!u32, p2ContextGet32, mapGuestFault);
+                    try linker_mod.defineInstanceBuiltin(lk, ns, e.name, @ptrCast(cbc), fn (*Caller) WasiP2Error!u32, p2ContextGet32, mapGuestFault);
                 }
             }
         },

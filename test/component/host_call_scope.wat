@@ -1,6 +1,8 @@
 ;; Fixture for the host-call scope tests. `arm` sets a flag and `disarm` clears
 ;; it. While it is set, the guest's `cabi_realloc` and the post-return of
 ;; `probe` call the `get-stdout` import; unset, neither calls anything.
+;; `arm-local` makes them call only built-ins that do not leave the instance
+;; (`context.set`, `context.get`, `resource.rep`) instead.
 ;; - `run` (`wasi:cli/run`) arms, then calls `get-arguments`: the host lowers the
 ;;   list through `cabi_realloc` when the list is not empty.
 ;; - `probe: func() -> string` has a post-return.
@@ -21,18 +23,39 @@
   (core module $libc (memory (export "memory") 1))
   (core instance $libc (instantiate $libc))
 
+  (type $r (resource (rep i32)))
   (core func $getstdout (canon lower (func $stdout "get-stdout")))
-  (core instance $hdeps (export "get-stdout" (func $getstdout)))
+  (core func $ctxget (canon context.get i32 0))
+  (core func $ctxset (canon context.set i32 0))
+  (core func $resnew (canon resource.new $r))
+  (core func $resrep (canon resource.rep $r))
+  (core instance $hdeps (export "get-stdout" (func $getstdout))
+                        (export "ctx-get" (func $ctxget))
+                        (export "ctx-set" (func $ctxset))
+                        (export "res-new" (func $resnew))
+                        (export "res-rep" (func $resrep)))
 
   (core module $alloc
     (import "libc" "memory" (memory 1))
     (import "h" "get-stdout" (func $getstdout (result i32)))
+    (import "h" "ctx-get" (func $ctxget (result i32)))
+    (import "h" "ctx-set" (func $ctxset (param i32)))
+    (import "h" "res-new" (func $resnew (param i32) (result i32)))
+    (import "h" "res-rep" (func $resrep (param i32) (result i32)))
     (global $armed (mut i32) (i32.const 0))
+    (global $handle (mut i32) (i32.const 0))
     (global $bump (mut i32) (i32.const 1024))
     (func (export "arm") (global.set $armed (i32.const 1)))
     (func (export "disarm") (global.set $armed (i32.const 0)))
+    (func (export "arm-local")
+      (global.set $handle (call $resnew (i32.const 5)))
+      (global.set $armed (i32.const 2)))
     (func $maybe_call
-      (if (global.get $armed) (then (drop (call $getstdout)))))
+      (if (i32.eq (global.get $armed) (i32.const 1)) (then (drop (call $getstdout))))
+      (if (i32.eq (global.get $armed) (i32.const 2)) (then
+        (call $ctxset (i32.const 9))
+        (if (i32.ne (call $ctxget) (i32.const 9)) (then unreachable))
+        (if (i32.ne (call $resrep (global.get $handle)) (i32.const 5)) (then unreachable)))))
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
       (local $p i32)
       (call $maybe_call)
@@ -70,6 +93,7 @@
 
   (func (export "arm") (canon lift (core func $alloc "arm")))
   (func (export "disarm") (canon lift (core func $alloc "disarm")))
+  (func (export "arm-local") (canon lift (core func $alloc "arm-local")))
   (func (export "probe") (result string)
     (canon lift (core func $m "probe") (memory (core memory $libc "memory"))
       (post-return (core func $alloc "post-probe"))))

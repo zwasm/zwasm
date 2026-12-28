@@ -285,7 +285,7 @@ pub const Linker = struct {
         comptime Sig: type,
         user_fn: *const Sig,
     ) !void {
-        return self.defineFuncImpl(module, name, null, Sig, user_fn, null);
+        return self.defineFuncImpl(module, name, null, Sig, user_fn, null, false);
     }
 
     /// Like `defineFunc`, but threads an opaque host context that the host
@@ -302,7 +302,7 @@ pub const Linker = struct {
         comptime Sig: type,
         user_fn: *const Sig,
     ) !void {
-        return self.defineFuncImpl(module, name, host_data, Sig, user_fn, null);
+        return self.defineFuncImpl(module, name, host_data, Sig, user_fn, null, false);
     }
 
     fn defineFuncImpl(
@@ -313,6 +313,7 @@ pub const Linker = struct {
         comptime Sig: type,
         user_fn: *const Sig,
         err_map: ?_marshal.HostErrorMap,
+        stays_in_instance: bool,
     ) !void {
         const fn_info = @typeInfo(Sig).@"fn";
         if (fn_info.param_types.len == 0 or (fn_info.param_types[0] orelse return error.SignatureMismatch) != *Caller) {
@@ -321,7 +322,7 @@ pub const Linker = struct {
         const Ctx = _marshal.HostFnCtx(Sig);
         const ctx_ptr = try self.alloc.create(Ctx);
         errdefer self.alloc.destroy(ctx_ptr);
-        ctx_ptr.* = .{ .user_fn = user_fn, .host_data = host_data, .err_map = err_map };
+        ctx_ptr.* = .{ .user_fn = user_fn, .host_data = host_data, .err_map = err_map, .stays_in_instance = stays_in_instance };
         try self.ctx_storage.append(self.alloc, .{
             .ptr = ctx_ptr,
             .destroy_fn = destroyForCtx(Ctx),
@@ -884,7 +885,22 @@ pub fn defineFuncCtxMapped(
     user_fn: *const Sig,
     err_map: _marshal.HostErrorMap,
 ) !void {
-    return lk.defineFuncImpl(module, name, host_data, Sig, user_fn, err_map);
+    return lk.defineFuncImpl(module, name, host_data, Sig, user_fn, err_map, false);
+}
+
+/// `defineFuncCtxMapped` for a canon built-in that does not leave the instance
+/// (`host_func_marshal.HostFnCtx.stays_in_instance`): a guest may call it from
+/// its `cabi_realloc` or a post-return.
+pub fn defineInstanceBuiltin(
+    lk: *Linker,
+    module: []const u8,
+    name: []const u8,
+    host_data: *anyopaque,
+    comptime Sig: type,
+    user_fn: *const Sig,
+    err_map: _marshal.HostErrorMap,
+) !void {
+    return lk.defineFuncImpl(module, name, host_data, Sig, user_fn, err_map, true);
 }
 
 /// `Linker.defineFuncRaw` with an error map; see `defineFuncCtxMapped`.

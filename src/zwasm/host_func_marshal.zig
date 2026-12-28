@@ -37,6 +37,10 @@ pub fn HostFnCtx(comptime Sig: type) type {
         /// (set by `Linker.defineFuncCtx`; null for `defineFunc`).
         host_data: ?*anyopaque = null,
         err_map: ?HostErrorMap = null,
+        /// A canon built-in the Canonical ABI runs while `may_leave` is false
+        /// (`resource.rep`, `context.get`, `context.set`): it does not leave
+        /// the instance, so `inLowering` does not refuse it.
+        stays_in_instance: bool = false,
     };
 }
 
@@ -82,7 +86,7 @@ pub fn thunkFor(comptime Sig: type) *const fn (*_runtime.Runtime, *anyopaque) an
     return struct {
         fn t(rt: *_runtime.Runtime, ctx: *anyopaque) anyerror!void {
             const wrapper: *HostFnCtx(Sig) = @ptrCast(@alignCast(ctx));
-            if (inLowering()) return error.HostTrap;
+            if (inLowering() and !wrapper.stays_in_instance) return error.HostTrap;
 
             // Pop Wasm-typed params in reverse — last pushed is on top.
             // params[0] is *Caller, supplied separately.
