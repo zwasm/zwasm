@@ -25,7 +25,7 @@ const Value = runtime.Value;
 /// `enterCall` / `exitCall` are empty.
 pub const enabled: bool = build_options.debugger;
 
-/// The value of a field the debugger adds, without `-Ddebugger`.
+/// The value of a field the debugger adds, in a build that leaves it out.
 pub const off: void = {};
 
 /// Where the guest is: the instance (ADR-0231's id), the function, and the
