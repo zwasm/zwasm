@@ -396,11 +396,8 @@ pub fn readLaneIdx(self: *Validator, lane_count: u8) Error!void {
 /// range-checks the effective alignment against the op's
 /// natural alignment (Error.InvalidAlignment).
 ///
-/// memidx is decoded-and-discarded — the runtime instantiate
-/// path rejects multi-memory > 1 per ADR-0111 D5, so memidx
-/// must be 0 in valid modules. Reading it here keeps the
-/// validator in sync with the lowerer's `emitMemarg` and
-/// `emitMemargLane` shape.
+/// The memidx is read and range-checked by
+/// `Validator.readMemargMemidx`, as for the scalar readers.
 ///
 /// §9.12-E / B134. Non-SIMD opLoad / opStore read theirs with
 /// `readMemargCheckAlign`.
@@ -409,10 +406,7 @@ pub fn readSimdMemarg(self: *Validator, max_align_log2: u8) Error!u32 {
     const has_memidx = (raw_align & 0x40) != 0;
     const align_log2: u32 = if (has_memidx) (raw_align & 0x3F) else raw_align;
     if (align_log2 > max_align_log2) return Error.InvalidAlignment;
-    var memidx: u32 = 0;
-    if (has_memidx) {
-        memidx = try leb128.readUleb128(u32, self.body, &self.pos);
-    }
+    const memidx = try self.readMemargMemidx(raw_align);
     _ = try leb128.readUleb128(u32, self.body, &self.pos); // offset
     return memidx;
 }

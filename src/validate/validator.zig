@@ -614,7 +614,9 @@ pub const Validator = struct {
     /// assume memory ops are valid — preserving pre-d-79
     /// behaviour. Production `compileWasm` uses
     /// `validateFunctionAndCollectSelectTypesWithMemory`
-    /// which sets memory_count explicitly per module.
+    /// which sets memory_count explicitly per module. A caller
+    /// left on the default refuses any memidx >= 1 as
+    /// `UnknownMemory`, so it cannot validate a multi-memory body.
     memory_count: u32 = 1,
     /// ADR-0111 D2 — memory 0's idx_type for Wasm 3.0 memory64.
     /// Determines the address operand type at opLoad/opStore
@@ -3018,11 +3020,20 @@ pub const Validator = struct {
         const raw_align = try leb128.readUleb128(u32, self.body, &self.pos);
         const align_log2 = raw_align & ~@as(u32, 0x40);
         if (align_log2 > max_align_log2) return Error.InvalidAlignment;
-        var memidx: u32 = 0;
-        if ((raw_align & 0x40) != 0) {
-            memidx = try leb128.readUleb128(u32, self.body, &self.pos);
-        }
+        const memidx = try self.readMemargMemidx(raw_align);
         try self.skipMemargOffset(memidx);
+        return memidx;
+    }
+
+    /// Wasm 3.0 §5.4.6 memarg: bit 6 of the align field says a memidx
+    /// follows it; without the bit the memidx is 0. Every memarg reader
+    /// (scalar, atomic, SIMD) takes its memidx from here, so the
+    /// `memory_count` range check (§3.4.7, "C.mems[x] must be defined")
+    /// lives in one place.
+    pub fn readMemargMemidx(self: *Validator, raw_align: u32) Error!u32 {
+        if ((raw_align & 0x40) == 0) return 0;
+        const memidx = try leb128.readUleb128(u32, self.body, &self.pos);
+        if (memidx >= self.memory_count) return Error.UnknownMemory;
         return memidx;
     }
 
@@ -3069,10 +3080,7 @@ pub const Validator = struct {
         const raw_align = try leb128.readUleb128(u32, self.body, &self.pos);
         const align_log2 = raw_align & ~@as(u32, 0x40);
         if (align_log2 != natural_align_log2) return Error.InvalidAlignment;
-        var memidx: u32 = 0;
-        if ((raw_align & 0x40) != 0) {
-            memidx = try leb128.readUleb128(u32, self.body, &self.pos);
-        }
+        const memidx = try self.readMemargMemidx(raw_align);
         try self.skipMemargOffset(memidx);
         return memidx;
     }

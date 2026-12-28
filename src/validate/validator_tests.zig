@@ -886,6 +886,55 @@ test "validate: i32.load memarg memidx=1 pops an i64 address (D-324)" {
     try validateMixedMem(empty_sig, &body);
 }
 
+// A memarg's memidx must name a defined memory (§3.4.7). validateFunction
+// runs with one memory; validateMixedMem with two.
+test "validate: i32.load memarg memidx past the memory count → UnknownMemory" {
+    // i32.const 0 ; i32.load align=2|bit6 memidx=5 offset=0 ; drop ; end
+    const body = [_]u8{ 0x41, 0x00, 0x28, 0x42, 0x05, 0x00, 0x1A, 0x0B };
+    const r = validateFunction(empty_sig, &.{}, &body, &.{}, &.{}, &.{}, 0, &.{}, 0);
+    try testing.expectError(Error.UnknownMemory, r);
+    // i64.const 0 ; i32.load memidx=2 — one past two memories.
+    const body2 = [_]u8{ 0x42, 0x00, 0x28, 0x42, 0x02, 0x00, 0x1A, 0x0B };
+    try testing.expectError(Error.UnknownMemory, validateMixedMem(empty_sig, &body2));
+}
+
+test "validate: i32.store memarg memidx past the memory count → UnknownMemory" {
+    // i32.const 0 ; i32.const 0 ; i32.store align=2|bit6 memidx=1 offset=0 ; end
+    const body = [_]u8{ 0x41, 0x00, 0x41, 0x00, 0x36, 0x42, 0x01, 0x00, 0x0B };
+    const r = validateFunction(empty_sig, &.{}, &body, &.{}, &.{}, &.{}, 0, &.{}, 0);
+    try testing.expectError(Error.UnknownMemory, r);
+}
+
+test "validate: i32.atomic.load memarg memidx past the memory count → UnknownMemory" {
+    // i32.const 0 ; i32.atomic.load align=2|bit6 memidx=1 offset=0 ; drop ; end
+    const body = [_]u8{ 0x41, 0x00, 0xFE, 0x10, 0x42, 0x01, 0x00, 0x1A, 0x0B };
+    const r = validateFunction(empty_sig, &.{}, &body, &.{}, &.{}, &.{}, 0, &.{}, 0);
+    try testing.expectError(Error.UnknownMemory, r);
+}
+
+test "validate: v128.load / v128.store memarg memidx past the memory count → UnknownMemory" {
+    // i32.const 0 ; v128.load align=0|bit6 memidx=5 offset=0 ; drop ; end
+    const load = [_]u8{ 0x41, 0x00, 0xFD, 0x00, 0x40, 0x05, 0x00, 0x1A, 0x0B };
+    const r = validateFunction(empty_sig, &.{}, &load, &.{}, &.{}, &.{}, 0, &.{}, 0);
+    try testing.expectError(Error.UnknownMemory, r);
+    // i64.const 0 ; v128.const 0 ; v128.store memidx=2 ; end — two memories.
+    const store = [_]u8{
+        0x42, 0x00, 0xFD, 0x0C, 0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0B, 0x40, 0x02, 0x00, 0x0B,
+    };
+    try testing.expectError(Error.UnknownMemory, validateMixedMem(empty_sig, &store));
+}
+
+test "validate: v128.load8_lane memarg memidx past the memory count → UnknownMemory" {
+    // i32.const 0 ; v128.const 0 ; v128.load8_lane align=0|bit6 memidx=1 offset=0 lane=0 ; drop ; end
+    const body = [_]u8{
+        0x41, 0x00, 0xFD, 0x0C, 0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x54, 0x40, 0x01, 0x00, 0x00, 0x1A, 0x0B,
+    };
+    const r = validateFunction(empty_sig, &.{}, &body, &.{}, &.{}, &.{}, 0, &.{}, 0);
+    try testing.expectError(Error.UnknownMemory, r);
+}
+
 test "validate: i32.atomic.load (0xFE 0x10) exact align=2 — pops addr, pushes i32" {
     // i32.const 0 ; i32.atomic.load align=2 offset=0 ; end  on () -> i32
     const body = [_]u8{ 0x41, 0x00, 0xFE, 0x10, 0x02, 0x00, 0x0B };
