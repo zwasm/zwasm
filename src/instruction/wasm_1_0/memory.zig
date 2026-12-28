@@ -173,9 +173,28 @@ pub fn register(table: *DispatchTable) void {
 
 const wasm_page_size: usize = 65536;
 
-fn effectiveAddrStore(mem: []u8, popped_addr: u32, offset: u64, width: usize) Trap!usize {
-    const ea: u64 = @as(u64, popped_addr) + offset;
-    if (ea + width > mem.len) return Trap.OutOfBoundsStore;
+pub const AccessError = error{ Unaligned, OutOfBounds };
+
+/// Effective address of a `width`-byte access at `addr + offset` in a
+/// memory of `mem_len` bytes — the one bounds rule shared by the
+/// interpreter handlers below and the JIT's atomic helpers (`jit_abi.zig`).
+/// Both sums are checked: a memory64 offset reaches 2^64-1, and a sum that
+/// wraps must trap rather than alias low memory. `atomic` adds the
+/// natural-alignment test, which the threads spec orders before bounds;
+/// it holds on the wrapped sum too, since `width` divides 2^64.
+pub fn accessAddress(addr: u64, offset: u64, width: u64, mem_len: u64, comptime atomic: bool) AccessError!u64 {
+    const ea, const ea_ov = @addWithOverflow(addr, offset);
+    if (atomic and ea & (width - 1) != 0) return error.Unaligned;
+    const end, const end_ov = @addWithOverflow(ea, width);
+    if (ea_ov != 0 or end_ov != 0 or end > mem_len) return error.OutOfBounds;
+    return ea;
+}
+
+fn interpEa(mem: []const u8, addr: u32, offset: u64, width: usize, comptime atomic: bool, comptime oob: Trap) Trap!usize {
+    const ea = accessAddress(addr, offset, width, mem.len, atomic) catch |e| return switch (e) {
+        error.Unaligned => Trap.UnalignedAtomic,
+        error.OutOfBounds => oob,
+    };
     return @intCast(ea);
 }
 
@@ -184,9 +203,8 @@ fn effectiveAddrStore(mem: []u8, popped_addr: u32, offset: u64, width: usize) Tr
 fn i32Load(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea + 4 > mem.len) return Trap.OutOfBoundsLoad;
-    const v = std.mem.readInt(u32, mem[@intCast(ea)..][0..4], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 4, false, Trap.OutOfBoundsLoad);
+    const v = std.mem.readInt(u32, mem[ea..][0..4], .little);
     try rt.pushOperand(.{ .u32 = v });
 }
 
@@ -199,10 +217,8 @@ fn i32Load(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sect
 fn i32AtomicLoad(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea & 3 != 0) return Trap.UnalignedAtomic;
-    if (ea + 4 > mem.len) return Trap.OutOfBoundsLoad;
-    const v = std.mem.readInt(u32, mem[@intCast(ea)..][0..4], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 4, true, Trap.OutOfBoundsLoad);
+    const v = std.mem.readInt(u32, mem[ea..][0..4], .little);
     try rt.pushOperand(.{ .u32 = v });
 }
 
@@ -213,10 +229,8 @@ fn i32AtomicLoad(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.tex
 fn i64AtomicLoad(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea & 7 != 0) return Trap.UnalignedAtomic;
-    if (ea + 8 > mem.len) return Trap.OutOfBoundsLoad;
-    const v = std.mem.readInt(u64, mem[@intCast(ea)..][0..8], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 8, true, Trap.OutOfBoundsLoad);
+    const v = std.mem.readInt(u64, mem[ea..][0..8], .little);
     try rt.pushOperand(.{ .u64 = v });
 }
 
@@ -226,10 +240,8 @@ fn i64AtomicLoad(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.tex
 /// are always aligned. All atomic narrow loads are UNSIGNED (no _s).
 fn atomicLoadU(mem: []const u8, popped_addr: u32, comptime W: type, offset: u64) Trap!u64 {
     const width = @sizeOf(W);
-    const ea: u64 = @as(u64, popped_addr) + offset;
-    if (ea & (width - 1) != 0) return Trap.UnalignedAtomic;
-    if (ea + width > mem.len) return Trap.OutOfBoundsLoad;
-    return @as(u64, std.mem.readInt(W, mem[@intCast(ea)..][0..width], .little));
+    const ea = try interpEa(mem, popped_addr, offset, width, true, Trap.OutOfBoundsLoad);
+    return @as(u64, std.mem.readInt(W, mem[ea..][0..width], .little));
 }
 fn i32AtomicLoad8U(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
@@ -260,35 +272,31 @@ fn i64AtomicLoad32U(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.
 fn i64Load(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea + 8 > mem.len) return Trap.OutOfBoundsLoad;
-    const v = std.mem.readInt(u64, mem[@intCast(ea)..][0..8], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 8, false, Trap.OutOfBoundsLoad);
+    const v = std.mem.readInt(u64, mem[ea..][0..8], .little);
     try rt.pushOperand(.{ .u64 = v });
 }
 
 fn f32Load(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea + 4 > mem.len) return Trap.OutOfBoundsLoad;
-    const bits = std.mem.readInt(u32, mem[@intCast(ea)..][0..4], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 4, false, Trap.OutOfBoundsLoad);
+    const bits = std.mem.readInt(u32, mem[ea..][0..4], .little);
     try rt.pushOperand(.{ .bits64 = bits });
 }
 
 fn f64Load(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, rt.popOperand().u32) + @as(u64, instr.payload);
-    if (ea + 8 > mem.len) return Trap.OutOfBoundsLoad;
-    const bits = std.mem.readInt(u64, mem[@intCast(ea)..][0..8], .little);
+    const ea = try interpEa(mem, rt.popOperand().u32, instr.payload, 8, false, Trap.OutOfBoundsLoad);
+    const bits = std.mem.readInt(u64, mem[ea..][0..8], .little);
     try rt.pushOperand(.{ .bits64 = bits });
 }
 
 fn loadInt(mem: []const u8, popped_addr: u32, comptime W: type, comptime sign_extend: bool, offset: u64) Trap!i64 {
     const width = @sizeOf(W);
-    const ea: u64 = @as(u64, popped_addr) + offset;
-    if (ea + width > mem.len) return Trap.OutOfBoundsLoad;
-    const raw = std.mem.readInt(W, mem[@intCast(ea)..][0..width], .little);
+    const ea = try interpEa(mem, popped_addr, offset, width, false, Trap.OutOfBoundsLoad);
+    const raw = std.mem.readInt(W, mem[ea..][0..width], .little);
     if (sign_extend) {
         const SignedW = @Int(.signed, @bitSizeOf(W));
         const sw: SignedW = @bitCast(raw);
@@ -365,7 +373,7 @@ fn i32Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sec
     const v = rt.popOperand().u32;
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 4);
+    const ea = try interpEa(mem, addr, instr.payload, 4, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u32, mem[ea..][0..4], v, .little);
 }
 fn i64Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -373,7 +381,7 @@ fn i64Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sec
     const v = rt.popOperand().u64;
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 8);
+    const ea = try interpEa(mem, addr, instr.payload, 8, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u64, mem[ea..][0..8], v, .little);
 }
 fn f32Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -382,7 +390,7 @@ fn f32Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sec
     const bits: u32 = @truncate(v.bits64);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 4);
+    const ea = try interpEa(mem, addr, instr.payload, 4, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u32, mem[ea..][0..4], bits, .little);
 }
 fn f64Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -390,7 +398,7 @@ fn f64Store(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sec
     const v = rt.popOperand();
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 8);
+    const ea = try interpEa(mem, addr, instr.payload, 8, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u64, mem[ea..][0..8], v.bits64, .little);
 }
 fn i32Store8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -398,7 +406,7 @@ fn i32Store8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_se
     const v: u8 = @truncate(rt.popOperand().u32);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 1);
+    const ea = try interpEa(mem, addr, instr.payload, 1, false, Trap.OutOfBoundsStore);
     mem[ea] = v;
 }
 fn i32Store16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -406,7 +414,7 @@ fn i32Store16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_s
     const v: u16 = @truncate(rt.popOperand().u32);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 2);
+    const ea = try interpEa(mem, addr, instr.payload, 2, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u16, mem[ea..][0..2], v, .little);
 }
 fn i64Store8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -414,7 +422,7 @@ fn i64Store8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_se
     const v: u8 = @truncate(rt.popOperand().u64);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 1);
+    const ea = try interpEa(mem, addr, instr.payload, 1, false, Trap.OutOfBoundsStore);
     mem[ea] = v;
 }
 fn i64Store16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -422,7 +430,7 @@ fn i64Store16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_s
     const v: u16 = @truncate(rt.popOperand().u64);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 2);
+    const ea = try interpEa(mem, addr, instr.payload, 2, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u16, mem[ea..][0..2], v, .little);
 }
 fn i64Store32(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
@@ -430,7 +438,7 @@ fn i64Store32(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_s
     const v: u32 = @truncate(rt.popOperand().u64);
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea = try effectiveAddrStore(mem, addr, instr.payload, 4);
+    const ea = try interpEa(mem, addr, instr.payload, 4, false, Trap.OutOfBoundsStore);
     std.mem.writeInt(u32, mem[ea..][0..4], v, .little);
 }
 
@@ -438,52 +446,46 @@ fn i64Store32(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_s
 /// alignment trap (`ea mod width ≠ 0`) BEFORE the bounds test (spec step
 /// 8 < 14a). 1-byte stores are always aligned. Single-threaded substrate
 /// → a plain little-endian store after the checks.
-fn atomicStoreEa(mem: []u8, popped_addr: u32, offset: u64, width: usize) Trap!usize {
-    const ea: u64 = @as(u64, popped_addr) + offset;
-    if (ea & (width - 1) != 0) return Trap.UnalignedAtomic;
-    if (ea + width > mem.len) return Trap.OutOfBoundsStore;
-    return @intCast(ea);
-}
 fn i32AtomicStore(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v = rt.popOperand().u32;
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 4);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 4, true, Trap.OutOfBoundsStore);
     std.mem.writeInt(u32, memorySlice(rt, instr.extra)[ea..][0..4], v, .little);
 }
 fn i64AtomicStore(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v = rt.popOperand().u64;
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 8);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 8, true, Trap.OutOfBoundsStore);
     std.mem.writeInt(u64, memorySlice(rt, instr.extra)[ea..][0..8], v, .little);
 }
 fn i32AtomicStore8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v: u8 = @truncate(rt.popOperand().u32);
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 1);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 1, true, Trap.OutOfBoundsStore);
     memorySlice(rt, instr.extra)[ea] = v;
 }
 fn i32AtomicStore16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v: u16 = @truncate(rt.popOperand().u32);
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 2);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 2, true, Trap.OutOfBoundsStore);
     std.mem.writeInt(u16, memorySlice(rt, instr.extra)[ea..][0..2], v, .little);
 }
 fn i64AtomicStore8(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v: u8 = @truncate(rt.popOperand().u64);
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 1);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 1, true, Trap.OutOfBoundsStore);
     memorySlice(rt, instr.extra)[ea] = v;
 }
 fn i64AtomicStore16(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v: u16 = @truncate(rt.popOperand().u64);
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 2);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 2, true, Trap.OutOfBoundsStore);
     std.mem.writeInt(u16, memorySlice(rt, instr.extra)[ea..][0..2], v, .little);
 }
 fn i64AtomicStore32(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const v: u32 = @truncate(rt.popOperand().u64);
-    const ea = try atomicStoreEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 4);
+    const ea = try interpEa(memorySlice(rt, instr.extra), rt.popOperand().u32, instr.payload, 4, true, Trap.OutOfBoundsStore);
     std.mem.writeInt(u32, memorySlice(rt, instr.extra)[ea..][0..4], v, .little);
 }
 
@@ -506,10 +508,8 @@ fn rmwHandler(comptime W: type, comptime res64: bool, comptime kind: RmwKind) di
             const raw_val = if (res64) rt.popOperand().u64 else @as(u64, rt.popOperand().u32);
             const addr = rt.popOperand().u32;
             const mem = memorySlice(rt, instr.extra);
-            const ea: u64 = @as(u64, addr) + @as(u64, instr.payload);
-            if (ea & (width - 1) != 0) return Trap.UnalignedAtomic;
-            if (ea + width > mem.len) return Trap.OutOfBoundsLoad;
-            const slot = mem[@intCast(ea)..][0..width];
+            const ea = try interpEa(mem, addr, instr.payload, width, true, Trap.OutOfBoundsLoad);
+            const slot = mem[ea..][0..width];
             const old = std.mem.readInt(W, slot, .little);
             const val: W = @truncate(raw_val);
             const new: W = switch (kind) {
@@ -540,10 +540,8 @@ fn cmpxchgHandler(comptime W: type, comptime res64: bool) dispatch.InterpFn {
             const exp_raw = if (res64) rt.popOperand().u64 else @as(u64, rt.popOperand().u32);
             const addr = rt.popOperand().u32;
             const mem = memorySlice(rt, instr.extra);
-            const ea: u64 = @as(u64, addr) + @as(u64, instr.payload);
-            if (ea & (width - 1) != 0) return Trap.UnalignedAtomic;
-            if (ea + width > mem.len) return Trap.OutOfBoundsLoad;
-            const slot = mem[@intCast(ea)..][0..width];
+            const ea = try interpEa(mem, addr, instr.payload, width, true, Trap.OutOfBoundsLoad);
+            const slot = mem[ea..][0..width];
             const old = std.mem.readInt(W, slot, .little);
             if (old == @as(W, @truncate(exp_raw))) {
                 std.mem.writeInt(W, slot, @as(W, @truncate(rep_raw)), .little);
@@ -562,9 +560,7 @@ fn atomicNotify(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text
     _ = rt.popOperand().u32; // count (no waiters single-thread)
     const addr = rt.popOperand().u32;
     const mem = memorySlice(rt, instr.extra);
-    const ea: u64 = @as(u64, addr) + @as(u64, instr.payload);
-    if (ea & 3 != 0) return Trap.UnalignedAtomic;
-    if (ea + 4 > mem.len) return Trap.OutOfBoundsLoad;
+    _ = try interpEa(mem, addr, instr.payload, 4, true, Trap.OutOfBoundsLoad);
     try rt.pushOperand(.{ .u32 = 0 });
 }
 
@@ -584,11 +580,9 @@ fn waitHandler(comptime W: type) dispatch.InterpFn {
             const expected = if (W == u64) rt.popOperand().u64 else @as(u64, rt.popOperand().u32);
             const addr = rt.popOperand().u32;
             const mem = memorySlice(rt, instr.extra);
-            const ea: u64 = @as(u64, addr) + @as(u64, instr.payload);
-            if (ea & (width - 1) != 0) return Trap.UnalignedAtomic;
-            if (ea + width > mem.len) return Trap.OutOfBoundsLoad;
+            const ea = try interpEa(mem, addr, instr.payload, width, true, Trap.OutOfBoundsLoad);
             if (!memShared(rt, instr.extra)) return Trap.ExpectedSharedMemory;
-            const cur = std.mem.readInt(W, mem[@intCast(ea)..][0..width], .little);
+            const cur = std.mem.readInt(W, mem[ea..][0..width], .little);
             const status: u32 = if (cur != @as(W, @truncate(expected))) 1 else 2;
             try rt.pushOperand(.{ .u32 = status });
         }
@@ -658,9 +652,54 @@ fn memoryGrow(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_s
 const testing = std.testing;
 const dispatch_loop = @import("../../interp/dispatch.zig");
 
-fn driveOne(rt: *Runtime, table: *const DispatchTable, t: ZirOp, payload: u32, extra: u32) !void {
+fn driveOne(rt: *Runtime, table: *const DispatchTable, t: ZirOp, payload: u64, extra: u32) !void {
     const instr: ZirInstr = .{ .op = t, .payload = payload, .extra = extra };
     try dispatch_loop.step(rt, table, &instr);
+}
+
+test "accessAddress: either sum wrapping past 2^64 is out of bounds" {
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, 4), try accessAddress(1, 3, 4, 8, false));
+    try testing.expectError(error.OutOfBounds, accessAddress(5, 0, 4, 8, false));
+    try testing.expectError(error.OutOfBounds, accessAddress(1, max, 4, 8, false)); // addr + offset wraps to 0
+    try testing.expectError(error.OutOfBounds, accessAddress(0, max - 3, 8, 8, false)); // ea + width wraps
+    try testing.expectError(error.OutOfBounds, accessAddress(max, 0, 1, max, false)); // end = 2^64
+    try testing.expectError(error.Unaligned, accessAddress(2, max - 3, 4, 8, true)); // alignment first
+    try testing.expectError(error.OutOfBounds, accessAddress(4, max - 3, 4, 8, true)); // aligned, wraps to 0
+}
+
+test "memory64 offsets near 2^64: every load / store / atomic shape traps" {
+    var t = DispatchTable.init();
+    register(&t);
+    var rt = Runtime.init(testing.allocator);
+    defer rt.deinit();
+    rt.memory = try testing.allocator.alloc(u8, 64);
+    @memset(rt.memory, 0);
+
+    const max = std.math.maxInt(u64);
+    const Case = struct { op: ZirOp, offset: u64, extra_operands: u8, trap: Trap };
+    // addr 4 for every case: 4 + offset wraps to 0 or 3, in bounds, so only
+    // an overflow check makes these trap.
+    const cases = [_]Case{
+        .{ .op = .@"i32.load", .offset = max - 3, .extra_operands = 0, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"i32.load8_u", .offset = max, .extra_operands = 0, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"f64.load", .offset = max - 3, .extra_operands = 0, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"i64.store", .offset = max - 3, .extra_operands = 1, .trap = Trap.OutOfBoundsStore },
+        .{ .op = .@"i32.store8", .offset = max, .extra_operands = 1, .trap = Trap.OutOfBoundsStore },
+        .{ .op = .@"i32.atomic.load", .offset = max - 3, .extra_operands = 0, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"i32.atomic.load8_u", .offset = max, .extra_operands = 0, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"i32.atomic.store", .offset = max - 3, .extra_operands = 1, .trap = Trap.OutOfBoundsStore },
+        .{ .op = .@"i32.atomic.rmw.add", .offset = max - 3, .extra_operands = 1, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"i32.atomic.rmw.cmpxchg", .offset = max - 3, .extra_operands = 2, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"memory.atomic.notify", .offset = max - 3, .extra_operands = 1, .trap = Trap.OutOfBoundsLoad },
+        .{ .op = .@"memory.atomic.wait32", .offset = max - 3, .extra_operands = 2, .trap = Trap.OutOfBoundsLoad },
+    };
+    for (cases) |c| {
+        rt.operand_len = 0;
+        try rt.pushOperand(.{ .u32 = 4 });
+        for (0..c.extra_operands) |_| try rt.pushOperand(.{ .u64 = 0 });
+        try testing.expectError(c.trap, driveOne(&rt, &t, c.op, c.offset, 0));
+    }
 }
 
 test "i32.load / i32.store round-trip with offset" {

@@ -1,4 +1,4 @@
-// FILE-SIZE-EXEMPT: (cap=3010) append-only e2e JIT test aggregator (per ADR-0099 D1); #385 adds the one cross-module case that can tell the callee's runtime apart, beside the D-225 cases it contrasts with; ADR-0228 (#388/#390/#413) adds the bridge's ABI matrix as inline fixtures — the same `initLinked` chain the D-225 cases use, so they stay beside them; #487 adds the one generated-body case (65600 vregs — the fixture would be 130 KB), beside the inline ones it is run by.
+// FILE-SIZE-EXEMPT: (cap=3140) append-only e2e JIT test aggregator (per ADR-0099 D1); #385 adds the one cross-module case that can tell the callee's runtime apart, beside the D-225 cases it contrasts with; ADR-0228 (#388/#390/#413) adds the bridge's ABI matrix as inline fixtures — the same `initLinked` chain the D-225 cases use, so they stay beside them; #487 adds the one generated-body case (65600 vregs — the fixture would be 130 KB), beside the inline ones it is run by. A memory64 atomic case checks the JIT and the loaded .cwasm in one place, beside the AOT differential cases.
 // One self-contained test per behaviour (inline .wasm bytes + wat comment);
 // splitting by concept would scatter the runI32Export harness + duplicate
 // imports for negligible gain (N4 test-dup); growth is by independent test
@@ -3106,4 +3106,31 @@ fn appendUleb(out: *[8]u8, value: usize) usize {
         out[n] = if (v != 0) byte | 0x80 else byte;
         if (v == 0) return n + 1;
     }
+}
+
+test "JIT + AOT: memory64 atomic rmw whose offset sum passes 2^64 traps oob_memory" {
+    if (builtin.os.tag == .windows) return skip.phaseEnd(.win64);
+    // (module (memory i64 1) (func (export "f") (result i32)
+    //   (i32.atomic.rmw.add offset=0xfffffffffffffffc (i64.const 0) (i32.const 0))))
+    // The atomic helper receives ea = 2^64-4; the trap must come from the
+    // bounds rule, not from an overflow in the helper.
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+        0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x05, 0x03, 0x01, 0x04, 0x01,
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x0a, 0x15, 0x01, 0x13, 0x00,
+        0x42, 0x00, 0x41, 0x00, 0xfe, 0x1e, 0x02, 0xfc, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0x01, 0x0b,
+    };
+    try testing.expectError(entry.Error.Trap, runI32Export(testing.allocator, &wasm_bytes, "f"));
+
+    var compiled = try compileWasmForAot(testing.allocator, &wasm_bytes);
+    defer compiled.deinit(testing.allocator);
+    const cwasm = try aot_produce.produceFromCompiledWasm(testing.allocator, &compiled, &wasm_bytes);
+    defer testing.allocator.free(cwasm);
+    var trap_code: u32 = 0;
+    var result: ?runner.ScalarResult = null;
+    if (runner.runWasiLenient(testing.allocator, cwasm, "f", null, &trap_code, .{}, &result)) |_| {
+        return error.TestExpectedTrap;
+    } else |err| try testing.expectEqual(error.Trap, err);
+    try testing.expectEqual(@as(u32, 6), trap_code); // oob_memory
 }
