@@ -1725,6 +1725,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "test/c_api_conformance/cross_module_abi.c", .name = "cross_module_abi" }, // #390 / #413 overflow args, MEMORY-class results and the arm64 cohort cross the bridge
         .{ .src = "test/c_api_conformance/cross_module_wide_signature.c", .name = "cross_module_wide_signature" }, // an import past the arm64 bridge thunk's imm12 overflow copy is refused at instantiation (NULL, no trap); 517 fit, 518 do not
         .{ .src = "test/c_api_conformance/cross_module_throw.c", .name = "cross_module_throw" }, // #426 a throw in an imported func reaches the importer's catch_all across the bridge
+        .{ .src = "test/c_api_conformance/cross_module_catch_frame.c", .name = "cross_module_catch_frame" }, // a throw across instances is taken by the innermost handler on the call stack, through every call form, and the frames below resume on their own operands; a tail call drops its frame's handlers
         .{ .src = "test/c_api_conformance/cross_module_by_extern.c", .name = "cross_module_by_extern" }, // #386 an import binds to the extern passed, not to the export sharing its field name
         .{ .src = "test/c_api_conformance/cross_module_type_space.c", .name = "cross_module_type_space" }, // #387 a func import's type-def is compared across both type spaces
         .{ .src = "test/c_api_conformance/instance_new_short_imports.c", .name = "instance_new_short_imports" }, // #392 a short import vector is NULL, not a read past it
