@@ -603,7 +603,7 @@ fn tailReturn(rt: *Runtime) anyerror!void {
 /// control labels don't survive into the popped frame. Args
 /// stay on the operand stack at `[caller.operand_base..operand_len]`
 /// (validator-guaranteed exactly the callee's params at
-/// return_call); the trampoline pops them into fresh callee
+/// return_call); the trampoline pops them into the callee's
 /// locals after popping the caller frame.
 fn signalTailCall(rt: *Runtime, callee: *const zir.ZirFunc) void {
     rt.pending_tail_call = callee;

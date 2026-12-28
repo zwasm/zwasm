@@ -1897,6 +1897,7 @@ fn instantiateWithId(store: *Store, module: *const Module, builder_state: anytyp
     arena.* = std.heap.ArenaAllocator.init(alloc);
     inst.arena = arena;
     inst_rt.alloc = arena.allocator();
+    inst_rt.unordered_alloc = alloc;
     inst_rt.instance = inst;
 
     const bindings = builder.build(builder.ctx, arena.allocator(), bytes, store) catch |err| {
@@ -3835,6 +3836,224 @@ test "#443: a result the marshaller cannot finish writes nothing and strands no 
     }
     // And nothing stranded: `testing.allocator` reports the first handle at the
     // end of this test if the loop returned without releasing it.
+}
+
+// ============================================================
+// Interp tail calls — the trampoline's locals and a failed switch
+// ============================================================
+
+// (module
+//   (func $spin (param $n i32) (param $pad i64) (result i32)
+//     (if (result i32) (i32.eqz (local.get $n))
+//       (then (i32.const 7))
+//       (else (return_call $spin (i32.sub (local.get $n) (i32.const 1)) (local.get $pad)))))
+//   (func (export "run") (param $n i32) (result i32)
+//     (call $spin (local.get $n) (i64.const 0))))
+const tail_spin_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02, 0x60,
+    0x02, 0x7f, 0x7e, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x03,
+    0x02, 0x00, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x01,
+    0x0a, 0x1f, 0x02, 0x14, 0x00, 0x20, 0x00, 0x45, 0x04, 0x7f, 0x41, 0x07,
+    0x05, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x01, 0x12, 0x00, 0x0b, 0x0b,
+    0x08, 0x00, 0x20, 0x00, 0x42, 0x00, 0x10, 0x00, 0x0b,
+};
+
+/// Counts the allocations made through it.
+const CountingAllocator = struct {
+    backing: std.mem.Allocator,
+    allocs: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = CountingAllocator.alloc,
+            .resize = CountingAllocator.resize,
+            .remap = CountingAllocator.remap,
+            .free = CountingAllocator.free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(mem, alignment, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(mem, alignment, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(mem, alignment, ra);
+    }
+};
+
+// (module
+//   (func $small (param $n i32) (result i32)
+//     (if (result i32) (i32.eqz (local.get $n))
+//       (then (i32.const 7))
+//       (else (return_call $big (i32.sub (local.get $n) (i32.const 1))))))
+//   (func $big (param $n i32) (result i32) (local $x i64) (local i64 ;; 31 more
+//     (if (i64.ne (local.get $x) (i64.const 0)) (then unreachable))
+//     (local.set $x (i64.const 1))
+//     (return_call $small (local.get $n)))
+//   (func (export "run") (param $n i32) (result i32)
+//     (call $big (local.get $n))))
+const tail_grow_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x07, 0x07,
+    0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x31, 0x03, 0x12, 0x00,
+    0x20, 0x00, 0x45, 0x04, 0x7f, 0x41, 0x07, 0x05, 0x20, 0x00, 0x41, 0x01,
+    0x6b, 0x12, 0x01, 0x0b, 0x0b, 0x15, 0x01, 0x20, 0x7e, 0x20, 0x01, 0x42,
+    0x00, 0x52, 0x04, 0x40, 0x00, 0x0b, 0x42, 0x01, 0x21, 0x01, 0x20, 0x00,
+    0x12, 0x00, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0b,
+};
+
+// (module
+//   (func $b (param i32) (result i32) (return_call $s1 (local.get 0)))
+//   (func $s1 (param i32) (result i32) (return_call $big (local.get 0)))
+//   (func $big (param i32) (result i32) (local i64 ;; 32 of them
+//     (local.get 0))
+//   (func (export "run") (param $n i32) (result i32)
+//     (loop $l (drop (call $b (local.get $n)))
+//       (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br_if $l (local.get $n)))
+//     (i32.const 7)))
+// Each call's second switch outgrows the buffer the first one allocated.
+const tail_grow_per_call_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x07,
+    0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x03, 0x0a, 0x2e, 0x04, 0x06,
+    0x00, 0x20, 0x00, 0x12, 0x01, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x12, 0x02,
+    0x0b, 0x06, 0x01, 0x20, 0x7e, 0x20, 0x00, 0x0b, 0x17, 0x00, 0x03, 0x40,
+    0x20, 0x00, 0x10, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00,
+    0x20, 0x00, 0x0d, 0x00, 0x0b, 0x41, 0x07, 0x0b,
+};
+
+// The same `run` loop calling a `$b` that opens 130 nested blocks — more than
+// the frame's inline label stack — and `return_call`s `$s1` from inside them:
+//   (func $b (param i32) (result i32)
+//     (block ;; x130
+//       (return_call $s1 (local.get 0))) (unreachable))
+//   (func $s1 (param i32) (result i32) (local.get 0))
+const tail_labels_wasm = blk: {
+    const head = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+        0x01, 0x7f, 0x01, 0x7f, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x07, 0x07,
+        0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0xad, 0x03, 0x03, 0x8d,
+        0x03, 0x00,
+    };
+    const call = [_]u8{ 0x20, 0x00, 0x12, 0x01 };
+    const tail = [_]u8{
+        0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x17, 0x00, 0x03, 0x40, 0x20,
+        0x00, 0x10, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, 0x20,
+        0x00, 0x0d, 0x00, 0x0b, 0x41, 0x07, 0x0b,
+    };
+    var out: [head.len + 260 + call.len + 130 + tail.len]u8 = undefined;
+    @memcpy(out[0..head.len], &head);
+    for (0..130) |k| out[head.len + 2 * k ..][0..2].* = .{ 0x02, 0x40 };
+    @memcpy(out[head.len + 260 ..][0..call.len], &call);
+    @memset(out[head.len + 260 + call.len ..][0..130], 0x0b);
+    @memcpy(out[out.len - tail.len ..], &tail);
+    break :blk out;
+};
+
+/// Calls `run(n)` on an interp instance of `wasm`, with both of the runtime's
+/// allocators replaced by `rt_alloc` for the call when it is given, and
+/// returns the trap's kind, if any. `arena_growth`, when given, receives how
+/// much the instance arena's capacity grew from a first `run(1_000)` to a
+/// second `run(n)`.
+/// The trap is deleted here, while its store is alive.
+fn callTailRun(wasm: []const u8, n: i32, rt_alloc: ?std.mem.Allocator, result: *i32, arena_growth: ?*usize) !?TrapKind {
+    const e = wasm_engine_new() orelse return error.EngineAllocFailed;
+    defer wasm_engine_delete(e);
+    const s = wasm_store_new(e) orelse return error.StoreAllocFailed;
+    defer wasm_store_delete(s);
+    var bytes: [tail_labels_wasm.len]u8 = undefined;
+    @memcpy(bytes[0..wasm.len], wasm);
+    const bv: ByteVec = .{ .size = wasm.len, .data = &bytes };
+    const m = wasm_module_new(s, &bv) orelse return error.ModuleAllocFailed;
+    defer wasm_module_delete(m);
+    const inst = instanceNewWithEngine(s, m, null, null, .interp) orelse return error.InstanceAllocFailed;
+    defer wasm_instance_delete(inst);
+    var exports: ExternVec = .{ .size = 0, .data = null };
+    wasm_instance_exports(inst, &exports);
+    defer wasm_extern_vec_delete(&exports);
+    const f = wasm_extern_as_func(exports.data.?[0] orelse return error.MissingExtern) orelse return error.NotFunc;
+
+    const rt = inst.runtime.?;
+    const saved = .{ rt.alloc, rt.unordered_alloc };
+    if (rt_alloc) |a| {
+        rt.alloc = a;
+        rt.unordered_alloc = a;
+    }
+    defer rt.alloc, rt.unordered_alloc = saved;
+
+    var arg: [1]Val = .{.{ .kind = .i32, .of = .{ .i32 = n } }};
+    const args: ValVec = .{ .size = 1, .data = &arg };
+    var rdata: [1]Val = undefined;
+    var results: ValVec = .{ .size = 1, .data = &rdata };
+    var before: usize = 0;
+    if (arena_growth != null) {
+        var warm_arg: [1]Val = .{.{ .kind = .i32, .of = .{ .i32 = 1_000 } }};
+        const warm_args: ValVec = .{ .size = 1, .data = &warm_arg };
+        if (wasm_func_call(f, &warm_args, &results)) |t| {
+            trap_surface.wasm_trap_delete(t);
+            return error.WarmUpTrapped;
+        }
+        before = inst.arena.?.queryCapacity();
+    }
+    const call_trap = wasm_func_call(f, &args, &results);
+    if (arena_growth) |g| g.* = inst.arena.?.queryCapacity() - before;
+    const trap = call_trap orelse {
+        result.* = rdata[0].of.i32;
+        return null;
+    };
+    defer trap_surface.wasm_trap_delete(trap);
+    return trap.kind;
+}
+
+test "interp tail calls: a chain of return_call allocates the callee's locals once, not per call" {
+    var counting: CountingAllocator = .{ .backing = testing.allocator };
+    var result: i32 = 0;
+    try testing.expect(try callTailRun(&tail_spin_wasm, 100_000, counting.allocator(), &result, null) == null);
+    try testing.expectEqual(@as(i32, 7), result);
+    // `call $spin` allocates its locals, the first tail switch allocates the
+    // trampoline's; no switch after that allocates.
+    try testing.expectEqual(@as(usize, 2), counting.allocs);
+}
+
+test "interp tail calls: a callee that outgrows the buffer replaces it, and reused locals start at zero" {
+    var counting: CountingAllocator = .{ .backing = testing.allocator };
+    var result: i32 = 0;
+    try testing.expect(try callTailRun(&tail_grow_wasm, 10_000, counting.allocator(), &result, null) == null);
+    try testing.expectEqual(@as(i32, 7), result);
+    // `call $big`, the first switch (to $small), the second (to $big, which
+    // does not fit); every later switch reuses.
+    try testing.expectEqual(@as(usize, 3), counting.allocs);
+}
+
+test "interp tail calls: on the instance arena, calls whose tail switches allocate do not grow it" {
+    // An arena keeps every free that is not its last allocation, so a buffer
+    // freed out of order there holds memory per call.
+    for ([_][]const u8{ &tail_grow_per_call_wasm, &tail_labels_wasm }) |wasm| {
+        var result: i32 = 0;
+        var growth: usize = 0;
+        try testing.expect(try callTailRun(wasm, 100_000, null, &result, &growth) == null);
+        try testing.expectEqual(@as(i32, 7), result);
+        try testing.expectEqual(@as(usize, 0), growth);
+    }
+}
+
+test "interp tail calls: a tail switch that cannot allocate traps out of memory" {
+    // Allocation 0 is `call $spin`'s locals, allocation 1 the first tail switch's.
+    var one_shot: OneShotFailingAllocator = .{ .backing = testing.allocator, .fail_at = 1 };
+    var result: i32 = 0;
+    const kind = try callTailRun(&tail_spin_wasm, 10, one_shot.allocator(), &result, null) orelse return error.CallDidNotTrap;
+    try testing.expectEqual(TrapKind.out_of_memory, kind);
+    try testing.expect(one_shot.seen >= 2);
 }
 
 // ============================================================
