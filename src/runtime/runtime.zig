@@ -24,7 +24,6 @@
 //! `wasi/`, `c_api/`, `cli/`).
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 pub const zir = @import("../ir/zir.zig");
 pub const dispatch_table = @import("../ir/dispatch_table.zig");
@@ -894,11 +893,6 @@ test "Runtime: native stack-limit check traps CallStackExhausted below the limit
 }
 
 test "Runtime: native stack-limit check is per calling thread, not cached from the first caller" {
-    // musl reports the MAIN thread's bounds for a worker thread (#533), so the
-    // worker below would see a limit above its own stack and trap on the first
-    // call. glibc answers per thread and is what this test exercises.
-    if (comptime builtin.os.tag == .linux and !builtin.abi.isGnu()) return;
-
     // A Runtime first invoked on one thread and later on another (an embedder
     // handing an instance to a worker) must check the SECOND thread's own
     // stack. Caching the first thread's low limit on the Runtime made every

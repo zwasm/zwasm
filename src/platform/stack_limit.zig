@@ -16,19 +16,13 @@
 //! - Linux (glibc): `pthread_getattr_np` + `pthread_attr_getstack`.
 //!   Returns `(low-end, size)` directly. `pthread_attr_destroy`
 //!   releases the attr struct.
-//! - Linux (musl / other libc): `pthread_getattr_np` is a glibc `_np`
-//!   extension that does not reliably link on musl (it broke ClojureWasm's
-//!   `x86_64-linux-musl` ReleaseSafe edge-deploy link, 2026-06-08). The
-//!   glibc path is therefore `comptime`-gated behind `builtin.abi.isGnu()`
-//!   so the `_np` symbol is never referenced — hence never linked — on
-//!   non-glibc Linux. The fallback derives the main-thread stack top from
-//!   `/proc/self/maps` (`[stack]` mapping) and the overflow low-end as
-//!   `top - RLIMIT_STACK` (the grow-limit glibc itself reports), via raw
-//!   `std.os.linux.*` syscalls (off the ADR-0070 libc boundary). It is
-//!   precise for the main thread — the realistic single-static-binary edge
-//!   case — and degrades to the `disabled` sentinel when `/proc` is absent
-//!   or the stack rlimit is unbounded. This is the same approach glibc and
-//!   the LLVM sanitizers use for main-thread stack bounds.
+//! - Linux (musl / other libc): a thread other than the main one uses
+//!   `pthread_getattr_np` as on glibc (#533); `libzwasm.a` leaves it for the
+//!   embedder's libc. The main thread takes the stack top from the `[stack]`
+//!   mapping in `/proc/self/maps` and the overflow low-end as
+//!   `top - RLIMIT_STACK` (what glibc reports for it), via raw
+//!   `std.os.linux.*` syscalls, and degrades to the `disabled` sentinel when
+//!   `/proc` is absent or the stack rlimit is unbounded.
 //! - Windows: `GetCurrentThreadStackLimits(low, high)` (Win 8+).
 //!   Returns the low and high stack bounds for the current thread.
 //!
@@ -158,13 +152,10 @@ fn computeMacos(headroom: usize) usize {
 const StackBounds = struct { low: usize, high: usize };
 
 /// Parse the `[stack]` mapping from `/proc/self/maps` for the current
-/// process. The kernel labels only the MAIN thread's stack `[stack]`, so
-/// this is precise for the main thread (the single-static-binary edge case
-/// cljw ships) and returns `null` for non-main musl threads — the callers
-/// then degrade to the `disabled`/`0` sentinel. Used as the non-glibc Linux
-/// fallback because `pthread_getattr_np` is glibc-only (see file header).
-/// Uses raw `std.os.linux.*` syscalls (no allocator, no `std.Io` — Zig 0.16
-/// routes file IO through `std.Io` which a leaf query cannot take; these
+/// process. The kernel labels only the MAIN thread's stack `[stack]`, so on
+/// any other thread this is still the main thread's range: call it only when
+/// `isMainThread()`. Uses raw `std.os.linux.*` syscalls (no allocator, no
+/// `std.Io` — Zig 0.16 routes file IO through `std.Io` which a leaf query cannot take; these
 /// wrappers are off the ADR-0070 libc boundary) so it stays valid here.
 fn procStackBounds() ?StackBounds {
     const linux = std.os.linux;
@@ -232,26 +223,38 @@ extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attr: *PthreadAttr) c_
 extern "c" fn pthread_attr_getstack(attr: *const PthreadAttr, stackaddr: *?*anyopaque, stacksize: *usize) c_int;
 extern "c" fn pthread_attr_destroy(attr: *PthreadAttr) c_int;
 
-fn computeLinux(headroom: usize) usize {
-    if (comptime !builtin.abi.isGnu()) {
-        // musl / non-glibc: top from /proc, true low = top - RLIMIT_STACK
-        // (the grow-limit glibc would report). Disabled if either is
-        // unavailable — the prologue then relies on the OS guard page.
-        const b = procStackBounds() orelse return disabled;
-        const rlimit = linuxStackRlimit() orelse return disabled;
-        if (rlimit >= b.high) return disabled;
-        return b.high - rlimit + headroom;
-    }
+/// The calling thread's stack range as libc records it.
+fn pthreadStackBounds() ?StackBounds {
     var attr: PthreadAttr = .{ ._opaque = @splat(0) };
-    if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return disabled;
+    if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return null;
     defer _ = pthread_attr_destroy(&attr);
     var low_opt: ?*anyopaque = null;
     var size: usize = 0;
-    if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return disabled;
-    const low_ptr = low_opt orelse return disabled;
-    const low = @intFromPtr(low_ptr);
-    if (size == 0) return disabled;
-    return low + headroom;
+    if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return null;
+    const low = @intFromPtr(low_opt orelse return null);
+    if (size == 0) return null;
+    return .{ .low = low, .high = low + size };
+}
+
+fn isMainThread() bool {
+    return std.os.linux.gettid() == std.os.linux.getpid();
+}
+
+fn computeLinux(headroom: usize) usize {
+    if (comptime !builtin.abi.isGnu()) {
+        if (isMainThread()) {
+            // musl's `pthread_getattr_np` gives the main thread only the
+            // extent mapped so far, not its limit.
+            // True low = top - RLIMIT_STACK. Disabled if either is
+            // unavailable — the prologue then relies on the OS guard page.
+            const b = procStackBounds() orelse return disabled;
+            const rlimit = linuxStackRlimit() orelse return disabled;
+            if (rlimit >= b.high) return disabled;
+            return b.high - rlimit + headroom;
+        }
+    }
+    const t = pthreadStackBounds() orelse return disabled;
+    return t.low + headroom;
 }
 
 // ============================================================
@@ -288,17 +291,13 @@ pub fn nativeStackHigh() usize {
         return @intFromPtr(high_opt orelse return 0);
     } else if (comptime builtin.os.tag == .linux) {
         if (comptime !builtin.abi.isGnu()) {
-            const b = procStackBounds() orelse return 0;
-            return b.high;
+            if (isMainThread()) {
+                const b = procStackBounds() orelse return 0;
+                return b.high;
+            }
         }
-        var attr: PthreadAttr = .{ ._opaque = @splat(0) };
-        if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return 0;
-        defer _ = pthread_attr_destroy(&attr);
-        var low_opt: ?*anyopaque = null;
-        var size: usize = 0;
-        if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return 0;
-        const low = @intFromPtr(low_opt orelse return 0);
-        return low + size;
+        const t = pthreadStackBounds() orelse return 0;
+        return t.high;
     } else if (comptime builtin.os.tag == .windows) {
         var low: usize = 0;
         var high: usize = 0;
@@ -439,4 +438,43 @@ test "nativeStackHigh: top-of-stack is above the current frame on supported host
     // And it must sit above `computeStackLimit`'s low-end limit.
     const limit = computeStackLimit(0);
     if (limit != disabled) try testing.expect(high > limit);
+}
+
+test "computeStackLimit and nativeStackHigh: a spawned thread gets its own stack's bounds (#533)" {
+    const here_limit = computeStackLimit(0);
+    if (here_limit == disabled) return;
+    const Probe = struct {
+        limit: usize = 0,
+        high: usize = 0,
+        frame: usize = 0,
+        fn run(p: *@This()) void {
+            p.frame = @frameAddress();
+            p.limit = computeStackLimit(0);
+            p.high = nativeStackHigh();
+        }
+    };
+    inline for (.{ 2 << 20, 64 << 20 }) |size| {
+        var p: Probe = .{};
+        const t = try std.Thread.spawn(.{ .stack_size = size }, Probe.run, .{&p});
+        t.join();
+        try testing.expect(p.limit != disabled);
+        try testing.expect(p.limit < p.frame and p.frame < p.high);
+        // The thread's own range: most of `size` below the entry frame, the
+        // top just above it. The main thread's would put both far away.
+        try testing.expect(p.frame - p.limit > size / 2);
+        try testing.expect(p.high - p.frame < 16 << 20);
+        try testing.expect(p.limit != here_limit);
+        const here_frame = @frameAddress();
+        try testing.expect(!(p.limit <= here_frame and here_frame < p.high));
+    }
+}
+
+test "computeStackLimit and nativeStackHigh: on non-glibc Linux the main thread keeps the [stack] + RLIMIT_STACK answer" {
+    if (comptime builtin.os.tag != .linux or builtin.abi.isGnu()) return;
+    if (!isMainThread()) return;
+    const b = procStackBounds() orelse return;
+    const rlimit = linuxStackRlimit() orelse return;
+    if (rlimit >= b.high) return;
+    try testing.expectEqual(b.high - rlimit, computeStackLimit(0));
+    try testing.expectEqual(b.high, nativeStackHigh());
 }
