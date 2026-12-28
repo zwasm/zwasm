@@ -321,6 +321,7 @@ fn setDeclineDiag(note: decline_note.Note, tail: []const u8) void {
         .out_of_reach => |r| diagnostic.setDiag(.instantiate, .binding_error, .unknown, "the JIT does not compile code that puts an instruction {d} bytes from its target: its {s} field reaches {d}{s}", .{ r.distance, note.op, r.reach, tail }),
         .v128_array_element => diagnostic.setDiag(.instantiate, .binding_error, .unknown, "the JIT does not compile `{s}` with a v128 element{s}", .{ note.op, tail }),
         .v128_exception_payload => diagnostic.setDiag(.instantiate, .binding_error, .unknown, "the JIT does not compile `{s}` with a v128 tag parameter{s}", .{ note.op, tail }),
+        .win64_v128_argument => diagnostic.setDiag(.instantiate, .binding_error, .unknown, "the JIT does not compile `{s}` with a v128 argument on Windows x64{s}", .{ note.op, tail }),
     }
 }
 

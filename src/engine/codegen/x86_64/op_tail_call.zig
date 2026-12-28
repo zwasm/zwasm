@@ -72,7 +72,19 @@ pub const tail_target_gpr: inst.Gpr = .r11;
 fn tailFrameCanCarry(callee_sig: zir.FuncType) bool {
     return op_call.computeCallOverflowBytes(callee_sig) == 0 and
         simdArgsFitRegisters(callee_sig) and
+        !hasWin64V128Arg(callee_sig) and
         callee_sig.results.len <= 2;
+}
+
+/// Does a v128 argument reach the callee by reference? On Win64 every one
+/// does (`abi.ArgCursor`'s `.win64_v128`): the register carries the address of
+/// a copy at `[RSP + scratch]`, in the same unreserved outgoing region as an
+/// overflow argument, so the teardown releases the copy before the callee
+/// reads it. Declined until the copy is forwarded somewhere that survives.
+fn hasWin64V128Arg(callee_sig: zir.FuncType) bool {
+    if (abi.current_cc != .win64) return false;
+    for (callee_sig.params) |p| if (p == .v128) return true;
+    return false;
 }
 
 /// Does every FP/SIMD argument reach the callee in a register? #424 review —
@@ -101,6 +113,8 @@ fn declineTailFrame(op: []const u8, callee_sig: zir.FuncType) ctx_mod.Error {
         decline_note.set(op, .{ .overflow_words = overflow / 8 });
     } else if (!simdArgsFitRegisters(callee_sig)) {
         decline_note.set(op, .{ .simd_args = simdArgCount(callee_sig) });
+    } else if (hasWin64V128Arg(callee_sig)) {
+        decline_note.set(op, .win64_v128_argument);
     } else {
         decline_note.set(op, .{ .memory_class_results = @intCast(callee_sig.results.len) });
     }

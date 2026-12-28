@@ -40,6 +40,10 @@ pub const Reason = union(enum) {
     /// the payload buffer carries 8-byte slots only
     /// (`jit_abi.payloadClass`). The interpreter runs it.
     v128_exception_payload,
+    /// A frame-consuming tail call with a v128 argument on Win64, which passes
+    /// it by reference to a copy in the frame the tail call releases
+    /// (`x86_64/op_tail_call.hasWin64V128Arg`).
+    win64_v128_argument,
 };
 
 pub const Note = struct {
