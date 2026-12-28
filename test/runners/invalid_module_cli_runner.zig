@@ -25,6 +25,8 @@ const fixtures = [_]Fixture{
     // function's typeidx past the type section): every lane still says why,
     // generically (PR #429 review).
     .{ .file = "func_type_oob.wasm", .reason = "decode/validate failed" },
+    // `struct.get $a` on a reference to another struct type `$b`.
+    .{ .file = "accessor_typeidx.wasm", .reason = "type mismatch" },
 };
 
 const Observed = struct { stderr: []u8, exit: u8 };
