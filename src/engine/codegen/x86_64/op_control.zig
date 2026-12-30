@@ -226,7 +226,7 @@ fn emitMergeMoves(
 /// D-097 / d-17: unified merge-MOV dispatcher (x86_64 counterpart
 /// of `arm64/op_control.zig:emitMergeMov`). See that file for the
 /// rationale; behaviour is identical modulo the per-arch encoder
-/// names (resolveXmm/MOVAPS for v128 reg-reg; xmmLoad/Def/Store
+/// names (xmmLoad/Def/StoreV128 + MOVAPS for v128; xmmLoad/Def/Store
 /// + MOVSD for FP scalar; gprLoad/Def/Store + 64-bit MOV for GPR).
 /// One move of an `emitMergeMoves` set; a null `src_vreg` reads the park
 /// register.
@@ -687,7 +687,7 @@ pub fn marshalReturnRegs(
                 }
                 const dst = xmm_result_regs[xmm_used];
                 xmm_used += 1;
-                const src_x = try gpr.resolveXmm(alloc, src_vreg);
+                const src_x = try gpr.xmmLoadSpilledV128(allocator, buf, alloc, spill_base_off, src_vreg, 0);
                 if (src_x != dst) try buf.appendSlice(allocator, inst.encMovapsXmmXmm(dst, src_x).slice());
             },
         }

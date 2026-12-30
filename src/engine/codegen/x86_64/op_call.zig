@@ -871,8 +871,7 @@ pub fn marshalCallArgs(
                 const dst = abi.current.arg_xmms[slot];
                 const src = switch (ty) {
                     .f32, .f64 => try gpr.xmmLoadSpilled(allocator, buf, alloc, spill_base_off, src_vreg, 0),
-                    // Spilled v128 vregs trip D-078 (c) via `resolveXmm`'s UnsupportedOp.
-                    .v128 => try gpr.resolveXmm(alloc, src_vreg),
+                    .v128 => try gpr.xmmLoadSpilledV128(allocator, buf, alloc, spill_base_off, src_vreg, 0),
                     .i32, .i64, .ref => unreachable,
                 };
                 if (src != dst) try buf.appendSlice(allocator, inst.encMovapsXmmXmm(dst, src).slice());
@@ -899,7 +898,7 @@ pub fn marshalCallArgs(
                         try buf.appendSlice(allocator, inst.encStoreXmmF64MemRSPDisp32(src, disp).slice());
                     },
                     .v128 => {
-                        const src = try gpr.resolveXmm(alloc, src_vreg);
+                        const src = try gpr.xmmLoadSpilledV128(allocator, buf, alloc, spill_base_off, src_vreg, 0);
                         try buf.appendSlice(allocator, inst.encStoreXmmV128MemRSPDisp32(src, disp).slice());
                     },
                 }
@@ -908,7 +907,7 @@ pub fn marshalCallArgs(
             // to the argument position (a register, or the stack through RAX).
             .win64_v128 => |w| {
                 const scratch: i32 = @intCast(w.scratch);
-                const src = try gpr.resolveXmm(alloc, src_vreg);
+                const src = try gpr.xmmLoadSpilledV128(allocator, buf, alloc, spill_base_off, src_vreg, 0);
                 try buf.appendSlice(allocator, inst.encStoreXmmV128MemRSPDisp32(src, scratch).slice());
                 switch (w.ptr) {
                     .gpr => |slot| moves.add(abi.current.arg_gprs[slot], .{ .lea_rsp = scratch }, .q),
@@ -1068,10 +1067,11 @@ pub fn captureCallResult(
                 } else {
                     const src = xmm_result_regs[xmm_used];
                     xmm_used += 1;
-                    const dst = try gpr.resolveXmm(alloc, result);
+                    const dst = try gpr.xmmDefSpilledV128(alloc, result, 0);
                     if (dst != src) {
                         try buf.appendSlice(allocator, inst.encMovapsXmmXmm(dst, src).slice());
                     }
+                    try gpr.xmmStoreSpilledV128(allocator, buf, alloc, spill_base_off, result, 0);
                 }
             },
         }

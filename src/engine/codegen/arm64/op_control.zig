@@ -214,7 +214,7 @@ pub fn marshalFunctionReturn(ctx: *EmitCtx) Error!void {
             .v128 => {
                 const dst: inst_neon.Vn = @intCast(n_fp);
                 n_fp += 1;
-                const src_vn = try gpr.resolveFp(ctx.alloc, src_vreg);
+                const src_vn = try gpr.qLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, src_vreg, 0);
                 if (src_vn != dst) {
                     try gpr.writeU32(ctx.allocator, ctx.buf, inst_neon.encMovV16B(dst, src_vn));
                 }
