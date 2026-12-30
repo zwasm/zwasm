@@ -112,7 +112,7 @@ pub fn emitGlobalGet(
         .i64, .ref => try emitI64GlobalGet(allocator, buf, alloc, pushed_vregs, next_vreg, spill_base_off, idx, shape.byte_off),
         .f32 => try emitFpGlobalGet(allocator, buf, alloc, pushed_vregs, next_vreg, spill_base_off, idx, shape.byte_off, .f32),
         .f64 => try emitFpGlobalGet(allocator, buf, alloc, pushed_vregs, next_vreg, spill_base_off, idx, shape.byte_off, .f64),
-        .v128 => try emitV128GlobalGet(allocator, buf, alloc, pushed_vregs, next_vreg, idx, shape.byte_off),
+        .v128 => try emitV128GlobalGet(allocator, buf, alloc, pushed_vregs, next_vreg, spill_base_off, idx, shape.byte_off),
     }
 }
 
@@ -132,7 +132,7 @@ pub fn emitGlobalSet(
         .i64, .ref => try emitI64GlobalSet(allocator, buf, alloc, pushed_vregs, spill_base_off, idx, shape.byte_off),
         .f32 => try emitFpGlobalSet(allocator, buf, alloc, pushed_vregs, spill_base_off, idx, shape.byte_off, .f32),
         .f64 => try emitFpGlobalSet(allocator, buf, alloc, pushed_vregs, spill_base_off, idx, shape.byte_off, .f64),
-        .v128 => try emitV128GlobalSet(allocator, buf, alloc, pushed_vregs, idx, shape.byte_off),
+        .v128 => try emitV128GlobalSet(allocator, buf, alloc, pushed_vregs, spill_base_off, idx, shape.byte_off),
     }
 }
 
@@ -276,12 +276,14 @@ fn emitFpGlobalSet(
 /// v128 lowering (ADR-0052 §3):
 ///   MOV RAX, [R15 + globals_base_off]   ; reload globals_base ptr
 ///   MOVUPS XMM<dst>, [RAX + byte_off]   ; 16-byte load
+///   (a spilled dst loads into XMM14, then MOVUPS to its spill slot)
 fn emitV128GlobalGet(
     allocator: Allocator,
     buf: *std.ArrayList(u8),
     alloc: regalloc.Allocation,
     pushed_vregs: *std.ArrayList(u32),
     next_vreg: *u32,
+    spill_base_off: u32,
     idx: u32,
     byte_off: u32,
 ) Error!void {
@@ -289,11 +291,12 @@ fn emitV128GlobalGet(
     const result_v = next_vreg.*;
     next_vreg.* += 1;
     if (result_v >= alloc.slots.len) return Error.SlotOverflow;
-    const dst_xmm = try gpr.resolveXmm(alloc, result_v);
+    const dst_xmm = try gpr.xmmDefSpilledV128(alloc, result_v, 0);
     const disp: i32 = @intCast(byte_off);
 
     try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, abi.runtime_ptr_save_gpr, jit_abi.globals_base_off).slice());
     try buf.appendSlice(allocator, inst.encMovupsXmmMemBaseDisp32(false, dst_xmm, .rax, disp).slice());
+    try gpr.xmmStoreSpilledV128(allocator, buf, alloc, spill_base_off, result_v, 0);
     try pushed_vregs.append(allocator, result_v);
 }
 
@@ -305,13 +308,14 @@ fn emitV128GlobalSet(
     buf: *std.ArrayList(u8),
     alloc: regalloc.Allocation,
     pushed_vregs: *std.ArrayList(u32),
+    spill_base_off: u32,
     idx: u32,
     byte_off: u32,
 ) Error!void {
     if (idx > 0x0FFF_FFFF) return Error.SlotOverflow;
     if (pushed_vregs.items.len < 1) return Error.AllocationMissing;
     const src_v = pushed_vregs.pop().?;
-    const src_xmm = try gpr.resolveXmm(alloc, src_v);
+    const src_xmm = try gpr.xmmLoadSpilledV128(allocator, buf, alloc, spill_base_off, src_v, 0);
     const disp: i32 = @intCast(byte_off);
 
     try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, abi.runtime_ptr_save_gpr, jit_abi.globals_base_off).slice());
