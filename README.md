@@ -67,14 +67,32 @@ zwasm is built and tested on these host targets:
 
 | Platform | Arch    | Notes                                           |
 |----------|---------|-------------------------------------------------|
-| macOS    | aarch64 | primary development target                      |
+| macOS    | aarch64 | native, spec + test gate                        |
 | Linux    | x86_64  | native, spec + full test gate                   |
 | Linux    | aarch64 | native, spec + core test gate                   |
 | Windows  | x86_64  | native, MSVC ABI                                |
 
-Each release is verified on native macOS-aarch64, Linux-x86_64,
-Linux-aarch64 and Windows-x86_64 hosts. Windows ARM64 and other targets are
-out of scope for now (demand-driven).
+CI runs the test suites natively on all four for every code change, with some
+tests skipped on Windows. The
+release binaries are built ReleaseSafe on one Linux runner, cross-compiled for
+each target; the Linux binaries link musl, where CI runs the full suites on
+glibc and the unit tests on x86_64 musl only. Windows ARM64 and other targets
+are out of scope for now (demand-driven).
+
+### Security tiers
+
+The tables in this README say what runs. How a vulnerability is handled depends
+on its [security tier](.github/SECURITY.md#security-tiers) (not the `-Dwasi`
+tiers). Tier 1 has release deadlines and advisories; tier 2 is fixed in order
+of severity, with neither promised:
+
+| Tier | Covers |
+|------|--------|
+| 1 | Linux x86_64 / aarch64, interpreter and JIT, including the released Linux binaries: Wasm 1.0 / 2.0; of Wasm 3.0, exception handling, tail calls, memory64, multi-memory, extended-const and relaxed SIMD; WASI 0.1. Any breach of a WASI grant on Linux |
+| 2 | GC and typed function references, threads, the component model with WASI 0.2 / 0.3, `zwasm serve`, AOT, macOS aarch64, Windows x86_64 |
+
+Build options and the exact rules are in
+[SECURITY.md](.github/SECURITY.md#security-tiers). CI tests both tiers.
 
 ## Coverage
 
@@ -84,7 +102,7 @@ out of scope for now (demand-driven).
 |-----------------------------------------------------------------------------------------------------------------|---------|----------------------------------------------------------|
 | Wasm 1.0                                                                                                        | ✅ 100% | spec testsuite green on the 3-OS CI matrix                |
 | Wasm 2.0 (multi-value, SIMD-128, bulk-memory, reference-types, non-trapping FP→int, sign-ext, mutable globals) | ✅ 100% | `skip-impl == 0`; bit-identical across hosts             |
-| Wasm 3.0 (GC, EH, tail-call, memory64, multi-memory, typed func refs, extended-const, relaxed-simd, custom annotations) | ✅ 100% | all 9 proposals, on the 3-OS CI matrix: the interpreter and JIT lanes are green (extended-const: unit-tested, no corpus lane; an imported global inside offset arithmetic is refused, #687) |
+| Wasm 3.0 (GC, EH, tail-call, memory64, multi-memory, typed func refs, extended-const, relaxed-simd, custom annotations) | ✅ 100% | all 9 proposals, on the 3-OS CI matrix: the interpreter and JIT lanes are green (EH is the `try_table` form; the legacy `try` / `catch` form is not supported; extended-const: unit-tested, no corpus lane; an imported global inside offset arithmetic is refused, #687) |
 
 ### WASI
 
@@ -108,9 +126,9 @@ executes SIMD-128 (the interpreter does not).
 | JIT — x86_64 Win64 (MSVC ABI)       | ✅ functional |
 | AOT — `.cwasm` compile + load + run | ✅ functional |
 
-The GC-on-JIT path is memory-safe: a conservative native-stack-scan
-collector roots live references across collections, verified by an
-adversarial use-after-free test on aarch64 + x86_64.
+On the JIT, the GC finds live references by scanning the native stack
+conservatively. An adversarial use-after-free test exercises this on aarch64
+and x86_64.
 
 ## CLI
 
