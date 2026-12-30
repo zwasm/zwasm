@@ -391,6 +391,7 @@ test {
     _ = @import("engine/runner_export_lookup_test.zig");
     _ = @import("engine/runner_trap_test.zig");
     _ = @import("engine/runner_const_expr_test.zig");
+    _ = @import("engine/runner_canonical_depth_test.zig");
     _ = @import("engine/runner_tail_call_test.zig");
     _ = @import("engine/runner_eh_payload_test.zig");
     _ = @import("ir/analysis/loop_info.zig");

@@ -59,6 +59,85 @@ pub fn referenceDepth(types: *const sections.Types, start: u32, end: u32, depths
     return d.depth;
 }
 
+/// Wasm 3.0 §3.3 (type equivalence) — `ids[i]` = the smallest index iso-recursively
+/// equal to `i` (ADR-0126), so two types share an id exactly when they are
+/// interchangeable, across rec-group boundaries, and rec-group-distinct look-alikes
+/// stay apart. A group's key names each earlier type by its id
+/// (`appendGroupKey`), so equal keys mean equal groups. Groups are
+/// taken in order of `referenceDepth`, which equal groups share and
+/// which puts every type a key names in a shallower group; the groups of one depth
+/// are sorted by key, and the first group of each run of equal keys gives its
+/// indices to the rest. No hashing, so no input degrades it: O(K log n) for keys
+/// of K bytes over n groups.
+pub fn fillCanonicalIds(alloc: Allocator, types: *const sections.Types, ids: []u32) Allocator.Error!void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n: u32 = @intCast(ids.len);
+    @memset(ids, no_id);
+    const depths = try a.alloc(u32, n);
+
+    const Group = struct { start: u32, end: u32, depth: u32, key_off: usize = 0, key_len: usize = 0 };
+    var groups: std.ArrayList(Group) = .empty;
+    var max_depth: u32 = 0;
+    var start: u32 = 0;
+    while (start < n) {
+        const end = @min(groupEnd(types, start), n);
+        const d = referenceDepth(types, start, end, depths[0..start]);
+        @memset(depths[start..end], d);
+        try groups.append(a, .{ .start = start, .end = end, .depth = d });
+        max_depth = @max(max_depth, d);
+        start = end;
+    }
+
+    // The groups bucketed by depth, each bucket in index order.
+    const bounds = try a.alloc(u32, max_depth + 2);
+    @memset(bounds, 0);
+    for (groups.items) |g| bounds[g.depth + 1] += 1;
+    for (1..bounds.len) |i| bounds[i] += bounds[i - 1];
+    const order = try a.alloc(u32, groups.items.len);
+    const next = try a.dupe(u32, bounds[0 .. max_depth + 1]);
+    for (groups.items, 0..) |g, gi| {
+        order[next[g.depth]] = @intCast(gi);
+        next[g.depth] += 1;
+    }
+
+    var keys: std.ArrayList(u8) = .empty;
+    const ByKey = struct {
+        groups: []const Group,
+        keys: []const u8,
+        fn key(c: @This(), gi: u32) []const u8 {
+            const g = c.groups[gi];
+            return c.keys[g.key_off..][0..g.key_len];
+        }
+        fn lessThan(c: @This(), x: u32, y: u32) bool {
+            return switch (std.mem.order(u8, c.key(x), c.key(y))) {
+                .lt => true,
+                .gt => false,
+                .eq => c.groups[x].start < c.groups[y].start,
+            };
+        }
+    };
+    for (0..max_depth + 1) |d| {
+        const bucket = order[bounds[d]..bounds[d + 1]];
+        keys.clearRetainingCapacity();
+        for (bucket) |gi| {
+            const g = &groups.items[gi];
+            g.key_off = keys.items.len;
+            try appendGroupKey(&keys, a, types, g.start, g.end, ids[0..g.start]);
+            g.key_len = keys.items.len - g.key_off;
+        }
+        const ctx: ByKey = .{ .groups = groups.items, .keys = keys.items };
+        std.sort.pdq(u32, bucket, ctx, ByKey.lessThan);
+        var first: u32 = 0;
+        for (bucket, 0..) |gi, k| {
+            const g = groups.items[gi];
+            if (k == 0 or !std.mem.eql(u8, ctx.key(bucket[k - 1]), ctx.key(gi))) first = g.start;
+            for (g.start..g.end) |i| ids[i] = first + @as(u32, @intCast(i - g.start));
+        }
+    }
+}
+
 /// Hand `v` each byte, int and type reference of the key of `[start, end)`, in
 /// key order: the one definition of what a group's key holds.
 fn walkGroup(types: *const sections.Types, start: u32, end: u32, v: anytype) VisitError(@TypeOf(v))!void {
