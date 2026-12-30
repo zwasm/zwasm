@@ -8,8 +8,13 @@ we treat as a security vulnerability. To report one, follow
 
 In scope: the released `zwasm` CLI binaries, and `libzwasm` (the C API in
 `include/` and the Zig API) built from a release tag with the default build
-options, or with `-Dwasi=p2`, on the targets we publish. Out of scope: other
-build options, and the development tooling under `.dev/` and `scripts/`.
+options, or with `-Dwasi=p2` or `-Dcompiler-rt=true`, in Debug or ReleaseSafe,
+on the targets we publish. Out of scope: other build options (ReleaseFast among
+them), and the development tooling under `.dev/` and `scripts/`.
+
+Everything below applies to all of that scope. The
+[security tier](../.github/SECURITY.md#security-tiers) a breach falls in decides
+only how its fix is scheduled and announced.
 
 ## Maturity
 
@@ -133,9 +138,10 @@ sorts a report with three questions:
    host acts on, undefined behaviour, a process abort, or a set limit that does
    not hold?
 
-Three yeses make a vulnerability. One no makes it a bug. The goal that was
-breached decides how soon the fix is released and whether an advisory is
-published ([SECURITY.md](../.github/SECURITY.md#when-a-fix-is-released)). In
+Three yeses make a vulnerability. One no makes it a bug. Its tier, and in
+tier 1 the goal that was breached, decide how soon the fix is released and
+whether an advisory is published
+([SECURITY.md](../.github/SECURITY.md#security-tiers)). In
 particular:
 
 - An uncaught out-of-bounds memory or table access, or a guest leaving the
