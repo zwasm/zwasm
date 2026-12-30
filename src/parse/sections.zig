@@ -21,6 +21,7 @@ const build_options = @import("build_options");
 const leb128 = @import("../support/leb128.zig");
 const zir = @import("../ir/zir.zig");
 const init_expr = @import("init_expr.zig");
+const type_registry = @import("../runtime/type_registry.zig");
 
 const Allocator = std.mem.Allocator;
 const ValType = zir.ValType;
@@ -171,6 +172,11 @@ pub const Types = struct {
     /// non-decoded `Types` literals; `canonicalEqual` then treats each
     /// index as its own singleton group.
     rec_span: []const [2]u32 = &.{},
+    /// Parallel to `items`; the smallest index iso-recursively equal to each
+    /// type (`type_registry.fillCanonicalIds`), filled by `decodeTypes`.
+    /// `canonicalEqual` compares these when present; default `&.{}` for the
+    /// non-decoded `Types` literals.
+    canonical_ids: []const u32 = &.{},
 
     pub fn deinit(self: *Types) void {
         self.arena.deinit();
@@ -193,13 +199,19 @@ fn groupSpan(types: *const Types, i: u32) [2]u32 {
 /// e.g., `(rec $f (struct (field (ref $f))))` (self-recursive) from
 /// `(rec $g (struct (field (ref $other))))` (external ref) even when the
 /// comptypes look identical by index. Used by `validator` (the
-/// concrete→concrete subtype OR-arm); `feature/gc/type_info`'s
-/// `fillCanonicalIds` computes the same equivalence in one pass for the
-/// runtime and is tested against this function. Well-founded:
-/// inter-group recursion strictly descends to earlier (lower-index)
-/// groups. The depth guard answers "not equal" for references that nest
-/// more than 64 groups deep, where the one-pass ids answer "equal".
+/// concrete→concrete subtype OR-arm). `type_registry.fillCanonicalIds`
+/// computes the same equivalence in one pass; a decoded `Types` carries
+/// those ids and this function compares them, at any nesting depth.
+/// Without ids (a `Types` literal) it compares pairwise, which the one-pass
+/// ids are tested against: well-founded, as inter-group recursion strictly
+/// descends to earlier (lower-index) groups, but its depth guard answers
+/// "not equal" for references that nest more than 64 groups deep.
 pub fn canonicalEqual(types: *const Types, a: u32, b: u32) bool {
+    if (types.canonical_ids.len == types.kinds.len) {
+        if (a == b) return true;
+        if (a >= types.kinds.len or b >= types.kinds.len) return false;
+        return types.canonical_ids[a] == types.canonical_ids[b];
+    }
     return canonicalEqualRec(types, a, b, 0);
 }
 
@@ -562,7 +574,9 @@ pub fn decodeTypes(parent_alloc: Allocator, body: []const u8) Error!Types {
     }
 
     if (pos != body.len) return Error.TrailingBytes;
-    return .{
+    // Allocated before `arena` is copied into the result, which owns it from then on.
+    const ids = try alloc.alloc(u32, items.items.len);
+    var types: Types = .{
         .arena = arena,
         .items = items.items,
         .kinds = kinds.items,
@@ -572,6 +586,9 @@ pub fn decodeTypes(parent_alloc: Allocator, body: []const u8) Error!Types {
         .finals = finals.items,
         .rec_span = rec_span.items,
     };
+    try type_registry.fillCanonicalIds(parent_alloc, &types, ids);
+    types.canonical_ids = ids;
+    return types;
 }
 
 /// Decode the body of a function section (`SectionId.function`):

@@ -140,7 +140,7 @@ pub const GcTypeInfos = struct {
     struct_infos: []?StructInfo,
     array_infos: []?ArrayInfo,
     /// Canonical id per type: the smallest index iso-recursively equal to it
-    /// (Wasm 3.0 §3.3, ADR-0126), as `fillCanonicalIds` computes it. Two types
+    /// (Wasm 3.0 §3.3, ADR-0126), as `type_registry.fillCanonicalIds` computes it. Two types
     /// share an id exactly when they are equal. Consulted by
     /// `concreteReachesGti` so `ref.test` on an equal type matches.
     canonical_ids: []const u64,
@@ -262,7 +262,10 @@ pub fn materialiseGcTypes(alloc: Allocator, types: sections.Types) Error!GcTypeI
     }
 
     const canonical_ids = try alloc.alloc(u64, n);
-    try fillCanonicalIds(alloc, &types, canonical_ids);
+    const ids32 = try alloc.alloc(u32, n);
+    defer alloc.free(ids32);
+    try type_registry.fillCanonicalIds(alloc, &types, ids32);
+    for (canonical_ids, ids32) |*dst, src| dst.* = src;
 
     return .{
         .entries = entries,
@@ -270,87 +273,6 @@ pub fn materialiseGcTypes(alloc: Allocator, types: sections.Types) Error!GcTypeI
         .array_infos = array_infos,
         .canonical_ids = canonical_ids,
     };
-}
-
-/// Wasm 3.0 §3.3 (type equivalence) — `ids[i]` = the smallest index iso-recursively
-/// equal to `i` (ADR-0126), so two types share an id exactly when they are
-/// interchangeable, across rec-group boundaries, and rec-group-distinct look-alikes
-/// stay apart. A group's key names each earlier type by its id
-/// (`type_registry.appendGroupKey`), so equal keys mean equal groups. Groups are
-/// taken in order of `type_registry.referenceDepth`, which equal groups share and
-/// which puts every type a key names in a shallower group; the groups of one depth
-/// are sorted by key, and the first group of each run of equal keys gives its
-/// indices to the rest. No hashing, so no input degrades it: O(K log n) for keys
-/// of K bytes over n groups.
-fn fillCanonicalIds(alloc: Allocator, types: *const sections.Types, ids: []u64) Allocator.Error!void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const n: u32 = @intCast(ids.len);
-    const ids32 = try a.alloc(u32, n);
-    @memset(ids32, type_registry.no_id);
-    const depths = try a.alloc(u32, n);
-
-    const Group = struct { start: u32, end: u32, depth: u32, key_off: usize = 0, key_len: usize = 0 };
-    var groups: std.ArrayList(Group) = .empty;
-    var max_depth: u32 = 0;
-    var start: u32 = 0;
-    while (start < n) {
-        const end = @min(type_registry.groupEnd(types, start), n);
-        const d = type_registry.referenceDepth(types, start, end, depths[0..start]);
-        @memset(depths[start..end], d);
-        try groups.append(a, .{ .start = start, .end = end, .depth = d });
-        max_depth = @max(max_depth, d);
-        start = end;
-    }
-
-    // The groups bucketed by depth, each bucket in index order.
-    const bounds = try a.alloc(u32, max_depth + 2);
-    @memset(bounds, 0);
-    for (groups.items) |g| bounds[g.depth + 1] += 1;
-    for (1..bounds.len) |i| bounds[i] += bounds[i - 1];
-    const order = try a.alloc(u32, groups.items.len);
-    const next = try a.dupe(u32, bounds[0 .. max_depth + 1]);
-    for (groups.items, 0..) |g, gi| {
-        order[next[g.depth]] = @intCast(gi);
-        next[g.depth] += 1;
-    }
-
-    var keys: std.ArrayList(u8) = .empty;
-    const ByKey = struct {
-        groups: []const Group,
-        keys: []const u8,
-        fn key(c: @This(), gi: u32) []const u8 {
-            const g = c.groups[gi];
-            return c.keys[g.key_off..][0..g.key_len];
-        }
-        fn lessThan(c: @This(), x: u32, y: u32) bool {
-            return switch (std.mem.order(u8, c.key(x), c.key(y))) {
-                .lt => true,
-                .gt => false,
-                .eq => c.groups[x].start < c.groups[y].start,
-            };
-        }
-    };
-    for (0..max_depth + 1) |d| {
-        const bucket = order[bounds[d]..bounds[d + 1]];
-        keys.clearRetainingCapacity();
-        for (bucket) |gi| {
-            const g = &groups.items[gi];
-            g.key_off = keys.items.len;
-            try type_registry.appendGroupKey(&keys, a, types, g.start, g.end, ids32[0..g.start]);
-            g.key_len = keys.items.len - g.key_off;
-        }
-        const ctx: ByKey = .{ .groups = groups.items, .keys = keys.items };
-        std.sort.pdq(u32, bucket, ctx, ByKey.lessThan);
-        var first: u32 = 0;
-        for (bucket, 0..) |gi, k| {
-            const g = groups.items[gi];
-            if (k == 0 or !std.mem.eql(u8, ctx.key(bucket[k - 1]), ctx.key(gi))) first = g.start;
-            for (g.start..g.end) |i| ids32[i] = first + @as(u32, @intCast(i - g.start));
-        }
-    }
-    for (ids, ids32) |*dst, src| dst.* = src;
 }
 
 // ============================================================
@@ -508,13 +430,15 @@ test "FieldInfo + TypeInfo extern alignment stays stable" {
 }
 
 /// `canonical_ids` as the pairwise compare defines it: for each type, the
-/// first earlier type `sections.canonicalEqual` calls equal. Exact for the
-/// small sections the tests below generate (references nest far less than
-/// its depth guard).
+/// first earlier type `sections.canonicalEqual` calls equal with the decoded
+/// ids taken away, so it compares pairwise. Exact for the small sections the
+/// tests below generate (references nest far less than its depth guard).
 fn pairwiseCanonicalIds(types: *const sections.Types, out: []u64) void {
+    var pairwise = types.*;
+    pairwise.canonical_ids = &.{};
     for (out, 0..) |*o, i| {
         var rep: u32 = @intCast(i);
-        for (0..i) |j| if (sections.canonicalEqual(types, @intCast(j), @intCast(i))) {
+        for (0..i) |j| if (sections.canonicalEqual(&pairwise, @intCast(j), @intCast(i))) {
             rep = @intCast(j);
             break;
         };
