@@ -1,6 +1,6 @@
 # 0066 — Per-import bridge thunks for cross-module function-import dispatch
 
-- **Status**: Closed (implemented; amended 2026-05-17 §A1 + 2026-05-18 §A2 — bridge thunk shape extended to save caller's full pinned reserved-invariant cohort: §A1 added X19 / R15 per D-142 fix (A); §A2 extended arm64 to X19 + X24..X28 per D-144 fix; x86_64 unchanged at R15 per ADR-0026's single-pin design. See Amendments §A1 + §A2 below.)
+- **Status**: Closed (implemented; amended 2026-05-17 §A1 + 2026-05-18 §A2 — bridge thunk shape extended to save caller's full pinned reserved-invariant cohort: §A1 added X19 / R15 per D-142 fix (A); §A2 extended arm64 to X19 + X24..X28 per D-144 fix; x86_64 unchanged at R15 per ADR-0026's single-pin design. See Amendments §A1 + §A2 below. Amended 2026-12 §A3: the thunk also gives the callee the caller's `stack_limit`, and the x86_64 tail paths put the caller's runtime back in R15 before reaching a thunk.)
 - **Date**: 2026-05-17
 - **Author**: zwasm v2 maintainer (Phase 9 §9.9-III Cat III work)
 - **Tags**: phase-9, cat-iii, cross-module, host-imports, jit, abi, instance, store, dispatch, thunks, callee-saved, aapcs64
@@ -628,6 +628,33 @@ sibling set.
   `reserved_invariant_gprs` — single source of truth for the
   pinned-cohort list (the §A2 fix is a 1-to-1 mirror).
 
+## Amendment §A3 (2026-12) — the thunk gives the callee the caller's stack limit (GHSA-4gwq-26wx-5jh2)
+
+The thunk is a JIT entry into another instance's runtime. The callee's
+prologue probe (ADR-0105 D2) reads the CALLEE's `JitRuntime.stack_limit`,
+and only a host entry writes that field (`entry.zig:beginJitEntry`). A
+callee that the host had not entered on this thread therefore ran without a
+limit, or under a limit written for another thread.
+
+- The thunk now copies the caller's `stack_limit` into the callee's runtime
+  on the way in, next to the clear of the callee's trap fields (#381):
+  x86_64 `MOV R10, [R15+off]; MOV [rt+off], R10` (126 → 140 bytes); arm64
+  `LDR X17, [X19, #off]; STR X17, [X0, #off]` (168 → 176 bytes). The sizes
+  before are the shape after #381 and #390 (signature-carrying thunk), which
+  this ADR does not record: the byte layout is in the module comment of each
+  `thunk.zig`.
+- The caller's limit was written for the current thread, either by
+  `beginJitEntry` or by the thunk that called the caller. So a chain of
+  thunks keeps a limit valid for the running thread.
+- On x86_64, `return_call_indirect` and `return_call_ref` put the caller's
+  runtime back in R15 after the frame teardown and before the jump, so a
+  thunk reached by a tail call from the frame the host entered reads the
+  caller's runtime, not the runtime the host entry had left in R15.
+- Generated function code changes only by that one move on the two x86_64
+  tail paths. `.cwasm` stores no thunk: thunks are emitted at link and load
+  (`setup.zig`).
+- The facade contract (`shared/thunk.zig`) has a bullet for this.
+
 ## References
 
 - ROADMAP §9.9-III (Cat III absorption per ADR-0065)
@@ -672,3 +699,4 @@ sibling set.
 | 2026-05-17 | `b0f3ec4f` | Initial accepted version (Phase 9 §9.9-III (c)-2 design).                                                                  |
 | 2026-05-17 | `4e7a4646` | Amendment §A1 — bridge thunk shape extended to save caller's pinned callee-saved reg (X19 on arm64, R15 on x86_64) per D-142 fix (A). Tail-call shape rescinded for cross-module dispatch; same-module call paths unchanged. |
 | 2026-05-18 | `6dd40adef`   | Amendment §A2 — arm64 bridge thunk extended from §A1's X19-only save to the full reserved-invariant cohort (X19 + X24..X28; thunk 56 → 96 bytes) per D-144 fix. x86_64 unchanged (R15 is the only pinned invariant per ADR-0026; other invariants reload from `[R15+off]` at use). Paired infra: `JitRuntime.trap_kind` field + per-fixup-class arm64 trap stubs (`kind=1` generic / `kind=2` cind bounds / `kind=3` cind sig) — permanent diagnostic infra enabling the §A1 → §A2 root-cause localisation. |
+| 2026-12-30 | `f29690fe8` | Amendment §A3 — the thunk copies the caller's `stack_limit` into the callee's runtime (x86_64 126 → 140, arm64 168 → 176 bytes), and the x86_64 tail paths put the caller's runtime back in R15; GHSA-4gwq-26wx-5jh2. |

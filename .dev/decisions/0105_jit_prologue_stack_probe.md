@@ -289,6 +289,7 @@ when D-162 closes + all 3 hosts PASS `assert_exhaustion` fixtures.
 | 2026-05-24 | `b160206b` | **Status: Accepted → Closed (implemented)**. D-162 closed via cycles 1-3 implementation (stack-limit query + JIT-prologue compare-and-trap). SKIP-WIN64-EXHAUSTION arm removed from spec_assert_runner_base.zig; `check_phase9_close_invariants.sh` invariant I1a passes at 18/18. Per Phase C ADR canonical pass (§9.12-I). |
 | 2026-06-08 | (pending) | **Linux query made musl-portable** per ADR-0178 (cljw v1 handoff §A1). The glibc `pthread_getattr_np` path is now `comptime`-gated behind `builtin.abi.isGnu()`; musl/other Linux derives the main-thread limit from `/proc/self/maps` top minus `RLIMIT_STACK` (the glibc/sanitizer method) via `std.os.linux.*`. Sentinel-disabled on non-main musl threads / unbounded rlimit. glibc / Mac / Windows paths unchanged. |
 | 2026-12-20 | (pending) | **Non-main musl threads query their own bounds** per the ADR-0178 amendment (#533): `pthread_getattr_np`, as on glibc. The main thread keeps `/proc/self/maps` top minus `RLIMIT_STACK`. |
+| 2026-12-30 | `f29690fe8` | Amendment (GHSA-4gwq-26wx-5jh2): D1's writers are the host entry and the bridge thunk; the thunk copies the caller's limit. |
 
 ## Amendment — 2026-10 (#495)
 
@@ -309,3 +310,18 @@ of trapping.
   `stack_limit.LEAF_FRAME_MAX` (8 KiB, half the smallest headroom): the
   caller's probe leaves the headroom below the caller's frame. A larger frame
   takes R15 for the probe. arm64 probes every function.
+
+## Amendment — 2026-12 (GHSA-4gwq-26wx-5jh2)
+
+D1 said the limit is set at instantiation. It is written on every host entry
+into JIT code (`entry.zig:beginJitEntry`) for the thread that enters, and
+the probe reads the limit of the instance whose code is running. A
+cross-instance call does not go through a host entry, so the callee ran with
+no limit, or with one written for another thread.
+
+- **D1: who writes `stack_limit`.** Every host entry writes it for the
+  instance it enters. Every bridge thunk (ADR-0066 §A3) copies the caller's
+  into the callee's. No other path enters an instance's JIT code: a funcref
+  from another instance runs on the caller's runtime (#536).
+- The per-entry cost of the host-entry write is #737's subject and is not
+  changed here.

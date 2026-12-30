@@ -102,6 +102,15 @@ the exe and a statically linked C embedder link for `x86_64-linux-musl` and
 `aarch64-linux-musl`, including with `-mcpu baseline`. `libzwasm.a` leaves the
 symbol unresolved, so on musl the embedder's libc provides it.
 
+## Amendment (2026-12, GHSA-4vfq-8p28-37j8)
+
+The Decision's "both consumers already handle that sentinel" did not hold. The `[stack]` line
+was read from at most 64 KiB of `/proc/self/maps`, so a process with more mappings got the
+sentinel on the main thread. There the GC lost the only roots JIT frames have, and the JIT
+probe never fired. The listing is now read to its end, and each thread reads the main
+thread's top once and keeps it in a thread-local. A collection whose native-stack scan has no stack top frees nothing
+(`mark_incomplete`, ADR-0147): where the top is never known, the GC heap grows to its cap.
+
 ## References
 
 - ROADMAP §4 (Zone 0 platform), §14 (no unconscious libc fanout)
