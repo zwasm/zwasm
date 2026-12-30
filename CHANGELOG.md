@@ -10,6 +10,277 @@ SemVer compatibility guarantees start at the first stable `v2.0.0` tag.
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-30
+
+### Added
+
+- **The Zig API can attach a debugger to the interpreter, in a build with
+  `-Ddebugger`** (#452, ADR-0240). `Engine.attachDebugger` takes a callback
+  called before each instruction and one called on a trap; while either runs,
+  the guest is stopped and the callback reads frames, locals, operands, memory,
+  globals and module bytes across instances. `.abort` ends the call with
+  `error.Interrupted`. JIT-backed instances are not seen. In such a build an
+  interpreter instance keeps its module's bytes until its Store is deleted. The
+  option is off by default, and the default build is unchanged.
+
+- **`Host.network_check` decides which addresses a component's network calls reach**
+  (#712). A callback on the Zig API's `wasi.Host`, asked with the use and the address
+  or name after `allow_network` grants a call. TCP bind, listen, connect, accept, name
+  lookup and HTTP requests ask it; while one is set, UDP is refused. The name a
+  check is asked about is the guest's name lower-cased, without a trailing dot; the
+  lookup uses the same lower-cased name with the guest's trailing dot kept.
+
+### Changed
+
+- **An HTTP request is checked against the network grant again when it is
+  sent** (#652). A Zig embedder that clears `Host.allow_network` after a
+  component handed a request to the host now sees it refused with
+  `HTTP-request-denied`, at 0.2 `future-incoming-response.get` or the 0.3
+  send's result, where it went out before. The CLI sets the grant once.
+
+- **The `zwasm` CLI no longer carries std's TLS client** (#836). The outgoing
+  `wasi:http` client sends `http` only, so the code was never reached. The
+  stripped ReleaseSmall binary on x86_64 Linux is 11.5% smaller (2.36 MB to
+  2.09 MB). A Zig embedder sets `http_disable_tls` in its own root file.
+
+- **An outgoing HTTP request tries the host's addresses one at a time** (#712).
+  zwasm looks up the authority itself and connects to its addresses in the
+  resolver's order, allowing each but the last 2 s, where it raced them all, and
+  skips an address `wasi:sockets` refuses for a connect: a name that resolves only
+  to `0.0.0.0` fails. A host whose first address does not answer costs up to 2 s.
+
+- **Modules whose supertype chains are deeper than 63 are refused**
+  (ADR-0241). The core spec leaves the limit to the implementation; 63 is the
+  limit wasmparser and the JS API set. Validation and the `.cwasm` load apply
+  it.
+
+- **0.3 `tcp-socket.bind` binds without listening** (#712). The socket starts
+  listening at `listen`, as WASI specifies; until then no connection to it is
+  established. A second `bind` to the same address can now succeed on Linux,
+  and `address-in-use` then comes from `listen` or `connect`. `connect` from a
+  bound socket uses that socket instead of rebinding its port.
+
+### Removed
+
+- **`runtime.Runtime.trace_cb` / `trace_ctx`, `runtime.TraceEvent` and
+  `runtime.TraceCallback` are removed** (#452). Nothing in zwasm set the
+  callback; the interpreter now has one copy of its loop, with no trace test on
+  entry, and `interp.dispatch.step` runs one handler and reports nothing. These
+  are in the `runtime` namespace, outside SemVer.
+
+### Fixed
+
+- **On musl and other non-glibc Linux, a call from a thread other than the main
+  one gets that thread's own stack limit** (#533). Every such call trapped
+  `call stack exhausted` on the interpreter and the JIT. On musl, `libzwasm.a`
+  now takes `pthread_getattr_np` from the embedder's libc.
+
+- **The interpreter does no trace work per instruction** (#680). The loop read
+  the frame's pc and checked `trace_cb` on every instruction; on x86_64 (Zen 3,
+  ReleaseFast) six shootout fixtures now execute 16–24% fewer instructions.
+
+- **The interpreter's native-stack limit is the calling thread's, computed
+  once per thread** (#695). It was cached on the runtime from the first
+  caller, so a call from another thread was checked against the wrong stack:
+  it trapped `CallStackExhausted` at once, or was not checked at all.
+
+- **Unreachable code after a reference instruction is typed as the spec
+  requires** (#753). After an `unreachable`, `ref.cast`, `ref.as_non_null` and
+  `br_on_null` were followed by a value of any type, and `br_on_non_null` took
+  a label whose last type is not a reference. A cast now gives its target type,
+  the others a reference.
+
+- **JIT SIMD constants are 16-byte aligned in memory for every function**
+  (#788). The linker packed function bodies back to back, so a constant pool
+  padded to 16 bytes inside its own function landed misaligned in the code
+  block for every function after the first. The linker now starts each body
+  on a 16-byte boundary. `.cwasm` files from earlier builds (`v0.5`) are
+  refused and need recompiling.
+
+- **A by-name `Instance.invoke` on a JIT instance resolves the export from the
+  compiled table, not by re-parsing the module per call** (#792). Each call
+  walked the section list and decoded the export section, so its cost grew with
+  the module size; it now scans the func-export table the compiler builds once.
+
+- **A name lookup with more than 32 addresses returns** (#814). WASI 0.3
+  `resolve-addresses` and the `wasi:http` send stopped at the 33rd address;
+  now every address is returned. An `Io` that cannot run the lookup as a
+  concurrent task answers a name with `other` (`resolve-addresses`) or
+  `internal-error` (`wasi:http`); an IP literal still answers.
+
+- **The Zig API's runtime allocates from the allocator passed to `Engine.init`**
+  (#835). It took one byte from it and served the store, instances, GC heaps,
+  traps and call buffers from `malloc`, so `std.testing.allocator` saw none of
+  them. Linear memories with guard pages and JIT code are still mapped from the
+  OS. The C API keeps `malloc`.
+
+- **The JIT and AOT compile a function whose v128 value spills at a call
+  argument, a call result, a return, `global.get` or `global.set` on x86_64,
+  or at a return on arm64** (#850). They declined it with `UnsupportedOp`, and
+  the interpreter does not run SIMD, so such a module ran on no engine; Blood's
+  default SIMD benchmark build is one.
+
+- **`ref.test` and `ref.cast` treat two equal types as equal however deeply
+  their references nest.** Before, types whose references nested more than 64
+  rec groups deep were taken as different at run time.
+
+- **A Linker keeps working after its Engine value is moved**. `Linker` held a pointer to the `Engine`, so moving the `Engine` value left the linker dangling. It now keeps the allocator and store by value (like `Module`), so an existing linker remains valid after a move, and the `engine` field is gone.
+
+- **A WASI 0.3 component that waits on a timer is woken when it comes due**
+  (#799). If a timer came due between the scheduler's poll and its next clock
+  read, the runner fired it there but did not count it as progress: with no
+  other timer armed the run ended with `AsyncDeadlock`, and with one armed
+  the event waited for that later deadline.
+
+- **Validation refuses a type that names a later rec group** (ADR-0241). A
+  type's definition may name only types in its own rec group or an earlier
+  one, as the spec requires; a reference past that was accepted. A `.cwasm`
+  whose embedded module has one is refused at load.
+
+- **Validation takes two equal GC types of one module as equal however deeply
+  their references nest** (#856). A reference to an equal type with another
+  index, nested more than 64 rec groups deep, was refused with a type mismatch
+  at `struct.get` / `array.get` and the other accessors, at `local.set` and at
+  a call argument. Matching an import against another module's export is not
+  changed.
+
+- **WASI sockets refuse the addresses `wasi:sockets` calls invalid, and IPv6
+  sockets are IPv6-only.** 0.2 TCP `start-bind` accepted IPv4-mapped, multicast
+  and broadcast addresses, `start-connect` also unspecified and port-0 ones, and
+  0.3 UDP `send` IPv4-mapped ones; they answer `invalid-argument`, as every path
+  now does for an IPv4-compatible address. An IPv6 listener or UDP socket no
+  longer receives from IPv4 peers.
+
+### Security
+
+- **A JIT call into another linked instance runs under the calling thread's
+  stack limit.** The callee ran under the limit of its own instance's last
+  host entry, which was unset or written for another thread, so deep
+  recursion past the import could write outside the stack instead of
+  trapping `call stack exhausted`. On x86_64 a tail call through a table
+  or a funcref from the export the host invoked reached that bridge
+  without the caller's runtime, so a trap in the callee was also written
+  outside the guest and the call returned as a success.
+  [GHSA-4gwq-26wx-5jh2](https://github.com/zwasm/zwasm/security/advisories/GHSA-4gwq-26wx-5jh2).
+
+- **At instantiation, finding which of a module's GC types are equal no longer
+  takes time exponential in how deeply their fields name earlier types.**
+  Before, a valid module of a few kilobytes held instantiation for hours, past a
+  `--timeout` or fuel limit set for the run, on every engine and from a `.cwasm`.
+
+- **A component's `cabi_realloc` or post-return can no longer call a host
+  function.** The Component Model forbids such a call; zwasm ran it while the
+  host held its own memory across the call. It now traps. The check costs
+  about 0.5 ns per host call.
+  [GHSA-vjh7-pvr4-hq2x](https://github.com/zwasm/zwasm/security/advisories/GHSA-vjh7-pvr4-hq2x).
+
+- **On the JIT, a `throw` or a `catch` of a tag with a `v128` parameter is
+  declined.** The payload buffer carries 8-byte values, and the JIT moved a
+  `v128` through it as if it were one: the catcher received 16 bytes that were
+  not the thrown value, including host data, on x86_64 and arm64, the default
+  engine, `--engine jit`, the C API and a `.cwasm`. A `.cwasm` compiled by an
+  earlier build is refused at load by this release (#788): compile it again
+  with `zwasm compile <file.wasm> -o <out.cwasm>`. One compiled by this release or
+  later is not affected.
+  [GHSA-fxm2-wjmf-rvcg](https://github.com/zwasm/zwasm/security/advisories/GHSA-fxm2-wjmf-rvcg).
+
+- **The validator checks the reference a struct or array accessor takes
+  against the instruction's type index.** `struct.get` / `struct.set`, the
+  `array.get` / `array.set` family, `array.fill`, `array.copy` and
+  `array.init_*` accepted a reference to any struct or array type, abstract
+  ones included, and used their own type's layout on it.
+  [GHSA-w8xm-g6x6-39jc](https://github.com/zwasm/zwasm/security/advisories/GHSA-w8xm-g6x6-39jc).
+
+- **A garbage collection keeps GC objects that a table, an element segment, a
+  global or a caught exception still holds.** The JIT and `.cwasm` freed any of
+  those, the interpreter all but a global, so a later read could return another
+  object's value. A payload caught by reference now stays until the instance
+  ends, so heap use grows per such catch.
+  [GHSA-j755-vpfv-cm4v](https://github.com/zwasm/zwasm/security/advisories/GHSA-j755-vpfv-cm4v).
+
+- **On the interpreter, an exception thrown by a function imported from the
+  instance that defines it is taken by the innermost handler on the call stack,
+  as the specification requires.** Before, a function that called into another
+  instance could resume after the call that threw; a handler around a
+  `call_indirect` or `call_ref` of another instance's function was skipped; and
+  a function's handler could take a throw from beyond its own tail call.
+
+- **On the interpreter, a frame resumes on its own operands after a call into
+  another instance ends in an error.** Before, the callee's values stayed on its
+  instance's operand stack: a frame of that instance resuming below, after a
+  caught exception, returned a wrong value or aborted the process, and repeated
+  trapped calls left the instance refusing every call.
+  [GHSA-cmp3-6xgr-jvrj](https://github.com/zwasm/zwasm/security/advisories/GHSA-cmp3-6xgr-jvrj).
+
+- **On the interpreter, a loop of tail calls reuses one buffer for the
+  callee's locals.** Before, every `return_call` allocated them again and the
+  instance kept each allocation until it was freed; no memory limit covered
+  them. Once an allocation failed, the process aborted where an
+  `out_of_memory` trap was due.
+  [GHSA-wm3c-h2wh-69gw](https://github.com/zwasm/zwasm/security/advisories/GHSA-wm3c-h2wh-69gw).
+
+- **On the JIT, an instance whose instantiation fails after its start function
+  ran is kept until its store is deleted, as the interpreter keeps it.**
+  Before, it was freed at once, and calling one of its functions from an
+  instance the start had handed it to could end the process.
+
+- **A load, store, atomic or SIMD memory access whose memory index names no
+  memory is refused at validation.** Before, such an invalid module was
+  accepted; compiling it on the JIT aborted the process, or the access ran
+  against memory 0.
+  [GHSA-m6q9-28r2-5m2j](https://github.com/zwasm/zwasm/security/advisories/GHSA-m6q9-28r2-5m2j).
+
+- **With a 64-bit memory, an access whose address plus static offset passes
+  2^64 no longer aborts the process or reaches past the guest's memory.**
+  Before, the released builds aborted on such an access in the interpreter and,
+  on x86_64, in the JIT's atomic operations, and a ReleaseFast build let it read
+  or write outside the guest's memory.
+  [GHSA-8hj8-w3v5-vfgx](https://github.com/zwasm/zwasm/security/advisories/GHSA-8hj8-w3v5-vfgx).
+
+- **On musl and other non-glibc Linux, the main thread of a process with many
+  mappings keeps its stack bounds.** They were lost, so a garbage collection
+  during JIT code freed GC objects a JIT frame still held, and deep recursion
+  in JIT code ended the process on a fatal signal instead of trapping `call
+  stack exhausted`. A collection that cannot find the bounds now frees nothing.
+  [GHSA-4vfq-8p28-37j8](https://github.com/zwasm/zwasm/security/advisories/GHSA-4vfq-8p28-37j8).
+
+- **On musl and other non-glibc Linux, a garbage collection that starts while
+  JIT code on the main thread is close to its stack limit no longer ends the
+  process on a fatal signal.** The collection read the main thread's stack
+  bounds with a buffer larger than the stack room the JIT leaves, on every v2
+  release (by reading the code). It now reads them once per thread, at JIT
+  entry, with a small buffer.
+
+- **`zwasm serve` frees the instances and memories of the component it
+  rebuilds after a handler traps.** Before, each rebuild kept the old build's
+  instances, their memories included, until the server stopped, so requests
+  that made the handler trap grew the server's memory until it ended. Since
+  2.11.0, where `serve` was added.
+
+- **On Windows x86_64, the JIT declines a tail call with a `v128` argument.**
+  `return_call`, `return_call_indirect` and `return_call_ref` to a function in
+  the same module released the copy of the `v128` before the callee read it;
+  with a small caller frame the process ended. Such a module now fails to
+  instantiate with the reason, on the default engine, `--engine jit`, the
+  C API and a `.cwasm`. Other targets are not affected.
+  [GHSA-3w6v-vrm5-5hvf](https://github.com/zwasm/zwasm/security/advisories/GHSA-3w6v-vrm5-5hvf).
+
+### Documentation
+
+- **The Zig API reference says SemVer does not cover `Caller.rt`,
+  `Memory.backing` or `Engine.c_engine`.** They exist for the library's own
+  use, and any release may change or remove them or what is declared behind
+  them, such as the fields of `runtime.Runtime`. A type a facade method takes
+  or returns stays covered even where one of them also reaches it.
+
+### Known limitations
+
+- **`-Dengine` and `-Dwasi=none` do not change what is built** (#809, #810).
+  A `-Dengine=interp` binary still carries the JIT and AOT code (`--engine jit`
+  and `zwasm compile` work), and a `-Dwasi=none` binary still carries the WASI
+  preview1 host; only the `--version` line differs. The README and
+  `docs/development.md` now say so.
+
 ## [2.12.2] - 2026-12-04
 
 ### Fixed
