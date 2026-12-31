@@ -155,6 +155,25 @@ eight read methods' names, which are fixed once a consumer uses them.
 `.abort` ends the call with `error.Interrupted`. A JIT-backed instance calls no
 callback: debug with `.engine = .interp`.
 
+## Snapshot / restore
+
+Compiled in only with `-Dsnapshot` (off by default; a package passes
+`.snapshot = true` to `b.dependency`), and outside SemVer: the names, errors
+and file format may change in any release (ADR-0242).
+
+`Instance.saveSnapshot(gpa)` returns the bytes of a file holding memory 0 and
+the mutable globals, which the caller frees. `Instance.restoreSnapshot(bytes)`
+writes them back into an instance of the same module, on either engine. Both are refused
+while a call is in progress in the instance's Store, and for a module whose
+other state could differ from a fresh instance's, such as tables written,
+segments dropped or imported state (ADR-0242 D2 lists them all): the errors are
+`Instance.SnapshotError` and `Instance.RestoreError`. Restore also refuses
+bytes that lie in the instance's own memory. A refused restore leaves the
+instance as it was.
+
+A file is trusted input, as a `.cwasm` is: restore only files you saved. The
+checksum catches damage, not a forged file.
+
 ## Two embedding shapes
 
 **No imports** — `Engine.compile` → `Module.instantiate(.{})` →

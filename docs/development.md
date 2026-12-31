@@ -41,7 +41,7 @@ The complete `-D` surface (`zig build --help` is always authoritative):
 | `-Dtrace-ringbuffer` | `false` / `true` | Compile in the diagnostic trace ringbuffer |
 | `-Dtrace-stackprobe` | `false` / `true` | Compile in the JIT stack-probe diagnostic prints |
 | `-Ddebugger` | `false` / `true` | Compile in the interpreter debugger and its Zig API (ADR-0240). The default build is byte for byte the one without it |
-| `-Dsnapshot` | `false` / `true` | Compile in snapshot / restore (ADR-0242). So far it only makes an interpreter instance keep its module's bytes, for the check of ADR-0242 D2. The default build is byte for byte the one without it |
+| `-Dsnapshot` | `false` / `true` | Compile in `Instance.saveSnapshot` / `restoreSnapshot` (ADR-0242, [`zig_api.md`](reference/zig_api.md)). The default build is byte for byte the one without it |
 | `-Dtest-filter` | (string) | Run only matching tests in every unit suite (`zig build test`, `test-wasi-p2`) |
 
 There is no separate GC flag: WasmGC ships with `-Dwasm=v3_0` (the default),
