@@ -129,7 +129,7 @@ const T7 = "<throw17>";
 const placeholders = [_][]const u8{ M, E, S, D, V, P, F, T, L, R, Q, U, I, B, O, C, A, G, W, K, N, Y, Z, H, X, GS, GA, GO, GU, GD, AN32, AN64, AF32, AF64, SI, SA, LF, T6, T7 };
 
 const all_engines = [_][]const []const u8{ &.{ "--engine", "interp" }, &.{ "--engine", "jit" }, &.{} };
-/// The interpreter traps on some loops with params (#244).
+/// The JIT and the default engine, for rows the interpreter is not checked on.
 const jit_engines = all_engines[1..];
 
 /// `run --invoke <name> <module>` on each engine, each printing `out`.
@@ -148,13 +148,15 @@ fn eachOn(comptime engines: []const []const []const u8, comptime module: []const
 
 /// `merge_moves_br_on_null_loop`: the same back edge as a `br_on_null`,
 /// whose condition arm64 holds in the register the moves park in. The x86_64
-/// JIT declines `br_on_null` to a loop.
-const null_loop_rows = if (builtin.cpu.arch == .x86_64) [_]Row{
-    .{ .args = &.{ "run", "--engine", "jit", "--invoke", "null_loop=1", N }, .exit = 1, .stderr = .{ .has = "UnsupportedOp" } },
-} else eachOn(jit_engines, N, &.{
+/// JIT declines `br_on_null` to a loop, so there `--engine interp` and
+/// `auto` (which falls back to the interpreter) are checked instead.
+const null_loop_list = [_][2][]const u8{
     .{ "null_loop=1", "292236\n" },     .{ "null_loop=0", "223629\n" },
     .{ "null_loop_f64=1", "292236\n" }, .{ "null_loop_f64=0", "223629\n" },
-});
+};
+const null_loop_rows = if (builtin.cpu.arch == .x86_64) [_]Row{
+    .{ .args = &.{ "run", "--engine", "jit", "--invoke", "null_loop=1", N }, .exit = 1, .stderr = .{ .has = "UnsupportedOp" } },
+} ++ eachOn(&.{ all_engines[0], all_engines[2] }, N, &null_loop_list) else eachOn(jit_engines, N, &null_loop_list);
 
 /// The engines with a fuel budget, which a loop's back edge polls.
 const metered_engines = [_][]const []const u8{ &.{ "--fuel", "100000", "--engine", "interp" }, &.{ "--fuel", "100000", "--engine", "jit" }, &.{ "--fuel", "100000" } };
@@ -259,8 +261,8 @@ const rows = [_]Row{
     onEngines(&all_engines, L, "catch_all_to_loop", "3\n") ++
     onEngines(&all_engines, L, "catch_to_outer_loop", "3\n") ++
     onEngines(&all_engines, R, "test", "42\n") ++
-    onEngines(jit_engines, Q, "payload_to_loop", "3\n") ++
-    onEngines(jit_engines, Q, "f64_payload_to_loop", "4.5\n") ++
+    onEngines(&all_engines, Q, "payload_to_loop", "3\n") ++
+    onEngines(&all_engines, Q, "f64_payload_to_loop", "4.5\n") ++
     onEngines(&all_engines, Q, "catch_ref_to_loop", "10\n") ++
     // cond=0: the params are the results. cond=1: the branch carries them.
     onEngines(&all_engines, O, "i32_result=0", "150\n") ++
@@ -293,10 +295,11 @@ const rows = [_]Row{
     onEngines(&all_engines, G, "if_f64=1,0", "5729\n") ++
     // A loop's back edge carries [29 57] into its params [22 29]; then one
     // that carries the params back in each other's place, as i32 and as v128.
-    onEngines(jit_engines, G, "loop=1", "5729\n") ++
-    onEngines(jit_engines, G, "loop=0", "2922\n") ++
-    onEngines(jit_engines, G, "loop_swap=1", "2922\n") ++
-    onEngines(jit_engines, G, "loop_swap=0", "2229\n") ++
+    onEngines(&all_engines, G, "loop=1", "5729\n") ++
+    onEngines(&all_engines, G, "loop=0", "2922\n") ++
+    onEngines(&all_engines, G, "loop_swap=1", "2922\n") ++
+    onEngines(&all_engines, G, "loop_swap=0", "2229\n") ++
+    // The interpreter does not run SIMD.
     onEngines(jit_engines, W, "loop_swap=1", "2922\n") ++
     onEngines(jit_engines, W, "loop_swap=0", "2229\n") ++
     // `merge_moves_br_on`: a `br_on_*` is the edge. Into a block (c, n): taken
@@ -315,7 +318,7 @@ const rows = [_]Row{
     }) ++
     // As a loop's back edge, taken once (1) or not (0), it carries
     // [22 29 36] back rotated by one; the moves form a cycle.
-    eachOn(jit_engines, K, &.{
+    eachOn(&all_engines, K, &.{
         .{ "cast_loop=1", "1292236\n" },         .{ "cast_loop=0", "1223629\n" },
         .{ "cast_fail_loop=1", "292236\n" },     .{ "cast_fail_loop=0", "223629\n" },
         .{ "cast_loop_f64=1", "1292236\n" },     .{ "cast_loop_f64=0", "1223629\n" },

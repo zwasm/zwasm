@@ -166,9 +166,8 @@ fn selectOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section
 //
 // Block instr encoding (post §9.2 / 2.3 chunk 3):
 //   payload = block index into func.blocks
-//   extra   = arity (count of result values the block leaves on
-//             the operand stack; 0/1 for Wasm 1.0, ≥1 for Wasm
-//             2.0 multivalue typeidx blocks).
+//   extra   = (params << 8) | results — the blocktype's param and
+//             result counts (lower.zig readBlockType).
 
 fn blockOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
@@ -202,20 +201,15 @@ fn loopOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_secti
     const fnz = frame.func orelse return Trap.Unreachable;
     if (instr.payload >= fnz.blocks.items.len) return Trap.Unreachable;
     const blk = fnz.blocks.items[instr.payload];
+    // `instr.extra` packs (params << 8) | results, as for blockOp. `end`
+    // leaves the results; a `br` to the loop re-enters it with its params
+    // (Wasm spec §4.4.8, `loop` label arity = the blocktype's params).
+    const results: u32 = instr.extra & 0xFF;
+    const params: u32 = (instr.extra >> 8) & 0xFF;
     try frame.pushLabel(rt.alloc, .{
-        .height = rt.operand_len,
-        // `end` of a loop transfers the loop's result arity to the
-        // operand stack (Wasm 2.0 multivalue: zero or more results).
-        // §9.2 / 2.3 chunk 3b's missing piece — without this, falling
-        // through a `loop (result T)` end drops the result and
-        // unbalances the caller's stack (cf. tinygo_fib's
-        // `loop (result i32)` recursion).
-        .arity = instr.extra,
-        // br to a loop targets the loop's start and transfers its
-        // *params*. Wasm 1.0 has no loop-params; multivalue loop-
-        // with-params lands alongside the rest of multivalue
-        // (Phase 2 chunk 3b carry-over).
-        .branch_arity = 0,
+        .height = rt.operand_len - params,
+        .arity = results,
+        .branch_arity = params,
         // Branching to a loop pops the label (see doBranch) and jumps
         // back to the loop opcode itself, which re-runs loopOp and
         // re-pushes the label. Pointing target_pc past the opcode
@@ -314,8 +308,8 @@ inline fn doBranch(rt: *Runtime, frame: *runtime.Frame, depth: u32) Trap!void {
     var i: u32 = 0;
     while (i <= depth) : (i += 1) _ = frame.popLabel();
     // `restoreToLabel` uses `arity` — for branches we need
-    // branch_arity (= results for block/if; = 0 for loops in
-    // Wasm 1.0). Synthesise a label with the branch-time arity.
+    // branch_arity (= results for block/if, params for a loop).
+    // Synthesise a label with the branch-time arity.
     const branch_label: runtime.Label = .{
         .height = target.height,
         .arity = target.branch_arity,

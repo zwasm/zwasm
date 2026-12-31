@@ -364,8 +364,6 @@ fn onGetAction(
 /// Manifests this lane does not run, each until the issue beside it is
 /// fixed. Whoever fixes one deletes its row.
 pub const excluded = [_]struct { manifest: []const u8, issue: []const u8 }{
-    .{ .manifest = "loop", .issue = "#244" },
-    .{ .manifest = "fac", .issue = "#244" }, // hangs, so the whole run stops
     .{ .manifest = "memory_grow", .issue = "#663" },
     .{ .manifest = "table_grow", .issue = "#663" },
 };
