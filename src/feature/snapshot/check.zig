@@ -31,10 +31,32 @@ pub const Refusal = error{
 /// from always do.
 pub const Error = Refusal || error{ InvalidModule, OutOfMemory };
 
+/// A mutable defined global. With no global imported (`ImportedState`),
+/// `index` is both its place in the global section and in the index space.
+pub const Global = struct { index: u32, valtype: zir.ValType };
+
+/// What a snapshot of an accepted module holds.
+pub const Layout = struct {
+    /// In index order; each of a numeric type (`RefGlobal`).
+    globals: []const Global,
+    /// Memory 0, if the module defines one: its declared maximum in pages.
+    memory: ?struct { max_pages: ?u64 },
+
+    pub fn deinit(self: Layout, gpa: Allocator) void {
+        gpa.free(self.globals);
+    }
+};
+
 /// Refuse the module if a snapshot of an instance of it, restored into a
 /// fresh instance, could leave state that differs from the saved instance's.
 /// Returns the first refusal in section order; the body scan comes last.
 pub fn check(gpa: Allocator, module_bytes: []const u8) Error!void {
+    const l = try layout(gpa, module_bytes);
+    l.deinit(gpa);
+}
+
+/// `check`, and on acceptance the layout of the state a snapshot holds.
+pub fn layout(gpa: Allocator, module_bytes: []const u8) Error!Layout {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -58,6 +80,7 @@ pub fn check(gpa: Allocator, module_bytes: []const u8) Error!void {
         };
     }
 
+    var memory: @FieldType(Layout, "memory") = null;
     if (module.find(.memory)) |s| {
         const memories = sections.decodeMemory(arena, s.body) catch |err| return decodeError(err);
         if (memories.items.len > 1) return error.MultipleMemories;
@@ -65,13 +88,17 @@ pub fn check(gpa: Allocator, module_bytes: []const u8) Error!void {
             if (m.shared) return error.SharedMemory;
             if (m.idx_type == .i64) return error.Memory64;
             if (m.page_size_log2 != 16) return error.CustomPageSize;
+            memory = .{ .max_pages = m.max };
         }
     }
 
+    var globals: std.ArrayList(Global) = .empty;
     if (module.find(.global)) |s| {
-        const globals = sections.decodeGlobals(arena, s.body) catch |err| return decodeError(err);
-        for (globals.items) |g| {
-            if (g.mutable and g.valtype == .ref) return error.RefGlobal;
+        const defs = sections.decodeGlobals(arena, s.body) catch |err| return decodeError(err);
+        for (defs.items, 0..) |g, i| {
+            if (!g.mutable) continue;
+            if (g.valtype == .ref) return error.RefGlobal;
+            try globals.append(arena, .{ .index = @intCast(i), .valtype = g.valtype });
         }
     }
 
@@ -84,12 +111,16 @@ pub fn check(gpa: Allocator, module_bytes: []const u8) Error!void {
 
     // The lowered ops, not the raw bytes: an opcode byte also occurs inside
     // immediates.
-    const code = module.find(.code) orelse return;
-    const type_idxs = if (module.find(.function)) |s|
-        sections.decodeFunctions(arena, s.body) catch |err| return decodeError(err)
+    if (module.find(.code)) |code| try scanBodies(arena, if (module.find(.function)) |f| f.body else null, code.body, types);
+    return .{ .globals = try gpa.dupe(Global, globals.items), .memory = memory };
+}
+
+fn scanBodies(arena: Allocator, function_body: ?[]const u8, code_body: []const u8, types: []const zir.FuncType) Error!void {
+    const type_idxs = if (function_body) |b|
+        sections.decodeFunctions(arena, b) catch |err| return decodeError(err)
     else
         &.{};
-    const codes = sections.decodeCodes(arena, code.body) catch |err| return decodeError(err);
+    const codes = sections.decodeCodes(arena, code_body) catch |err| return decodeError(err);
     if (codes.items.len != type_idxs.len) return error.InvalidModule;
     for (codes.items, type_idxs) |entry, type_idx| {
         if (type_idx >= types.len) return error.InvalidModule;

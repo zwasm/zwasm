@@ -87,7 +87,8 @@ do none of this today.
    and mutable globals are overwritten, and what they set that is not
    overwritten is the same in every instance by Decision 2. Their effects on
    the host happen again.
-   - **Order.** Decode and check everything; refuse a current memory larger
+   - **Order.** Refuse bytes inside the instance's memory (`FileInMemory`),
+     then decode and check everything; refuse a current memory larger
      than the file's (`MemoryTooLarge`) and a file larger than the declared
      maximum or the host's cap (`MemoryLimitExceeded`, decided from the caps,
      as both grows return one failure for every cause); grow through the
@@ -119,9 +120,9 @@ do none of this today.
    ```
 
    `RestoreError` is `SnapshotError`, the codec's `DecodeError`, and
-   `ModuleMismatch`, `MemoryTooLarge`, `MemoryLimitExceeded`. The names, the
-   error sets and the file format may change in any release; `zig_api.md`
-   lists the feature as experimental. No C API.
+   `FileInMemory`, `ModuleMismatch`, `MemoryTooLarge`, `MemoryLimitExceeded`.
+   The names, the error sets and the file format may change in any release;
+   `zig_api.md` lists the feature as experimental. No C API.
 
 8. **A snapshot file is trusted input, as a `.cwasm` is.** The docs say to
    restore only files you saved yourself. `docs/threat_model.md` is not

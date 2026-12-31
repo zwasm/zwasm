@@ -30,6 +30,8 @@ const _table = @import("table.zig");
 const _typed_func = @import("typed_func.zig");
 const _vc = @import("value_conv.zig");
 const _zwasm = @import("../zwasm.zig");
+const _snapshot = @import("snapshot.zig");
+const snapshot_enabled = @import("build_options").snapshot;
 
 /// Wasm spec §4.4 — runtime trap conditions. Re-exported from
 /// `runtime.Trap` (12 variants).
@@ -140,6 +142,33 @@ pub const Instance = struct {
         // instantiate, which leaves exactly one engine behind.
         std.debug.assert(resolved);
         return if (kind == 1) .jit else .interp; // ZWASM_ENGINE_JIT / _INTERP
+    }
+
+    /// ADR-0242 — memory 0 and the mutable globals, between calls, as a
+    /// file `restoreSnapshot` reads back. Not under SemVer: the names, the
+    /// errors and the file may change in any release (D7).
+    pub const saveSnapshot = if (snapshot_enabled) saveSnapshotOn else saveSnapshotOff;
+    /// Overwrite this instance's memory 0 and mutable globals with a file
+    /// `saveSnapshot` wrote for the same module, on either engine. Restore
+    /// only files you saved: a file is trusted as a `.cwasm` is (D8). The
+    /// bytes may not lie in this instance's memory. A refused restore leaves
+    /// the instance as it was.
+    pub const restoreSnapshot = if (snapshot_enabled) restoreSnapshotOn else restoreSnapshotOff;
+    pub const SnapshotError = if (snapshot_enabled) _snapshot.SnapshotError else error{};
+    pub const RestoreError = if (snapshot_enabled) _snapshot.RestoreError else error{};
+
+    fn saveSnapshotOn(self: *Instance, gpa: std.mem.Allocator) SnapshotError![]u8 {
+        return _snapshot.save(self, gpa);
+    }
+    fn restoreSnapshotOn(self: *Instance, bytes: []const u8) RestoreError!void {
+        return _snapshot.restore(self, bytes);
+    }
+    const snapshot_off_msg = "zwasm was built without -Dsnapshot (ADR-0242)";
+    inline fn saveSnapshotOff(_: *Instance, _: std.mem.Allocator) SnapshotError![]u8 {
+        @compileError(snapshot_off_msg);
+    }
+    inline fn restoreSnapshotOff(_: *Instance, _: []const u8) RestoreError!void {
+        @compileError(snapshot_off_msg);
     }
 
     /// Wasm spec §4.5.3 — comptime-typed export-function wrapper.
