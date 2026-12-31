@@ -272,7 +272,7 @@ test "block (param i32): packed param byte → result-arity + params-excluded he
     // try-with-param shape generalised: [99, 0] ; block (param i32) { drop } ; end.
     // The typeidx blocktype packs instr.extra = (params=1 << 8)|results=0
     // = 0x100. The interp must (a) use the low byte for label arity
-    // (else 0x100 > max_block_arity → Trap.Unreachable) and (b) exclude
+    // (else the label's arity is 256) and (b) exclude
     // params from the label height (else the 99 below the param is
     // mis-restored). After the block, only 99 remains.
     var fnz = zir.ZirFunc.init(0, .{ .params = &.{}, .results = &.{} }, &.{});

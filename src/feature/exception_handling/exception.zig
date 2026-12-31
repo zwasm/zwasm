@@ -28,10 +28,8 @@ const Value = value_mod.Value;
 const TagInstance = @import("tag.zig").TagInstance;
 
 /// Upper bound on per-exception payload values. Matches
-/// `Runtime.max_exception_payload` (= `max_block_arity` in the
-/// interp). A tag with > 16 params is rejected at validation time
-/// by the same arity cap that gates `throwOp`'s stack-local
-/// payload buffer.
+/// `Runtime.max_exception_payload`. A `throw` of a tag with more params
+/// traps (#781).
 pub const max_payload: u32 = 16;
 
 pub const Exception = struct {

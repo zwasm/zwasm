@@ -179,8 +179,8 @@ fn blockOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_sect
     // blocktypes (per lower.zig readBlockType — the high byte feeds
     // the JIT's end-of-block height calc). The interp's label arity is
     // the RESULT count (low byte); a param-carrying block (e.g.
-    // try_table (param i32)) would otherwise set arity = 0x100 and trip
-    // the max_block_arity guard. `height` excludes the params (they
+    // try_table (param i32)) would otherwise set arity = 0x100.
+    // `height` excludes the params (they
     // belong INSIDE the block) so `restoreToLabel` truncates to the
     // correct base. block/try_table: br→end transfers results, so
     // branch_arity == arity == results.
@@ -266,31 +266,8 @@ fn endOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) a
     try restoreToLabel(rt, label);
 }
 
-/// Maximum arity supported by control-flow handlers. Bounded so
-/// `restoreToLabel` and `returnOp` can save the topmost values to
-/// a stack-local buffer without heap. Wasm 2.0 multivalue blocks
-/// rarely return more than a handful of values; 16 is a generous
-/// ceiling.
-const max_block_arity: u32 = 16;
-
 inline fn restoreToLabel(rt: *Runtime, label: runtime.Label) Trap!void {
-    // Save `arity` topmost values, drop down to label.height, push back.
-    if (label.arity == 0) {
-        rt.operand_len = label.height;
-        return;
-    }
-    if (label.arity > max_block_arity) return Trap.Unreachable;
-    var saved: [max_block_arity]Value = undefined;
-    var i: u32 = label.arity;
-    while (i > 0) {
-        i -= 1;
-        saved[i] = rt.popOperand();
-    }
-    rt.operand_len = label.height;
-    i = 0;
-    while (i < label.arity) : (i += 1) {
-        try rt.pushOperand(saved[i]);
-    }
+    rt.keepTopOperands(label.height, label.arity);
 }
 
 inline fn doBranch(rt: *Runtime, frame: *runtime.Frame, depth: u32) Trap!void {
@@ -572,19 +549,7 @@ fn catchAtCallSite(rt: *Runtime, err: anyerror) anyerror!void {
 /// and mark the frame done so the dispatch loop exits cleanly.
 fn tailReturn(rt: *Runtime) anyerror!void {
     const caller_frame = rt.currentFrame();
-    const arity: u32 = @intCast(caller_frame.sig.results.len);
-    if (arity > max_block_arity) return Trap.Unreachable;
-    var saved: [max_block_arity]Value = undefined;
-    var i: u32 = arity;
-    while (i > 0) {
-        i -= 1;
-        saved[i] = rt.popOperand();
-    }
-    rt.operand_len = caller_frame.operand_base;
-    i = 0;
-    while (i < arity) : (i += 1) {
-        try rt.pushOperand(saved[i]);
-    }
+    rt.keepTopOperands(caller_frame.operand_base, @intCast(caller_frame.sig.results.len));
     caller_frame.label_len = 0;
     caller_frame.done = true;
 }
@@ -1023,19 +988,7 @@ fn findLandingPad(pads: []const zir.LandingPad, block_idx: u32) ?zir.LandingPad 
 /// explicit `return` op AND `doBranch` when a `br` targets the implicit
 /// function-body label (depth == label_len).
 fn returnFromFunction(rt: *Runtime, frame: *runtime.Frame) Trap!void {
-    const arity: u32 = @intCast(frame.sig.results.len);
-    if (arity > max_block_arity) return Trap.Unreachable;
-    var saved: [max_block_arity]Value = undefined;
-    var i: u32 = arity;
-    while (i > 0) {
-        i -= 1;
-        saved[i] = rt.popOperand();
-    }
-    rt.operand_len = frame.operand_base;
-    i = 0;
-    while (i < arity) : (i += 1) {
-        try rt.pushOperand(saved[i]);
-    }
+    rt.keepTopOperands(frame.operand_base, @intCast(frame.sig.results.len));
     frame.label_len = 0;
     frame.done = true;
 }

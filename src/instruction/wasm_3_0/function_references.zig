@@ -52,13 +52,6 @@ fn refAsNonNull(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_sec
     try rt.pushOperand(.{ .ref = r });
 }
 
-/// Maximum branch-arity supported by `br_on_null` (= maximum
-/// label result count from the Wasm 1.0/2.0 control-flow
-/// catalogue). Mirrors `src/interp/mvp.zig::max_block_arity`.
-/// Re-derived rather than imported because instruction/ is
-/// Zone 1 and mvp.zig is Zone 2 (zone_deps.md forbids upward).
-const max_branch_arity: u32 = 16;
-
 /// Re-derived branch mechanic mirroring `mvp.zig::doBranch` +
 /// `restoreToLabel`. Lives here rather than imported because
 /// instruction/ is Zone 1 and mvp.zig is Zone 2 (zone_deps.md
@@ -72,21 +65,9 @@ fn branchTo(rt: *Runtime, depth: u32) anyerror!void {
     // when target_pc lands on it (mirror of mvp.zig logic).
     var i: u32 = 0;
     while (i <= depth) : (i += 1) _ = frame.popLabel();
-    // Restore stack to label using branch_arity (results for
-    // block/if, params for a loop). Save → reset → push back pattern.
-    const arity = target.branch_arity;
-    if (arity > max_branch_arity) return runtime.Trap.Unreachable;
-    var saved: [max_branch_arity]Value = undefined;
-    var j: u32 = arity;
-    while (j > 0) {
-        j -= 1;
-        saved[j] = rt.popOperand();
-    }
-    rt.operand_len = target.height;
-    j = 0;
-    while (j < arity) : (j += 1) {
-        try rt.pushOperand(saved[j]);
-    }
+    // Keep branch_arity values (results for block/if, params for a
+    // loop) and drop the rest down to the label's height.
+    rt.keepTopOperands(target.height, target.branch_arity);
     frame.pc = target.target_pc;
 }
 
