@@ -113,9 +113,7 @@ pub const TagInstance = @import("../feature/exception_handling/tag.zig").TagInst
 
 /// Max number of operand values a tag's param-list can stash in
 /// `Exception.payload`. Mirrors the `Exception` struct's inline
-/// cap; matches `max_block_arity` in `src/interp/mvp.zig` (the
-/// cap on Wasm 2.0 multivalue block arity, reused here so the
-/// same fixed-size buffer can carry tag payload marshalling).
+/// cap.
 pub const max_exception_payload: u32 = 16;
 
 /// ADR-0120 D5 — slot-count encoding of a Wasm value type in the
@@ -601,6 +599,31 @@ pub const Runtime = struct {
         if (self.operand_len == max_operand_stack) return Trap.StackOverflow;
         self.operand_buf[self.operand_len] = v;
         self.operand_len += 1;
+    }
+
+    /// Keep the top `n` operands and drop the ones below them down to
+    /// `base`: the `n` values end at `operand_buf[base..base + n]`, in order.
+    /// A branch, a block's `end` and a return do this. Validation keeps
+    /// `base + n <= operand_len`, so the values only move down; the two
+    /// ranges may overlap.
+    /// Zero and one value, the common cases, stay inline.
+    pub inline fn keepTopOperands(self: *Runtime, base: u32, n: u32) void {
+        std.debug.assert(base + n <= self.operand_len);
+        switch (n) {
+            0 => {},
+            1 => self.operand_buf[base] = self.operand_buf[self.operand_len - 1],
+            else => self.moveTopOperandsDown(base, n),
+        }
+        self.operand_len = base + n;
+    }
+
+    /// Out of line, so the branch handlers keep their size.
+    noinline fn moveTopOperandsDown(self: *Runtime, base: u32, n: u32) void {
+        std.mem.copyForwards(
+            Value,
+            self.operand_buf[base..][0..n],
+            self.operand_buf[self.operand_len - n ..][0..n],
+        );
     }
 
     pub fn popOperand(self: *Runtime) Value {
