@@ -75,8 +75,8 @@ JIT-only; the interpreter was verified by hand (`zwasm run --engine interp
 Measured 2026-08-22, x86_64-linux, Debug. Two engine defects bound the guest;
 both are `src/` product defects, filed separately, not worked around here.
 **#245 has since landed** — `gc_nullable_walk` is the guest this section said
-was blocked on it, and it now guards that fix. #244 still stands, so both
-fixtures remain loop-free.
+was blocked on it, and it now guards that fix. #244 has since landed too;
+both fixtures are still loop-free.
 
 The guest is written to steer around them, but what matters is the **emitted**
 module, not the source — moonc is free to introduce either shape on its own.
@@ -100,11 +100,9 @@ into this lane with its wasmtime-correct expectation fails it
 a miscompiled shape therefore cannot pass quietly; it turns the lane red and
 the audit says why.
 
-- **No loops** (#244, with #246 behind how it surfaces). A `loop` whose block
-  type takes a parameter traps `unreachable` in the interpreter, where
-  wasmtime and the JIT both compute it; `block (param …)` is fine. moonc
-  emits that shape for every `for`, so any looping guest is interp-red. GC is
-  not involved — it reproduces in plain wat.
+- **No loops.** When these guests were written, a `loop` whose block type
+  takes a parameter trapped `unreachable` in the interpreter (#244, since
+  fixed), and moonc emits that shape for every `for`.
 - **No `ref.as_non_null` at all** — `gc_shapes` predates the #245 fix, and its
   guest reaches every struct through a value moonc already knows is non-null,
   so the narrowing op never appears. That is now a property of this fixture,

@@ -15,8 +15,7 @@
 //! A loop runs three times, thrown out of and caught back into twice; a block
 //! is left by its one catch. Each value the label receives is folded into an
 //! accumulator, and `f` returns `acc * 1000 + iterations`. The runner computes
-//! that value too, so a result is checked even where the interpreter traps on
-//! a loop with params (#244). Each engine must print it, or trap `unreachable`
+//! that value too. Each engine must print it, or trap `unreachable`
 //! when the label's values come from `unreachable`; the JIT may instead decline
 //! a loop whose params come from `unreachable` in a function with no other value.
 //!
@@ -572,7 +571,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     var agree: u32 = 0;
     var declined: u32 = 0;
-    var interp_244: u32 = 0;
     var differ: u32 = 0;
     var module: Buf = .empty;
     defer module.deinit(gpa);
@@ -628,16 +626,13 @@ pub fn main(init: std.process.Init) !u8 {
         const interp, const jit = got;
         var dbuf: [2]u8 = undefined;
         const has_params = s.kind == .loop and delivered(s, &dbuf).len > 0;
-        // The interpreter traps `unreachable` on a loop with params (#244).
-        const is_244 = has_params and want != null and interp == .trap and std.mem.eql(u8, interp.trap, "unreachable_");
         // The JIT may decline only a loop param that no value was made for.
         const jit_ok = fits(jit, want) or (jit == .declined and has_params and s.pre == .unreachable_alone);
-        const kind: enum { agree, declined, interp_244, differ } =
-            if (!jit_ok) .differ else if (is_244) .interp_244 else if (!fits(interp, want)) .differ else if (jit == .declined) .declined else if (eqlOutcome(interp, jit)) .agree else .differ;
+        const kind: enum { agree, declined, differ } =
+            if (!jit_ok) .differ else if (!fits(interp, want)) .differ else if (jit == .declined) .declined else if (eqlOutcome(interp, jit)) .agree else .differ;
         switch (kind) {
             .agree => agree += 1,
             .declined => declined += 1,
-            .interp_244 => interp_244 += 1,
             .differ => {
                 differ += 1;
                 std.debug.print("catch-label-matrix DIFFER {s}: want {?d}, interp {any} \"{f}\", jit {any} \"{f}\"\n", .{
@@ -648,8 +643,8 @@ pub fn main(init: std.process.Init) !u8 {
             },
         }
     }
-    std.debug.print("catch-label-matrix: {d} shapes, {d} agree, {d} declined by the JIT, {d} interp traps on a loop with params (#244), {d} differ\n", .{
-        shapes.items.len, agree, declined, interp_244, differ,
+    std.debug.print("catch-label-matrix: {d} shapes, {d} agree, {d} declined by the JIT, {d} differ\n", .{
+        shapes.items.len, agree, declined, differ,
     });
     return if (differ != 0) 1 else 0;
 }

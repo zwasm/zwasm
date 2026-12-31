@@ -73,8 +73,7 @@ fn branchTo(rt: *Runtime, depth: u32) anyerror!void {
     var i: u32 = 0;
     while (i <= depth) : (i += 1) _ = frame.popLabel();
     // Restore stack to label using branch_arity (results for
-    // block/if; 0 for loops in Wasm 1.0 / single-result blocktype
-    // in 2.0). Save → reset → push back pattern.
+    // block/if, params for a loop). Save → reset → push back pattern.
     const arity = target.branch_arity;
     if (arity > max_branch_arity) return runtime.Trap.Unreachable;
     var saved: [max_branch_arity]Value = undefined;

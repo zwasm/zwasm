@@ -1,0 +1,110 @@
+//! Interp `loop` with block parameters (#244): the label's arity is the
+//! loop's result count, its height excludes the params, and a branch back to
+//! the loop carries the params — through `br`, `br_if` and `br_table`, nested,
+//! with one and with two params, and with a value below the loop.
+
+const std = @import("std");
+const testing = std.testing;
+const zwasm = @import("../zwasm.zig");
+
+// (module
+//   (func (export "fall") (result i32)            ;; the #244 repro: 0
+//     i32.const 7  loop (param i32) drop end  i32.const 0)
+//   (func (export "count") (param i32) (result i32) (local $acc i32)
+//     i32.const 1000  local.get 0
+//     loop (param i32) (result i32)                ;; br_if back-edge
+//       local.tee 0  local.get $acc  i32.add  local.set $acc
+//       local.get 0  i32.const 1  i32.sub  local.tee 0  local.get 0  br_if 0
+//     end
+//     drop  local.get $acc  i32.add)               ;; 1000 + n(n+1)/2
+//   (func (export "fib") (param $n i32) (result i32) (local $a i32) (local $b i32)
+//     i32.const 0  i32.const 1
+//     loop $l (param i32 i32) (result i32 i32)     ;; two params
+//       local.set $b  local.set $a
+//       local.get $b  local.get $a  local.get $b  i32.add
+//       local.get $n  i32.const 1  i32.sub  local.tee $n  br_if $l
+//     end
+//     drop)
+//   (func (export "nest") (param i32) (result i32) (local $acc i32) (local $i i32)
+//     local.get 0
+//     loop $o (param i32)
+//       local.set $i  local.get $i
+//       loop $in (param i32)                       ;; inner loop, br_if
+//         local.tee 0  local.get $acc  i32.add  local.set $acc
+//         local.get 0  i32.const 1  i32.sub
+//         local.get 0  i32.const 1  i32.gt_u  br_if $in
+//         drop
+//       end
+//       local.get $i  i32.const 1  i32.gt_u
+//       if local.get $i  i32.const 1  i32.sub  br $o end   ;; br out of an if
+//     end
+//     local.get $acc)                              ;; n(n+1)(n+2)/6
+//   (func (export "table") (param i32) (result i32) (local $acc i32)
+//     block $out (result i32)
+//       local.get 0
+//       loop $l (param i32)
+//         local.tee 0  drop
+//         local.get $acc  i32.const 1  i32.add  local.set $acc
+//         i32.const 77                              ;; dropped by the branch
+//         local.get 0  i32.const 1  i32.sub
+//         local.get 0  i32.const 1  i32.le_u  br_table $l $out
+//       end
+//       unreachable
+//     end
+//     local.get $acc  i32.const 100  i32.mul  i32.add))   ;; n * 100
+const loop_param_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x15, 0x04, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x02, 0x7f, 0x7f, 0x03, 0x06, 0x05, 0x00, 0x02, 0x02, 0x02, 0x02, 0x07, 0x25, 0x05, 0x04, 0x66, 0x61, 0x6c, 0x6c, 0x00, 0x00, 0x05, 0x63, 0x6f, 0x75, 0x6e, 0x74, 0x00, 0x01, 0x03, 0x66, 0x69, 0x62, 0x00, 0x02, 0x04, 0x6e, 0x65, 0x73, 0x74, 0x00, 0x03, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x00, 0x04, 0x0a, 0xb6, 0x01, 0x05, 0x0a, 0x00, 0x41, 0x07, 0x03, 0x01, 0x1a, 0x0b, 0x41, 0x00, 0x0b, 0x22, 0x01, 0x01, 0x7f, 0x41, 0xe8, 0x07, 0x20, 0x00, 0x03, 0x02, 0x22, 0x00, 0x20, 0x01, 0x6a, 0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x20, 0x00, 0x0d, 0x00, 0x0b, 0x1a, 0x20, 0x01, 0x6a, 0x0b, 0x20, 0x01, 0x02, 0x7f, 0x41, 0x00, 0x41, 0x01, 0x03, 0x03, 0x21, 0x02, 0x21, 0x01, 0x20, 0x02, 0x20, 0x01, 0x20, 0x02, 0x6a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x1a, 0x0b, 0x35, 0x01, 0x02, 0x7f, 0x20, 0x00, 0x03, 0x01, 0x21, 0x02, 0x20, 0x02, 0x03, 0x01, 0x22, 0x00, 0x20, 0x01, 0x6a, 0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x00, 0x41, 0x01, 0x4b, 0x0d, 0x00, 0x1a, 0x0b, 0x20, 0x02, 0x41, 0x01, 0x4b, 0x04, 0x40, 0x20, 0x02, 0x41, 0x01, 0x6b, 0x0c, 0x01, 0x0b, 0x0b, 0x20, 0x01, 0x0b, 0x2f, 0x01, 0x01, 0x7f, 0x02, 0x7f, 0x20, 0x00, 0x03, 0x01, 0x22, 0x00, 0x1a, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x41, 0xcd, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x00, 0x41, 0x01, 0x4d, 0x0e, 0x01, 0x00, 0x01, 0x0b, 0x00, 0x0b, 0x20, 0x01, 0x41, 0xe4, 0x00, 0x6c, 0x6a, 0x0b };
+
+fn call(inst: *zwasm.Instance, name: []const u8, args: []const zwasm.Value) !i32 {
+    var argv: [1]zwasm.Value = undefined;
+    @memcpy(argv[0..args.len], args);
+    var res = [_]zwasm.Value{.{ .i32 = 0 }};
+    try inst.invoke(name, argv[0..args.len], &res);
+    return res[0].i32;
+}
+
+test "interp loop (param ...): falls through, and br / br_if / br_table back to it carry the params (#244)" {
+    var eng = try zwasm.Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile(&loop_param_wasm);
+    defer mod.deinit();
+    var inst = try mod.instantiate(.{ .engine = .interp });
+    defer inst.deinit();
+
+    try testing.expectEqual(@as(i32, 0), try call(&inst, "fall", &.{}));
+    try testing.expectEqual(@as(i32, 1010), try call(&inst, "count", &.{.{ .i32 = 4 }}));
+    try testing.expectEqual(@as(i32, 1001), try call(&inst, "count", &.{.{ .i32 = 1 }}));
+    try testing.expectEqual(@as(i32, 55), try call(&inst, "fib", &.{.{ .i32 = 10 }}));
+    try testing.expectEqual(@as(i32, 20), try call(&inst, "nest", &.{.{ .i32 = 4 }}));
+    try testing.expectEqual(@as(i32, 500), try call(&inst, "table", &.{.{ .i32 = 5 }}));
+}
+
+// Wasm 3.0 `br_on_null` as a loop's back edge carries the loop's param.
+// (module
+//   (elem declare func $x)
+//   (func $x)
+//   (func (export "null_loop") (param i32) (result i32) (local $acc i32)
+//     local.get 0
+//     loop $l (param i32)
+//       local.tee 0  local.get $acc  i32.add  local.set $acc
+//       local.get 0  i32.const 1  i32.sub              ;; the carried param
+//       local.get 0  i32.const 1  i32.gt_u
+//       if (result funcref) ref.null func else ref.func $x end
+//       br_on_null $l
+//       drop  drop
+//     end
+//     local.get $acc))                                  ;; n(n+1)/2
+const null_loop_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x00, 0x01, 0x07, 0x0d, 0x01, 0x09, 0x6e, 0x75, 0x6c, 0x6c, 0x5f, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a, 0x2d, 0x02, 0x02, 0x00, 0x0b, 0x28, 0x01, 0x01, 0x7f, 0x20, 0x00, 0x03, 0x02, 0x22, 0x00, 0x20, 0x01, 0x6a, 0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x00, 0x41, 0x01, 0x4b, 0x04, 0x70, 0xd0, 0x70, 0x05, 0xd2, 0x00, 0x0b, 0xd5, 0x00, 0x1a, 0x1a, 0x0b, 0x20, 0x01, 0x0b };
+
+test "interp loop (param i32): br_on_null back to it carries the param (#244)" {
+    // `br_on_null` is Wasm 3.0; a lower `-Dwasm` build refuses the module.
+    if (comptime @backingInt(@import("build_options").wasm_level) <
+        @backingInt(@TypeOf(@import("build_options").wasm_level).v3_0)) return;
+    var eng = try zwasm.Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile(&null_loop_wasm);
+    defer mod.deinit();
+    var inst = try mod.instantiate(.{ .engine = .interp });
+    defer inst.deinit();
+
+    try testing.expectEqual(@as(i32, 10), try call(&inst, "null_loop", &.{.{ .i32 = 4 }}));
+}

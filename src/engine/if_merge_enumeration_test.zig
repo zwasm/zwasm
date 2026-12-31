@@ -12,9 +12,9 @@
 //! into one i32, so a vreg the JIT reads from the wrong place changes the
 //! result.
 //!
-//! A loop with params is checked against the value the generator computes
-//! (`loopValue`), since the interpreter traps on one (#244); it takes only
-//! the arms that function knows. Every loop also runs on the JIT a second
+//! A loop with params is checked on both engines against the value the
+//! generator computes (`loopValue`); it takes only the arms that function
+//! knows. Every loop also runs on the JIT a second
 //! time without fuel metering, which a back edge polls, and must give what
 //! the metered run gave.
 
@@ -893,7 +893,7 @@ const Tally = struct {
     invalid: u32 = 0, // emitted modules the interpreter would not validate — a generator bug
     value_agree: u32 = 0, // both ran, same value
     trap_agree: u32 = 0, // both trapped the same way
-    computed_agree: u32 = 0, // a loop with params: the JIT gave `loopValue`
+    computed_agree: u32 = 0, // a loop with params: both engines gave `loopValue`
     unmetered_agree: u32 = 0, // a loop: the JIT without fuel metering gave what it gives with it
     // Park steps the JIT's merge moves took (a cycle among them), by where
     // the moves went: a loop's params, or a block's or an `if`'s merge.
@@ -935,11 +935,20 @@ fn compareShape(t: *Tally, bytes: []const u8) void {
     if (t.cur.kind == .loop) t.parks_loop += parks else t.parks_forward += parks;
     if (castLoop(t.cur.body)) t.parks_cast += parks;
     if (t.cur.body == .loop_null_rot) t.parks_null += parks;
+    const computed = t.cur.kind == .loop and (t.cur.params > 0 or refTail(t.cur.body));
+    // The interpreter gives `loopValue`, whether or not the JIT declines.
+    if (computed) for (iv, inputs) |i, in| {
+        const want = loopValue(t.cur, in);
+        if (i != .value or i.value != want) {
+            t.mismatch += 1;
+            printMismatch(t, in, "computed", .{ .value = want }, "interp", i);
+        }
+    };
     if (jv[0] == .decline) {
         t.declined += 1;
         return;
     }
-    if (t.cur.kind == .loop and (t.cur.params > 0 or refTail(t.cur.body))) {
+    if (computed) {
         for (jv, inputs) |j, in| {
             const want = loopValue(t.cur, in);
             if (j == .value and j.value == want) {

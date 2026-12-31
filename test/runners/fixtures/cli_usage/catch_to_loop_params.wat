@@ -1,7 +1,6 @@
 ;; #369 — a catch clause delivers the loop's params at its header: the
 ;; tag's payload (an i32 or an f64), or with `catch_ref` the payload and the
 ;; exnref, which the last iteration rethrows to read the first payload back.
-;; The interpreter traps on the first two (#244).
 ;; Built with `wasm-tools parse`; the committed .wasm is this text.
 (module
   (tag $ti (param i32))
