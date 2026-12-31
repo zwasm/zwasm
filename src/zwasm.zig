@@ -427,7 +427,11 @@ test {
     if (comptime @import("build_options").snapshot) _ = @import("zwasm/snapshot_test.zig");
     // GC and exception handling are Wasm 3.0; a lower `-Dwasm` build refuses the fixtures.
     if (comptime @backingInt(@import("build_options").wasm_level) >=
-        @backingInt(@TypeOf(@import("build_options").wasm_level).v3_0)) _ = @import("zwasm/gc_holder_roots_test.zig");
+        @backingInt(@TypeOf(@import("build_options").wasm_level).v3_0))
+    {
+        _ = @import("zwasm/gc_holder_roots_test.zig");
+        _ = @import("interp/tail_call_type_tests.zig");
+    }
     _ = @import("runtime/frame.zig");
     _ = @import("interp/dispatch.zig");
     _ = @import("interp/mvp.zig");

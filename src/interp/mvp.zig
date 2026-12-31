@@ -454,24 +454,8 @@ fn callIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.te
     }
     const callee = callee_rt.funcs[fe.func_idx];
 
-    if (instr.payload >= rt.module_types.len) return Trap.IndirectCallTypeMismatch;
-    const expected = rt.module_types[instr.payload];
-    // Wasm 3.0 §3.3.5.5 — the callee's declared func type need only be a
-    // SUBTYPE of the expected type (not structurally equal): a `$t1` func
-    // (`$t1 <: $t0`) called via `call_indirect (type $t0)` runs (D-198).
-    // When the module carries a GC type-identity table (declares `sub`/`final`
-    // subtyping), `concreteReaches` is AUTHORITATIVE — structural `sigEq` is too
-    // loose (ignores type identity / finality) and wrongly accepts structurally-
-    // equal-but-distinct types (D-232). Cross-module (callee_rt != rt — no
-    // shared type space) + non-subtyping modules use `sigEq`. The 3.0 arm
-    // comptime-elides in sub-3.0 builds (ADR-0129).
-    const accepted = if (comptime wasm_v3_plus) blk: {
-        if (callee_rt == rt and ref_test_ops.hasGti(rt))
-            break :blk ref_test_ops.concreteReaches(rt, fe.raw_typeidx, @intCast(instr.payload));
-        break :blk sigEq(callee.sig, expected);
-    } else sigEq(callee.sig, expected);
-    if (!accepted) {
-        if (dbg.on("interp.calltrap")) std.debug.print("[calltrap] indirect mismatch: sel={d} callee_idx={d} callee.sig params={any} results={any} expected params={any} results={any}\n", .{ sel, fe.func_idx, callee.sig.params, callee.sig.results, expected.params, expected.results });
+    if (!calleeTypeMatches(rt, fe, callee, instr.payload)) {
+        if (dbg.on("interp.calltrap")) std.debug.print("[calltrap] indirect mismatch: sel={d} callee_idx={d} callee.sig params={any} results={any} typeidx={d}\n", .{ sel, fe.func_idx, callee.sig.params, callee.sig.results, instr.payload });
         return Trap.IndirectCallTypeMismatch;
     }
 
@@ -500,21 +484,8 @@ fn callRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_se
     if (fe.func_idx >= callee_rt.funcs.len) return Trap.IndirectCallTypeMismatch;
     const callee = callee_rt.funcs[fe.func_idx];
 
-    if (instr.payload >= rt.module_types.len) return Trap.IndirectCallTypeMismatch;
-    const expected = rt.module_types[instr.payload];
-    // Wasm 3.0 §3.3.5.5 — the callee's declared func type need only be a
-    // SUBTYPE of the expected type (not structurally equal): a `$t1` func
-    // (`$t1 <: $t0`) called via `call_ref (type $t0)` runs (D-198).
-    // gti present (subtyping module) → `concreteReaches` authoritative; structural
-    // `sigEq` is too loose (D-232). Cross-module + non-subtyping → `sigEq`. 3.0
-    // arm comptime-elides in sub-3.0 builds (ADR-0129).
-    const accepted = if (comptime wasm_v3_plus) blk: {
-        if (callee_rt == rt and ref_test_ops.hasGti(rt))
-            break :blk ref_test_ops.concreteReaches(rt, fe.raw_typeidx, @intCast(instr.payload));
-        break :blk sigEq(callee.sig, expected);
-    } else sigEq(callee.sig, expected);
-    if (!accepted) {
-        if (dbg.on("interp.calltrap")) std.debug.print("[calltrap] call_ref mismatch: callee_idx={d} callee.sig params={any} results={any} expected params={any} results={any}\n", .{ fe.func_idx, callee.sig.params, callee.sig.results, expected.params, expected.results });
+    if (!calleeTypeMatches(rt, fe, callee, instr.payload)) {
+        if (dbg.on("interp.calltrap")) std.debug.print("[calltrap] call_ref mismatch: callee_idx={d} callee.sig params={any} results={any} typeidx={d}\n", .{ fe.func_idx, callee.sig.params, callee.sig.results, instr.payload });
         return Trap.IndirectCallTypeMismatch;
     }
 
@@ -625,9 +596,7 @@ fn returnCallRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.t
     if (fe.func_idx >= callee_rt.funcs.len) return Trap.IndirectCallTypeMismatch;
     const callee = callee_rt.funcs[fe.func_idx];
 
-    if (instr.payload >= rt.module_types.len) return Trap.IndirectCallTypeMismatch;
-    const expected = rt.module_types[instr.payload];
-    if (!sigEq(callee.sig, expected)) return Trap.IndirectCallTypeMismatch;
+    if (!calleeTypeMatches(rt, fe, callee, instr.payload)) return Trap.IndirectCallTypeMismatch;
 
     if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, false)) return tailReturn(rt);
     signalTailCall(rt, callee);
@@ -681,12 +650,28 @@ fn returnCallIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispa
     }
     const callee = callee_rt.funcs[fe.func_idx];
 
-    if (instr.payload >= rt.module_types.len) return Trap.IndirectCallTypeMismatch;
-    const expected = rt.module_types[instr.payload];
-    if (!sigEq(callee.sig, expected)) return Trap.IndirectCallTypeMismatch;
+    if (!calleeTypeMatches(rt, fe, callee, instr.payload)) return Trap.IndirectCallTypeMismatch;
 
     if (try routeForeignCallee(rt, callee_rt, fe.func_idx, callee, false)) return tailReturn(rt);
     signalTailCall(rt, callee);
+}
+
+/// Wasm spec 3.0 §3.3.5.5 / §4.4.8 (`call_indirect`, `call_ref` and their
+/// `return_call_*` forms) — does the callee's declared type match
+/// `module_types[typeidx]`? It need only be a subtype (D-198), an equal type
+/// with another index included. When the module carries a GC type-identity
+/// table, `concreteReaches` is authoritative: structural `sigEq` ignores type
+/// identity and finality (D-232). A callee of another runtime (no shared type
+/// space) and a module without that table use `sigEq`. The 3.0 arm
+/// comptime-elides in sub-3.0 builds (ADR-0129).
+inline fn calleeTypeMatches(rt: *Runtime, fe: *const runtime.FuncEntity, callee: *const zir.ZirFunc, typeidx: u64) bool {
+    if (typeidx >= rt.module_types.len) return false;
+    const expected = rt.module_types[@intCast(typeidx)];
+    if (comptime wasm_v3_plus) {
+        if (fe.runtime == rt and ref_test_ops.hasGti(rt))
+            return ref_test_ops.concreteReaches(rt, fe.raw_typeidx, @intCast(typeidx));
+    }
+    return sigEq(callee.sig, expected);
 }
 
 inline fn sigEq(a: zir.FuncType, b: zir.FuncType) bool {
