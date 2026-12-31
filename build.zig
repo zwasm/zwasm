@@ -607,7 +607,7 @@ pub fn build(b: *std.Build) void {
     test_debugger_step.dependOn(&run_debugger_tests.step);
     const snapshot_tests = b.addTest(.{ .root_module = core_snapshot, .filters = test_filters });
     const run_snapshot_tests = b.addRunArtifact(snapshot_tests);
-    const test_snapshot_step = b.step("test-snapshot", "Run the unit tests of the -Dsnapshot build, without and with -Ddebugger (ADR-0242)");
+    const test_snapshot_step = b.step("test-snapshot", "Run the unit tests of the -Dsnapshot build, without and with -Ddebugger, and the two-process save / resume runs (ADR-0242)");
     test_snapshot_step.dependOn(&run_snapshot_tests.step);
     test_snapshot_step.dependOn(&run_debugger_tests.step);
     for ([_]*std.Build.Step.Run{ run_core_tests, run_p3_tests, run_debugger_tests, run_snapshot_tests }) |run| addTreeInputs(b, run, "test/component/wasip3_official");
@@ -2064,6 +2064,29 @@ pub fn build(b: *std.Build) void {
     // added leg time it moves to a CI job of its own.
     if (target.result.os.tag == .linux and !(debugger and snapshot)) test_all_step.dependOn(&run_debugger_tests.step);
     if (target.result.os.tag == .linux and !(!debugger and snapshot)) test_all_step.dependOn(&run_snapshot_tests.step);
+    // ADR-0242 D10: one process saves, a fresh one restores and keeps
+    // counting; once on the JIT, once saved on the interpreter.
+    const snapshot_host_mod = createSanitizedModule(b, sanitize_opts, .{
+        .root_source_file = b.path("test/snapshot/host.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    snapshot_host_mod.addImport("zwasm", core_snapshot);
+    const snapshot_host = b.addExecutable(.{ .name = "zwasm-snapshot-host", .root_module = snapshot_host_mod });
+    const snapshot_counter = b.path("src/feature/snapshot/testdata/counter.wasm");
+    for ([_][2][]const u8{ .{ "jit", "jit" }, .{ "interp", "jit" } }) |engines| {
+        const save = b.addRunArtifact(snapshot_host);
+        save.addArgs(&.{ "save", engines[0] });
+        save.addFileArg(snapshot_counter);
+        const file = save.addOutputFileArg("counter.zsn");
+        const resume_run = b.addRunArtifact(snapshot_host);
+        resume_run.addArgs(&.{ "resume", engines[1] });
+        resume_run.addFileArg(snapshot_counter);
+        resume_run.addFileArg(file);
+        resume_run.expectStdOutEqual("8\n");
+        test_snapshot_step.dependOn(&resume_run.step);
+        if (target.result.os.tag == .linux) test_all_step.dependOn(&resume_run.step);
+    }
     // ADR-0174 win-harden-I: assert the resource runners FAIL on a missing
     // corpus root (no silent "0 manifests" skip) on EVERY host incl. the Windows host.
     test_all_step.dependOn(&run_simd_absent.step);
