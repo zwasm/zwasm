@@ -419,9 +419,11 @@ test {
         _ = @import("zwasm/debug_test.zig");
         _ = @import("interp/dispatch_debug_test.zig");
     }
-    // ADR-0242 D2: the check is a function of bytes, so every build runs its
-    // tests; the `-Dsnapshot` tests read a field that is `void` without it.
+    // ADR-0242 D2 / D3: the check and the codec are functions of bytes, so
+    // every build runs their tests; the `-Dsnapshot` tests read a field that
+    // is `void` without it.
     _ = @import("feature/snapshot/check.zig");
+    _ = @import("feature/snapshot/format.zig");
     if (comptime @import("build_options").snapshot) _ = @import("zwasm/snapshot_test.zig");
     // GC and exception handling are Wasm 3.0; a lower `-Dwasm` build refuses the fixtures.
     if (comptime @backingInt(@import("build_options").wasm_level) >=
